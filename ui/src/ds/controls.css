@@ -711,7 +711,7 @@
   background: var(--out);
   color: var(--on-out);
   font-size: 13px;
-  animation: zt-band 0.42s var(--e-out) both;
+  animation: zt-band 0.42s var(--e-out) backwards;
 }
 .band b {
   font-weight: 600;
@@ -1041,7 +1041,7 @@
   border-radius: 999px;
   background: var(--raise);
   box-shadow: var(--shadow);
-  animation: zt-rise 0.42s var(--e-spring) both;
+  animation: zt-rise 0.42s var(--e-spring) backwards;
 }
 @keyframes zt-rise {
   from {
@@ -1471,7 +1471,7 @@
   border-radius: 20px;
   background: var(--raise);
   box-shadow: var(--shadow);
-  animation: zt-rise 0.42s var(--e-spring) both;
+  animation: zt-rise 0.42s var(--e-spring) backwards;
 }
 .dialog.wide {
   max-width: 520px;
@@ -1853,8 +1853,12 @@
   flex-direction: column;
   gap: 14px;
   margin-top: 18px;
-  animation: zt-unfold 0.42s var(--e-out) both;
+  animation: zt-unfold 0.42s var(--e-out) backwards;
 }
+/* Entrance keyframes give only `from`, so they end at the resting style. Fill them `backwards`,
+   never `both`/`forwards`: a forward fill keeps transform/opacity in effect after the motion,
+   which makes the box a stacking context and traps the z-index of popovers inside it
+   (the event picker list went under the rows below). ui/tests/motion.test.ts checks this. */
 @keyframes zt-unfold {
   from {
     opacity: 0;
@@ -2263,7 +2267,7 @@ mark.find {
   border-radius: 20px;
   background: var(--raise);
   box-shadow: var(--shadow-sm);
-  animation: zt-unfold 0.42s var(--e-out) both;
+  animation: zt-unfold 0.42s var(--e-out) backwards;
 }
 .sheet-row {
   display: grid;
@@ -2281,7 +2285,7 @@ mark.find {
   flex-wrap: wrap;
   align-items: center;
   gap: 14px;
-  animation: zt-unfold 0.42s var(--e-out) both;
+  animation: zt-unfold 0.42s var(--e-out) backwards;
 }
 .host-link-col {
   display: flex;
@@ -2461,7 +2465,7 @@ mark.find {
   flex-direction: column;
   gap: 16px;
   margin-top: 12px;
-  animation: zt-unfold 0.42s var(--e-out) both;
+  animation: zt-unfold 0.42s var(--e-out) backwards;
 }
 .file-grid {
   display: grid;
@@ -2475,7 +2479,7 @@ mark.find {
   align-items: center;
   gap: 10px 12px;
   margin-top: 12px;
-  animation: zt-unfold 0.42s var(--e-out) both;
+  animation: zt-unfold 0.42s var(--e-out) backwards;
 }
 .hold {
   position: relative;
