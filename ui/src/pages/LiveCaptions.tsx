@@ -121,7 +121,7 @@ export function LiveCaptions({ columns, layout, keepLines, onReconnect }: LiveCa
               )}
             </div>
 
-            {col.lines.slice(-keep).map((line, i) => (
+            {(keep > 0 ? col.lines.slice(-keep) : []).map((line, i) => (
               <p key={`${col.language}:${i}:${line.text}`} className="cap-old">
                 {line.text}
               </p>

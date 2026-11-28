@@ -3226,8 +3226,11 @@ async fn stopping_recording_while_lane_dial_hangs_seals_immediately_and_preserve
     };
     assert_eq!(rec2_chunk.lines[0].1.line.text, "live rec2 line");
 
+    app.send(Command::Captions { show: true });
+    app.until(|s| s.captions).await;
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
+    app.until(|s| !s.captions).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3341,8 +3344,11 @@ async fn manual_reconnect_uses_heard_watermark_not_sent_for_gap_origin() {
     };
     assert_eq!(gap_t0, 400, "manual Reconnect must start gap at heard_at (400), got {gap_t0}");
 
+    app.send(Command::Captions { show: true });
+    app.until(|s| s.captions).await;
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
+    app.until(|s| !s.captions).await;
 }
 
 /// When the sole capture source fails fatally (such as `audio.mic.denied`), the recording ends
@@ -3415,6 +3421,8 @@ async fn fatal_microphone_permission_denial_ends_recording_out_loud_and_keeps_no
     });
     app.until(|s| s.setup.sound == Sound::Mic && s.setup.shown.is_empty()).await;
 
+    app.send(Command::Captions { show: true });
+    app.until(|s| s.captions).await;
     app.send(Command::Start);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !app.seen.of("recording.end").iter().any(|l| l.text("code") == Some("audio.mic.denied")) {
@@ -3425,6 +3433,7 @@ async fn fatal_microphone_permission_denial_ends_recording_out_loud_and_keeps_no
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     app.session(|s| s.is_none()).await;
+    app.until(|s| !s.captions).await;
     assert!(
         app.seen.of("notice.said").iter().any(|l| l.text("code") == Some("audio.mic.denied")),
         "expected audio.mic.denied notice"
@@ -3445,6 +3454,9 @@ async fn fatal_microphone_permission_denial_ends_recording_out_loud_and_keeps_no
         app.outlet.session.now().1.is_some(),
         "Both recording must stay active when computer sound survives mic denial"
     );
+    app.send(Command::Captions { show: true });
+    app.until(|s| s.captions).await;
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
+    app.until(|s| !s.captions).await;
 }

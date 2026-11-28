@@ -30,13 +30,33 @@ fn line(lang: &str, text: &str, t1: u32, trans: &[(&str, &str)]) -> Line {
 
 #[test]
 fn a_line_shows_in_a_column_once_it_is_in_that_columns_language() {
-    let shown = strings(&["en", "zh", "th"]);
+    let tri = strings(&["en", "zh", "th"]);
+    let tri_streams = plan(&tri);
+    assert_eq!(
+        tri_streams,
+        [Stream::OneWay("en".into()), Stream::OneWay("zh".into()), Stream::OneWay("th".into())]
+    );
+    let mut tri_comp = Composer::new(&tri, tri_streams);
+    tri_comp
+        .take(Event::Tail {
+            stream: 0, tail: vec![line("th", "สวัสดี", 900, &[("en", "Hello")])]
+        });
+    tri_comp
+        .take(Event::Tail {
+            stream: 1, tail: vec![line("th", "สวัสดี", 900, &[("zh", "你好")])]
+        });
+    tri_comp
+        .take(Event::Tail { stream: 2, tail: vec![line("th", "สวัสดี", 900, &[])] });
+    let (tri_frame, _) = tri_comp.frame().expect("symmetric 3-language tail frame");
+    assert_eq!(tri_frame.columns[0].tail.as_ref().map(|t| t.text.as_str()), Some("Hello"));
+    assert_eq!(tri_frame.columns[1].tail.as_ref().map(|t| t.text.as_str()), Some("你好"));
+    assert_eq!(tri_frame.columns[2].tail.as_ref().map(|t| t.text.as_str()), Some("สวัสดี"));
+
+    let shown = strings(&["en", "zh", "th", "ja"]);
     let streams = plan(&shown);
-    assert_eq!(streams.len(), 2);
+    assert_eq!(streams.len(), 3);
     let mut c = Composer::new(&shown, streams);
 
-    // 1. Two-way stream: finished English line carrying Chinese translation shows original in en,
-    //    translation in zh.
     c.take(Event::Lines {
         stream: 0,
         lines: vec![line("en", "Good morning", 1_000, &[("zh", "早上好")])],
@@ -47,8 +67,6 @@ fn a_line_shows_in_a_column_once_it_is_in_that_columns_language() {
     assert_eq!(frame.columns[1].lines[0].text, "早上好");
     assert!(frame.columns[2].lines.is_empty());
 
-    // 2. Translation has not arrived yet and line is still open: shown in its spoken column (en),
-    //    absent in zh and th.
     c.take(Event::Tail { stream: 0, tail: vec![line("en", "Still speaking", 1_600, &[])] });
     c.take(Event::Tail { stream: 1, tail: vec![line("en", "Still speaking", 1_600, &[])] });
     let (frame, _) = c.frame().expect("frame after untranslated open tail");
@@ -56,14 +74,12 @@ fn a_line_shows_in_a_column_once_it_is_in_that_columns_language() {
     assert!(frame.columns[1].tail.is_none(), "zh must wait while translation is still on the way");
     assert!(frame.columns[2].tail.is_none(), "th must wait while translation is still on the way");
 
-    // 3. Once the untranslated line finishes, every column on its stream shows it as spoken.
     c.take(Event::Lines { stream: 0, lines: vec![line("en", "Untranslated", 2_000, &[])] });
     c.take(Event::Tail { stream: 0, tail: Vec::new() });
     let (frame, _) = c.frame().expect("frame after untranslated finished line");
     assert_eq!(frame.columns[0].lines.last().unwrap().text, "Untranslated");
     assert_eq!(frame.columns[1].lines.last().unwrap().text, "Untranslated");
 
-    // 4. A transcribe-only stream shows open lines as spoken immediately, regardless of column tag.
     let single = strings(&["zh"]);
     let mut transcribe = Composer::new(&single, vec![Stream::Transcribe]);
     transcribe.take(Event::Tail { stream: 0, tail: vec![line("en", "Direct words", 500, &[])] });

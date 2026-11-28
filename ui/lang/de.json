@@ -554,5 +554,8 @@
   "settings.update_downloading": "Version {0} wird heruntergeladen…",
   "settings.update_up_to_date": "Auf dem neuesten Stand",
   "settings.update_failed": "Updates konnten nicht geprüft werden",
-  "settings.update_recording_wait": "Version {0} ist bereit – nach der Aufnahme aktualisieren"
+  "settings.update_recording_wait": "Version {0} ist bereit – nach der Aufnahme aktualisieren",
+  "settings.nav.general": "Allgemein & Audio",
+  "settings.nav.system": "Diagnose & Updates",
+  "captions.drag_hint": "Ziehen, um das Untertitelfenster zu verschieben"
 }

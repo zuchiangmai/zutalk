@@ -166,12 +166,23 @@ export function CaptionScenesView({
 
   return (
     <div className="main" style={{ flex: 1 }}>
-      {onBack && (
+      {onBack ? (
         <header className="top">
           <Pill quiet onClick={onBack}>
             <Icon name="chevron-left" size="s" />
             {t('nav.settings')}
           </Pill>
+          <span className="spacer" />
+          <Button size="sm" variant={captionsOpen ? 'ghost' : 'primary'} onClick={onToggleWindow}>
+            <Icon name="captions" size="s" />
+            {captionsOpen ? t('captions.close') : t('captions.open')}
+          </Button>
+        </header>
+      ) : (
+        <header className="top" style={{ padding: '16px 28px 0' }}>
+          <h1 className="page-t" style={{ margin: 0 }}>
+            {t('captions.settings')}
+          </h1>
           <span className="spacer" />
           <Button size="sm" variant={captionsOpen ? 'ghost' : 'primary'} onClick={onToggleWindow}>
             <Icon name="captions" size="s" />
@@ -427,7 +438,7 @@ export function CaptionScenesView({
 }
 
 /** Bus-connected CaptionScenesPage container. */
-export function CaptionScenesPage() {
+export function CaptionScenesPage({ embedded = false }: { embedded?: boolean } = {}) {
   const state = useSource(stateSource);
   useSource(langSource);
 
@@ -446,7 +457,7 @@ export function CaptionScenesPage() {
       captionsOpen={state.captions}
       onSetup={(setup) => void send({ do: 'Setup', setup })}
       onToggleWindow={() => void send({ do: 'Captions', show: !state.captions })}
-      onBack={() => go({ page: 'settings' })}
+      onBack={embedded ? undefined : () => go({ page: 'settings' })}
     />
   );
 }

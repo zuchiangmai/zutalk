@@ -554,5 +554,8 @@
   "settings.update_downloading": "Downloading version {0}…",
   "settings.update_up_to_date": "Up to date",
   "settings.update_failed": "Could not check for updates",
-  "settings.update_recording_wait": "Version {0} is ready — finish recording to update"
+  "settings.update_recording_wait": "Version {0} is ready — finish recording to update",
+  "settings.nav.general": "General & audio",
+  "settings.nav.system": "Diagnostics & updates",
+  "captions.drag_hint": "Drag anywhere to move caption window"
 }

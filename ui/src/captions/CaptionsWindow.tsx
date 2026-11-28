@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent,
 } from 'react';
 import type { CaptionPrefs } from '$proto/CaptionPrefs';
 import type { CaptionScene } from '$proto/CaptionScene';
@@ -21,6 +22,7 @@ import {
   resolvedThemeSource,
   send,
   sessionSource,
+  startWindowDrag,
   stateSource,
   t,
   useSource,
@@ -40,9 +42,9 @@ import {
   CAPTION_OPACITY_MIN_PCT,
   clampFontPx,
   computeAdaptiveColumns,
-  computeAdaptiveRows,
   effectiveBgAlpha,
   effectiveFontPx,
+  effectiveVisibleLines,
   isCaptionQuiet,
   opacityPercent,
   reconcileFollowing,
@@ -70,6 +72,9 @@ const FALLBACK_STYLE: SceneStyle = {
 /** Brief visual feedback duration after dropping a mark from the caption window (matching 0.8). */
 const MARK_FLASH_MS = 2_500;
 
+const DRAG_EXCLUDE_SELECTOR =
+  'button, input, select, textarea, a, label, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="slider"], [data-no-drag]';
+
 function hasLiveText(frame: Frame | null): boolean {
   if (!frame || frame.columns.length === 0) return false;
   return frame.columns.some(
@@ -79,6 +84,9 @@ function hasLiveText(frame: Frame | null): boolean {
 
 function trimColumnLines(col: Column, maxLines: number): Column {
   const historyBudget = Math.max(0, maxLines - (col.tail ? 1 : 0));
+  if (historyBudget === 0) {
+    return col.lines.length === 0 ? col : { ...col, lines: [] };
+  }
   if (col.lines.length <= historyBudget) return col;
   return { ...col, lines: col.lines.slice(-historyBudget) };
 }
@@ -99,14 +107,14 @@ export type CaptionsWindowViewProps = {
   onStop?: () => void;
   onClose: () => void;
   onReconnect: () => void;
+  onStartDrag?: () => void;
 };
 
 /**
- * Pure props standalone caption window (0.8 parity):
- * hover-to-reveal two-row control bar, in-window Mark/Pause/Stop + status,
- * 16–160 pt continuous font slider + canvas-driven auto sizing, Pin,
- * ⋯ menu (auto font, dark/light, opacity slider, full-screen ⌃⌘F, top banner ⌃⌘B),
- * adaptive column/row layout, and scroll-back with bottom-edge auto-follow.
+ * Pure props standalone caption window:
+ * single-row non-occluding top control bar, full-surface drag initiation,
+ * in-window Mark/Pause/Stop + status, 16–160 pt font controls, Pin,
+ * More menu, adaptive column/row layout, and bottom-anchored scroll-back.
  */
 export function CaptionsWindowView({
   frame,
@@ -124,6 +132,7 @@ export function CaptionsWindowView({
   onStop,
   onClose,
   onReconnect,
+  onStartDrag,
 }: CaptionsWindowViewProps) {
   const scene: CaptionScene = prefs ? prefs.scene : 'SelfView';
   const style: SceneStyle = prefs ? activeStyle(prefs) : FALLBACK_STYLE;
@@ -167,7 +176,6 @@ export function CaptionsWindowView({
     return () => clearInterval(id);
   }, [style.auto_hide]);
 
-  // Measure canvas size via ResizeObserver for 0.8-grade automatic font & column/row adaptation.
   useEffect(() => {
     const el = rootRef.current;
     const sync = () => {
@@ -185,7 +193,6 @@ export function CaptionsWindowView({
     return () => window.removeEventListener('resize', sync);
   }, []);
 
-  // Keep bottom-edge pinned while auto-following as new caption text arrives.
   useEffect(() => {
     const el = canvasRef.current;
     if (!el || !following) return;
@@ -238,7 +245,6 @@ export function CaptionsWindowView({
     onSelectScene?.('SelfView');
   }, [onSelectScene]);
 
-  // 0.8 shortcuts: ⌃⌘F (filled fullscreen), ⌃⌘B (top banner), ⌘W (close), Escape (close menu / restore).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -280,9 +286,9 @@ export function CaptionsWindowView({
   const fontPx = effectiveFontPx(style, canvasSize.width, canvasSize.height, langCount, mode);
   const fontIsAuto = style.font_px == null;
   const adaptiveCols = computeAdaptiveColumns(canvasSize.width, langCount, fontPx, mode);
-  const stacked = scene === 'Stage' || adaptiveCols < langCount;
+  const stacked = scene === 'Stage' || adaptiveCols <= 1;
   const lanesPerRow = mode === 'Conversation' ? Math.max(1, Math.ceil(langCount / adaptiveCols)) : 1;
-  const maxLines = computeAdaptiveRows(canvasSize.height, fontPx, mode, lanesPerRow);
+  const maxLines = effectiveVisibleLines(style, scene, canvasSize.height, fontPx, mode, lanesPerRow);
 
   const trimmedColumns = useMemo(
     () => columns.map((col) => trimColumnLines(col, maxLines)),
@@ -320,7 +326,6 @@ export function CaptionsWindowView({
 
   const toggleFontAuto = () => {
     if (fontIsAuto) {
-      // Freeze the current auto-computed size so turning auto off never jumps the canvas.
       onPatchStyle?.({ font_px: fontPx });
     } else {
       onPatchStyle?.({ font_px: null, size: 'Auto' });
@@ -332,6 +337,13 @@ export function CaptionsWindowView({
     onMark();
     setMarkedFlash(true);
     window.setTimeout(() => setMarkedFlash(false), MARK_FLASH_MS);
+  };
+
+  const handleRootMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (isPresentation || style.click_through || e.button !== 0) return;
+    const target = e.target;
+    if (target instanceof Element && target.closest(DRAG_EXCLUDE_SELECTOR)) return;
+    onStartDrag?.();
   };
 
   const sView = session ? sessionStatusView(session.status) : null;
@@ -372,6 +384,7 @@ export function CaptionsWindowView({
       data-mode={mode}
       data-quiet={quiet ? 'true' : 'false'}
       data-tauri-drag-region={!isPresentation ? '' : undefined}
+      onMouseDown={handleRootMouseDown}
       onMouseEnter={() => setHovering(true)}
       onMouseMove={() => {
         if (!hovering) setHovering(true);
@@ -387,24 +400,25 @@ export function CaptionsWindowView({
         }
       }}
     >
-      {/* Corner Restore button when in Band (top strip) or Stage (fullscreen) presentation placement */}
-      {isPresentation && (
-        <button
-          type="button"
-          className="cap-restore"
-          aria-label={t('captions.restore')}
-          title={t('captions.restore')}
-          onClick={restoreWindow}
-        >
-          <Icon name="minimize" size="s" />
-        </button>
-      )}
-
-      {/* Hover-to-reveal compact two-row control bar (0.8 SubtitleOverlayController parity) */}
       <div className="cap-bar-wrap">
         <div className="cap-bar" role="toolbar" aria-label={t('captions.settings')}>
-          {/* Row 1: status + recording controls (Mark/Pause/Stop) + Pin + ⋯ + Close */}
           <div className="cap-bar-row">
+            {isPresentation ? (
+              <button
+                type="button"
+                className="cap-btn"
+                aria-label={t('captions.restore')}
+                title={t('captions.restore')}
+                onClick={restoreWindow}
+              >
+                <Icon name="minimize" size="s" />
+              </button>
+            ) : (
+              <span className="cap-grip" title={t('captions.drag_hint')} aria-hidden="true">
+                <Icon name="grip" size="s" />
+              </span>
+            )}
+
             <span className="cap-status" role="status" title={statusText}>
               <span className={`cap-dot ${statusDotTone}`} aria-hidden="true" />
               <span className="cap-status-text">{statusText}</span>
@@ -424,6 +438,46 @@ export function CaptionsWindowView({
             )}
 
             <span className="spacer" />
+
+            <Seg
+              options={modeOptions}
+              value={mode}
+              ariaLabel={t('captions.layout')}
+              onChange={handleModeChange}
+            />
+
+            <div className="cap-font-ctrl">
+              <button
+                type="button"
+                className="cap-btn"
+                aria-label={t('captions.font_smaller')}
+                disabled={fontPx <= CAPTION_FONT_MIN_PX}
+                onClick={() => setManualFontPx(fontPx - CAPTION_FONT_STEP_PX)}
+              >
+                <Icon name="minus" size="s" />
+              </button>
+              <input
+                type="range"
+                min={CAPTION_FONT_MIN_PX}
+                max={CAPTION_FONT_MAX_PX}
+                step={CAPTION_FONT_STEP_PX}
+                value={fontPx}
+                aria-label={t('captions.size')}
+                onChange={(e) => setManualFontPx(Number(e.target.value))}
+              />
+              <span className="num cap-font-num" aria-hidden="true">
+                {fontPx}
+              </span>
+              <button
+                type="button"
+                className="cap-btn"
+                aria-label={t('captions.font_larger')}
+                disabled={fontPx >= CAPTION_FONT_MAX_PX}
+                onClick={() => setManualFontPx(fontPx + CAPTION_FONT_STEP_PX)}
+              >
+                <Icon name="plus" size="s" />
+              </button>
+            </div>
 
             {session && (
               <div className="cap-rec-ctrls">
@@ -468,7 +522,7 @@ export function CaptionsWindowView({
               <Icon name={style.always_on_top ? 'pin' : 'pin-off'} size="s" />
             </button>
 
-            <div className="cap-more-wrap">
+            <div className="cap-more-wrap" data-no-drag="">
               <button
                 type="button"
                 className={`cap-btn${menuOpen ? ' on' : ''}`}
@@ -551,53 +605,9 @@ export function CaptionsWindowView({
               <Icon name="x" size="s" />
             </button>
           </div>
-
-          {/* Row 2: Audience/Conversation layout switch + continuous 16–160 pt font controls */}
-          <div className="cap-bar-row">
-            <Seg
-              options={modeOptions}
-              value={mode}
-              ariaLabel={t('captions.layout')}
-              onChange={handleModeChange}
-            />
-
-            <div className="cap-font-ctrl">
-              <button
-                type="button"
-                className="cap-btn"
-                aria-label={t('captions.font_smaller')}
-                disabled={fontPx <= CAPTION_FONT_MIN_PX}
-                onClick={() => setManualFontPx(fontPx - CAPTION_FONT_STEP_PX)}
-              >
-                <Icon name="minus" size="s" />
-              </button>
-              <input
-                type="range"
-                min={CAPTION_FONT_MIN_PX}
-                max={CAPTION_FONT_MAX_PX}
-                step={CAPTION_FONT_STEP_PX}
-                value={fontPx}
-                aria-label={t('captions.size')}
-                onChange={(e) => setManualFontPx(Number(e.target.value))}
-              />
-              <span className="num cap-font-num" aria-hidden="true">
-                {fontPx}
-              </span>
-              <button
-                type="button"
-                className="cap-btn"
-                aria-label={t('captions.font_larger')}
-                disabled={fontPx >= CAPTION_FONT_MAX_PX}
-                onClick={() => setManualFontPx(fontPx + CAPTION_FONT_STEP_PX)}
-              >
-                <Icon name="plus" size="s" />
-              </button>
-            </div>
-          </div>
         </div>
       </div>
 
-      {/* Scrollable, bottom-anchored caption canvas with auto-follow */}
       <div
         ref={canvasRef}
         className="cap-canvas"
@@ -656,7 +666,6 @@ export function CaptionsWindow() {
           ...nextCaption.scenes,
           band: {
             ...nextCaption.scenes.band,
-            // Switching into Band from inside the captions window must never lock out clicks.
             click_through: false,
             ...(bannerRect ? { geometry: bannerRect } : {}),
           },
@@ -719,6 +728,7 @@ export function CaptionsWindow() {
       onStop={() => void send({ do: 'Stop' })}
       onClose={() => void send({ do: 'Captions', show: false })}
       onReconnect={() => void send({ do: 'Reconnect' })}
+      onStartDrag={startWindowDrag}
     />
   );
 }

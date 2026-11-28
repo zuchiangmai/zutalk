@@ -56,6 +56,14 @@ body,
   min-height: 100%;
 }
 
+html:has(body[data-window="captions"]),
+body[data-window="captions"],
+body[data-window="captions"] > #root {
+  background: transparent;
+  height: 100vh;
+  overflow: hidden;
+}
+
 .zt {
   --paper: #fff;
   --wash: #F4FAF7;

@@ -1,7 +1,10 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import type { Command } from '$proto/Command';
 import { beginCityLoad, failCityLoad, getBus, say } from './channel';
 import { navigate } from './route';
+
+function ignoreDragError(): void {}
 
 function refusalCode(err: unknown): string {
   if (typeof err === 'string') return err;
@@ -51,4 +54,10 @@ export async function removeWithUndo(id: string): Promise<boolean> {
 /** Exports a privacy-safe diagnostic bundle via the core. */
 export function diagnose(): Promise<boolean> {
   return send({ do: 'Diagnose' });
+}
+
+/** Starts native OS window dragging for the current undecorated window when running in Tauri. */
+export function startWindowDrag(): void {
+  if (!('__TAURI_INTERNALS__' in globalThis)) return;
+  void getCurrentWindow().startDragging().catch(ignoreDragError);
 }

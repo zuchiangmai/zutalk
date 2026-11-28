@@ -554,5 +554,8 @@
   "settings.update_downloading": "发现新版本 {0}，正在下载…",
   "settings.update_up_to_date": "已是最新版本",
   "settings.update_failed": "未能检查更新，可稍后再试",
-  "settings.update_recording_wait": "新版本 {0} 已就绪，录音结束后即可更新"
+  "settings.update_recording_wait": "新版本 {0} 已就绪，录音结束后即可更新",
+  "settings.nav.general": "通用与录音",
+  "settings.nav.system": "诊断与更新",
+  "captions.drag_hint": "按住任意位置即可拖动字幕窗"
 }

@@ -668,12 +668,12 @@ fn start_frame(tree: &Tree, shared: Arc<FrameShared>) -> Kept {
     )
 }
 
-/// Derives each caption column's health from `verdicts`: column `j` uses lane `max(j, 1) - 1`,
-/// taking the worse of its `Sent` and `Heard` verdicts (`P1-17`).
-fn column_health(columns: usize, verdicts: &[Verdict]) -> Vec<Health> {
+/// Derives each caption column's health from `verdicts` using [`crate::live::frame::column_stream`],
+/// taking the worse of its lane's `Sent` and `Heard` verdicts (`P1-17`).
+fn column_health(streams: &[Stream], columns: usize, verdicts: &[Verdict]) -> Vec<Health> {
     (0..columns)
         .map(|j| {
-            let lane = j.saturating_sub(1) as u8;
+            let lane = crate::live::frame::column_stream(streams, j).map_or(0, |(s, _)| s) as u8;
             let sent = verdicts
                 .iter()
                 .find(|v| v.stage == Stage::Sent(lane))
@@ -823,6 +823,7 @@ fn advance_clock(
 struct WatchArgs {
     id: String,
     origin: Instant,
+    streams: Vec<Stream>,
     columns: usize,
     first_block_ms: Arc<AtomicU64>,
     gauges: Gauges,
@@ -892,7 +893,7 @@ async fn watch_task(mut args: WatchArgs) {
                     args.water_reg.set(next.clone());
                 }
 
-                let cols = column_health(args.columns, &verdicts);
+                let cols = column_health(&args.streams, args.columns, &verdicts);
                 args.health_tx.send_if_modified(|current| {
                     if *current != cols {
                         *current = cols;
@@ -1237,6 +1238,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                 lane_tx_hold = Some(lane_tx);
 
                 let (health_tx, health_rx) = watch::channel(vec![Health::Live; columns]);
+                let watch_streams = streams.clone();
                 let frame_shared = Arc::new(FrameShared {
                     id: start.id.clone(),
                     shown: start.about.shown.clone(),
@@ -1270,6 +1272,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     watch_task(WatchArgs {
                         id: start.id.clone(),
                         origin: started_at,
+                        streams: watch_streams,
                         columns,
                         first_block_ms: first_block_ms.clone(),
                         gauges: gauges.clone(),

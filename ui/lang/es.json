@@ -554,5 +554,8 @@
   "settings.update_downloading": "Descargando la versión {0}…",
   "settings.update_up_to_date": "Actualizado",
   "settings.update_failed": "No se pudieron buscar actualizaciones",
-  "settings.update_recording_wait": "La versión {0} está lista — termina de grabar para actualizar"
+  "settings.update_recording_wait": "La versión {0} está lista — termina de grabar para actualizar",
+  "settings.nav.general": "General y audio",
+  "settings.nav.system": "Diagnóstico y actualizaciones",
+  "captions.drag_hint": "Arrastra para mover la ventana de subtítulos"
 }

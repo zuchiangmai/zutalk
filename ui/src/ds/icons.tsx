@@ -46,7 +46,8 @@ export type IconName =
   | 'pin'
   | 'pin-off'
   | 'minimize'
-  | 'minus';
+  | 'minus'
+  | 'grip';
 
 const PATHS: Record<IconName, ReactNode> = {
   lock: (
@@ -179,6 +180,16 @@ const PATHS: Record<IconName, ReactNode> = {
   'pin-off': <path d="M3 3l18 18M12 17v5M9 4h6l-1 6 3 3v1h-5M7 14v-1l2.2-2.2" />,
   minimize: <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" />,
   minus: <path d="M5 12h14" />,
+  grip: (
+    <>
+      <circle cx="9" cy="6" r="1.35" />
+      <circle cx="15" cy="6" r="1.35" />
+      <circle cx="9" cy="12" r="1.35" />
+      <circle cx="15" cy="12" r="1.35" />
+      <circle cx="9" cy="18" r="1.35" />
+      <circle cx="15" cy="18" r="1.35" />
+    </>
+  ),
 };
 
 export type IconProps = {

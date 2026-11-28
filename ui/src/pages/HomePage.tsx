@@ -375,7 +375,7 @@ export function HomePage() {
         }
       }}
       onGoLive={() => go({ page: 'live' })}
-      onOpenSettings={() => go({ page: 'settings' })}
+      onOpenSettings={() => go({ page: 'settings', section: 'general' })}
       onOpenKnowledge={() => go({ page: 'knowledge' })}
       onRefreshDevices={() => void send({ do: 'RefreshDevices' })}
     />

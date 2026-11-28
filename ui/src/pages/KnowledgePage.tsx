@@ -162,7 +162,7 @@ export type KnowledgeViewProps = {
   topic: Topic | null;
   loading?: boolean;
   languages: readonly string[];
-  onBack: () => void;
+  onBack?: () => void;
   onSelectTopic: (id: string) => void;
   onCreateTopic: (name: string) => void;
   onSaveTopic: (topic: Topic) => void;
@@ -250,17 +250,19 @@ export function KnowledgeView({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       <header className="top" style={{ padding: '0 28px' }}>
-        <Pill
-          quiet
-          onClick={() => {
-            commitDraftText();
-            onBack();
-          }}
-        >
-          <Icon name="chevron-left" size="s" />
-          {t('nav.settings')}
-        </Pill>
-        <h1 className="read" style={{ margin: '0 0 0 4px', fontSize: 20, fontWeight: 700 }}>
+        {onBack && (
+          <Pill
+            quiet
+            onClick={() => {
+              commitDraftText();
+              onBack();
+            }}
+          >
+            <Icon name="chevron-left" size="s" />
+            {t('nav.settings')}
+          </Pill>
+        )}
+        <h1 className="read" style={{ margin: onBack ? '0 0 0 4px' : 0, fontSize: 20, fontWeight: 700 }}>
           {t('knowledge.title')}
         </h1>
       </header>
@@ -708,7 +710,13 @@ export function KnowledgeView({
 }
 
 /** Thin bus-connected Knowledge Base page container. */
-export function KnowledgePage({ initialTopicId }: { initialTopicId?: string }) {
+export function KnowledgePage({
+  initialTopicId,
+  embedded = false,
+}: {
+  initialTopicId?: string;
+  embedded?: boolean;
+}) {
   const state = useSource(stateSource);
   useSource(langSource);
   const [selectedId, setSelectedId] = useState<string>(initialTopicId || ALWAYS_TOPIC_ID);
@@ -761,7 +769,7 @@ export function KnowledgePage({ initialTopicId }: { initialTopicId?: string }) {
       topic={topicQuery.data ?? null}
       loading={topicQuery.status === 'idle' || topicQuery.status === 'loading'}
       languages={state?.languages ?? ['en', 'zh', 'th', 'ja', 'ko', 'fr', 'de', 'es']}
-      onBack={() => go({ page: 'settings' })}
+      onBack={embedded ? undefined : () => go({ page: 'settings' })}
       onSelectTopic={setSelectedId}
       onCreateTopic={handleCreateTopic}
       onSaveTopic={(topic) => void send({ do: 'SaveTopic', topic })}

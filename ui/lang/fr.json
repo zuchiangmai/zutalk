@@ -554,5 +554,8 @@
   "settings.update_downloading": "Téléchargement de la version {0}…",
   "settings.update_up_to_date": "À jour",
   "settings.update_failed": "Impossible de vérifier les mises à jour",
-  "settings.update_recording_wait": "La version {0} est prête — terminez l’enregistrement pour mettre à jour"
+  "settings.update_recording_wait": "La version {0} est prête — terminez l’enregistrement pour mettre à jour",
+  "settings.nav.general": "Général et audio",
+  "settings.nav.system": "Diagnostic et mises à jour",
+  "captions.drag_hint": "Glisser pour déplacer la fenêtre de sous-titres"
 }

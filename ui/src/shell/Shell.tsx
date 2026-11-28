@@ -3,7 +3,9 @@ import type { LibraryFilter } from '$proto/LibraryFilter';
 import {
   diagnose,
   go,
+  isSettingsRoute,
   langSource,
+  leaveSettings,
   noticesSource,
   openIdentitySheet,
   overlaySource,
@@ -37,6 +39,7 @@ import { SettingsPage } from '../pages/SettingsPage';
 import { CommandPalette } from './CommandPalette';
 import { HealthOverlayConnected } from './HealthOverlay';
 import { NoticeToast } from './NoticeToast';
+import { SettingsSidebarConnected } from './SettingsSidebar';
 import { LIBRARY_SIDEBAR_RECENT_ROWS, Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 
@@ -59,11 +62,11 @@ export function Shell() {
   const notices = useSource(noticesSource);
   const theme = useSource(resolvedThemeSource);
   const overlayOpen = useSource(overlaySource);
-  // Subscribe to language changes so every shell text re-renders when UI language switches.
   useSource(langSource);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const inSettings = isSettingsRoute(route);
 
   const tzOffsetMin = useMemo(() => -new Date().getTimezoneOffset(), []);
   const recentQuery = useQuery({
@@ -88,15 +91,35 @@ export function Shell() {
       } else if (e.altKey && e.key.toLowerCase() === 'h') {
         e.preventDefault();
         toggleOverlay();
+      } else if (e.key === 'Escape' && inSettings && !paletteOpen && !e.defaultPrevented) {
+        const target = e.target;
+        if (
+          !(
+            target instanceof Element &&
+            target.closest('input, textarea, select, [role="dialog"], [role="menu"]')
+          )
+        ) {
+          e.preventDefault();
+          leaveSettings();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [inSettings, paletteOpen]);
 
   const liveElapsedMs = session ? Math.max(0, nowMs - session.started) : 0;
   const captionsClickThrough = Boolean(
     state?.captions && activeStyle(state.setup.caption).click_through,
+  );
+  const host = state?.host ?? { is: 'Idle' };
+  const liveOutbound = Boolean(
+    session?.outbound ||
+      (host.is === 'Live' && host.outbound) ||
+      (host.is === 'Armed' && host.captions),
+  );
+  const hasUpdate = Boolean(
+    state?.update || state?.update_status.is === 'Ready',
   );
 
   const unlockCaptionsClickThrough = () => {
@@ -111,22 +134,40 @@ export function Shell() {
   };
 
   return (
-    <div className="zt zt-shell" data-theme={theme} data-page={route.page}>
-      <Sidebar
-        recent={recentQuery.data?.rows ?? []}
-        summary={summaryQuery.data}
-        session={session}
-        liveElapsedMs={liveElapsedMs}
-        spokenLanguages={state?.setup.spoken ?? []}
-        route={route}
-        me={state?.me ?? null}
-        handle={state?.handle ?? null}
-        hasUpdate={Boolean(state?.update)}
-        nowMs={nowMs}
-        onGo={go}
-        onOpenSearch={() => setPaletteOpen(true)}
-        onOpenIdentity={() => openIdentitySheet('ask')}
-      />
+    <div
+      className="zt zt-shell"
+      data-theme={theme}
+      data-page={route.page}
+      data-workspace={inSettings ? 'settings' : 'app'}
+    >
+      {inSettings ? (
+        <SettingsSidebarConnected
+          route={route}
+          session={session}
+          liveElapsedMs={liveElapsedMs}
+          liveOutbound={liveOutbound}
+          hasUpdate={hasUpdate}
+          version={state?.version ?? null}
+          me={state?.me ?? null}
+          handle={state?.handle ?? null}
+        />
+      ) : (
+        <Sidebar
+          recent={recentQuery.data?.rows ?? []}
+          summary={summaryQuery.data}
+          session={session}
+          liveElapsedMs={liveElapsedMs}
+          spokenLanguages={state?.setup.spoken ?? []}
+          route={route}
+          me={state?.me ?? null}
+          handle={state?.handle ?? null}
+          hasUpdate={hasUpdate}
+          nowMs={nowMs}
+          onGo={go}
+          onOpenSearch={() => setPaletteOpen(true)}
+          onOpenIdentity={() => openIdentitySheet('ask')}
+        />
+      )}
 
       <main className="main">
         {captionsClickThrough && (
@@ -139,13 +180,9 @@ export function Shell() {
             </Pill>
           </div>
         )}
-        {route.page !== 'live' &&
-          route.page !== 'host' &&
-          route.page !== 'outbound' &&
-          route.page !== 'captions' &&
-          route.page !== 'knowledge' && (
+        {!inSettings && route.page !== 'live' && route.page !== 'host' && (
           <TopBar
-            host={state?.host ?? { is: 'Idle' }}
+            host={host}
             session={session}
             update={state?.update ?? null}
             recording={session !== null}
@@ -183,13 +220,13 @@ export function Shell() {
         ) : route.page === 'library' ? (
           <LibraryPage initialMonth={route.month ?? null} />
         ) : route.page === 'outbound' ? (
-          <OutboundPage />
+          <OutboundPage embedded />
         ) : route.page === 'captions' ? (
-          <CaptionScenesPage />
+          <CaptionScenesPage embedded />
         ) : route.page === 'knowledge' ? (
-          <KnowledgePage initialTopicId={route.topicId} />
+          <KnowledgePage initialTopicId={route.topicId} embedded />
         ) : (
-          <SettingsPage />
+          <SettingsPage section={route.section ?? 'account'} />
         )}
 
         <NoticeToast

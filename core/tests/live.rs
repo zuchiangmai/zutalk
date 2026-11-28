@@ -50,6 +50,10 @@ fn one_language_is_transcribed_two_are_translated_both_ways_each_further_one_one
     assert_eq!(plan(&strings(&["en"])), [Stream::Transcribe]);
     assert_eq!(plan(&strings(&["en", "zh"])), [two_way()]);
     assert_eq!(
+        plan(&strings(&["en", "zh", "th"])),
+        [Stream::OneWay("en".into()), Stream::OneWay("zh".into()), Stream::OneWay("th".into())]
+    );
+    assert_eq!(
         plan(&strings(&["en", "zh", "th", "ja"])),
         [two_way(), Stream::OneWay("th".into()), Stream::OneWay("ja".into())]
     );

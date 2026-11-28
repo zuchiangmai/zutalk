@@ -21,6 +21,7 @@ import {
   computeAutoFontPx,
   computeBannerRect,
   effectiveBgAlpha,
+  effectiveVisibleLines,
   isCaptionQuiet,
   reconcileFollowing,
   sceneSummary,
@@ -571,5 +572,64 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
 
     rerender(<ViewerView live={[]} endCode="offline" status="error" theme="dark" />);
     expect(screen.getByRole('status').textContent).toContain('Offline');
+  });
+
+  it('CaptionsWindowView_initiates_drag_anywhere_except_controls_and_honors_lines_and_3_lang_grid', () => {
+    const onStartDrag = vi.fn();
+    const desk3Font = computeAutoFontPx(900, 220, 3, 'Audience');
+    expect(desk3Font).toBeGreaterThanOrEqual(24);
+    expect(computeAdaptiveColumns(900, 3, desk3Font, 'Audience')).toBe(3);
+    expect(effectiveVisibleLines({ lines: 1 }, 'SelfView', 220, 26, 'Audience')).toBe(1);
+    expect(effectiveVisibleLines({ lines: 3 }, 'SelfView', 220, 26, 'Audience')).toBe(3);
+    expect(effectiveVisibleLines({ lines: 1 }, 'Stage', 1080, 30, 'Audience')).toBe(8);
+
+    const oneLinePrefs = updateActiveStyle(structuredClone(DEFAULT_CAPTION_PREFS), { lines: 1 });
+    const frame: Frame = { t_audio: 3_000, columns: makeColumns(false) };
+
+    const { container, rerender } = render(
+      <CaptionsWindowView
+        frame={frame}
+        session={makeSession(false)}
+        mode="Audience"
+        prefs={oneLinePrefs}
+        outbound={false}
+        onToggleMode={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onStartDrag={onStartDrag}
+      />,
+    );
+
+    expect(screen.queryByText('我们从第三章开始。')).toBeNull();
+    expect(screen.getByText('记忆里的城')).toBeTruthy();
+
+    fireEvent.mouseDown(screen.getByText('记忆里的城'), { button: 0 });
+    expect(onStartDrag).toHaveBeenCalledTimes(1);
+
+    fireEvent.mouseDown(container.querySelector('.caps')!, { button: 0 });
+    expect(onStartDrag).toHaveBeenCalledTimes(2);
+
+    fireEvent.mouseDown(screen.getByRole('button', { name: 'Pause' }), { button: 0 });
+    expect(onStartDrag).toHaveBeenCalledTimes(2);
+
+    fireEvent.mouseDown(screen.getByRole('slider', { name: 'Size' }), { button: 0 });
+    expect(onStartDrag).toHaveBeenCalledTimes(2);
+
+    const bandPrefs: CaptionPrefs = { ...structuredClone(DEFAULT_CAPTION_PREFS), scene: 'Band' };
+    rerender(
+      <CaptionsWindowView
+        frame={frame}
+        session={makeSession(false)}
+        mode="Audience"
+        prefs={bandPrefs}
+        outbound={false}
+        onToggleMode={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onStartDrag={onStartDrag}
+      />,
+    );
+    fireEvent.mouseDown(screen.getByText('记忆里的城'), { button: 0 });
+    expect(onStartDrag).toHaveBeenCalledTimes(2);
   });
 });

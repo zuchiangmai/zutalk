@@ -337,7 +337,7 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
       exporters={state?.exporters ?? ['markdown', 'srt', 'vtt']}
       onChangeTitle={(text) => void send({ do: 'Change', id, change: { what: 'Title', text } })}
       onRefine={() => void send({ do: 'Refine', id })}
-      onOpenSettings={() => go({ page: 'settings' })}
+      onOpenSettings={() => go({ page: 'settings', section: 'quota' })}
       onOpenReader={() => go({ page: 'reader', id })}
       onCopy={handleCopy}
       onExport={handleExport}

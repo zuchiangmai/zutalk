@@ -5,6 +5,7 @@ import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import {
   LANGS,
+  type SettingsSection,
   type ThemePref,
   clock,
   diagnose,
@@ -60,12 +61,28 @@ function decodeKeep(val: string): number | null {
   return val === 'always' ? null : Number(val);
 }
 
+function sectionTitle(section: SettingsSection | 'all'): string {
+  switch (section) {
+    case 'account':
+      return t('s.identity');
+    case 'quota':
+      return t('settings.quota_section');
+    case 'general':
+      return t('settings.nav.general');
+    case 'system':
+      return t('settings.nav.system');
+    case 'all':
+      return t('nav.settings');
+  }
+}
+
 export type SettingsViewProps = {
   state: State;
   topicsCount: number;
   theme: ThemePref;
   overlayOpen: boolean;
   recording: boolean;
+  section?: SettingsSection | 'all';
   onOpenIdentity: (step: 'ask' | 'login' | 'create' | 'recover') => void;
   onSignOut: () => void;
   onRefreshQuota: () => void;
@@ -84,13 +101,14 @@ export type SettingsViewProps = {
   onOpenCaptions?: () => void;
 };
 
-/** Pure presentational Settings page (Settings.dc.html + P4 identity, daily quota, and local adoption). */
+/** Pure presentational Settings page supporting focused category sections or full standalone view. */
 export function SettingsView({
   state,
   topicsCount,
   theme,
   overlayOpen,
   recording,
+  section = 'all',
   onOpenIdentity,
   onSignOut,
   onRefreshQuota,
@@ -131,313 +149,303 @@ export function SettingsView({
     { id: 'openrouter', label: t('settings.quota_service_openrouter') },
   ];
 
+  const showAll = section === 'all';
+  const readyVersion =
+    state.update ??
+    (state.update_status.is === 'Ready' ? state.update_status.version : null);
+  const updateBusy =
+    state.update_status.is === 'Checking' || state.update_status.is === 'Downloading';
+
   return (
     <div className="page">
-      <h1 className="page-t">{t('nav.settings')}</h1>
+      <h1 className="page-t">{sectionTitle(section)}</h1>
 
-      {/* Identity */}
-      <section className="group">
-        <h2 className="h">{t('s.identity')}</h2>
-        {state.me ? (
-          <div className="line">
-            <span
-              className="avatar"
-              style={{ width: 36, height: 36, fontSize: 15 }}
-              aria-hidden="true"
-            >
-              {avatarInitial(state.handle, state.me)}
-            </span>
-            <span className="grow" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              <span style={{ fontSize: 15, fontWeight: 600 }}>
-                {state.handle ? `@${state.handle}` : shortDid(state.me)}
-              </span>
-              {state.handle && (
-                <span className="mono" style={{ color: 'var(--ink3)' }}>
-                  {shortDid(state.me)}
-                </span>
-              )}
-            </span>
-            <Pill onClick={onSignOut}>{t('signout')}</Pill>
-          </div>
-        ) : (
-          <div className="line">
-            <Tag>{t('identity.local')}</Tag>
-            <span className="spacer" />
-            <Pill onClick={() => onOpenIdentity('login')}>{t('signin')}</Pill>
-            <Pill onClick={() => onOpenIdentity('create')}>{t('identity.ask.create')}</Pill>
-            <Pill quiet onClick={() => onOpenIdentity('recover')}>
-              {t('identity.recover.submit')}
-            </Pill>
-          </div>
-        )}
-
-        {state.rotation_unsaved && (
-          <div className="line" style={{ marginTop: 8 }}>
-            <span className="k">{t('recovery')}</span>
-            <Tag tone="warn">{t('settings.recovery_unsaved')}</Tag>
-            <span className="spacer" />
-            <Pill onClick={onCopyRotation}>{t('act.copy')}</Pill>
-            <Pill onClick={onRotationSaved}>{t('recovery.saved')}</Pill>
-          </div>
-        )}
-
-        {showAdoptBanner && (
-          <div className="card adopt-banner">
-            <span className="grow k">
-              {t('settings.local_adopted', state.local_shelf.recordings)}
-            </span>
-            <InlineConfirm
-              label={t('settings.local_discard')}
-              confirmLabel={t('settings.local_discard_confirm')}
-              onConfirm={onDiscardLocal}
-              disabled={recording}
-            />
-          </div>
-        )}
-      </section>
-
-      {/* Community daily quota & own API keys */}
-      <section className="group">
-        <h2 className="h">{t('settings.quota_section')}</h2>
-
-        <div className="card quota-card">
+      {(showAll || section === 'account') && (
+        <section className="group">
+          {showAll && <h2 className="h">{t('s.identity')}</h2>}
           {state.me ? (
-            <>
-              <div className="line" style={{ minHeight: 0 }}>
-                <span style={{ fontSize: 14, fontWeight: 600 }}>
-                  {t('settings.quota_community')}
+            <div className="line">
+              <span
+                className="avatar"
+                style={{ width: 36, height: 36, fontSize: 15 }}
+                aria-hidden="true"
+              >
+                {avatarInitial(state.handle, state.me)}
+              </span>
+              <span className="grow" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span style={{ fontSize: 15, fontWeight: 600 }}>
+                  {state.handle ? `@${state.handle}` : shortDid(state.me)}
                 </span>
-                <Tag>{t('settings.quota_resets_daily')}</Tag>
-                <span className="spacer" />
-                {state.left !== null && (
-                  <span className="k num">{t('left', clock(state.left))}</span>
+                {state.handle && (
+                  <span className="mono" style={{ color: 'var(--ink3)' }}>
+                    {shortDid(state.me)}
+                  </span>
                 )}
-                <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
-              </div>
-
-              {state.quota ? (
-                <div className="quota-grid">
-                  {quotaServices.map(({ id, label }) => {
-                    const sq = findServiceQuota(state.quota, id);
-                    const remaining = sq?.remaining ?? 0;
-                    const limit = sq?.limit ?? 0;
-                    const pct = quotaPercent(remaining, limit);
-                    const exhausted = limit > 0 && remaining === 0;
-                    return (
-                      <div key={id} className="quota-row">
-                        <span className="k">{label}</span>
-                        <span className="bar">
-                          <i className={exhausted ? 'warn' : undefined} style={{ width: `${pct}%` }} />
-                        </span>
-                        <span className="k quota-count">
-                          <span className="num">
-                            {t('settings.quota_remaining_today', remaining, limit)}
-                          </span>
-                          {exhausted && <Tag tone="warn">{t('settings.quota_exhausted')}</Tag>}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="k" style={{ margin: 0 }}>
-                  {t('settings.quota_loading')}
-                </p>
-              )}
-            </>
+              </span>
+              <Pill onClick={onSignOut}>{t('signout')}</Pill>
+            </div>
           ) : (
-            <div className="line" style={{ minHeight: 0 }}>
-              <span className="grow k">{t('settings.quota_signin_tip')}</span>
-              <Pill onClick={() => onOpenIdentity('ask')}>{t('signin')}</Pill>
+            <div className="line">
+              <Tag>{t('identity.local')}</Tag>
+              <span className="spacer" />
+              <Pill onClick={() => onOpenIdentity('login')}>{t('signin')}</Pill>
+              <Pill onClick={() => onOpenIdentity('create')}>{t('identity.ask.create')}</Pill>
+              <Pill quiet onClick={() => onOpenIdentity('recover')}>
+                {t('identity.recover.submit')}
+              </Pill>
             </div>
           )}
-        </div>
 
-        <div className="line" style={{ marginTop: 16 }}>
-          <span className="k">{t('settings.own_keys')}</span>
-          <Tag>{t('settings.own_keys_precedence')}</Tag>
-        </div>
-
-        {state.keys.map(([service, from]) => {
-          const badge = keyFromView(from);
-          const inputVal = keyInputs[service] ?? '';
-          const label =
-            service === 'soniox'
-              ? t('key.soniox')
-              : service === 'openrouter'
-                ? t('key.openrouter')
-                : service;
-          const displayName =
-            service === 'soniox'
-              ? 'Soniox'
-              : service === 'openrouter'
-                ? 'OpenRouter'
-                : service;
-          return (
-            <form
-              key={service}
-              className="line"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const trimmed = inputVal.trim();
-                if (!trimmed) return;
-                onOwnKey(service, trimmed);
-                // Clear key material immediately from React component memory (Principle 6).
-                setKeyInputs((prev) => ({ ...prev, [service]: '' }));
-              }}
-            >
-              <span style={{ width: 96, fontWeight: 500 }}>{displayName}</span>
-              <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(badge.labelKey)}</Tag>
+          {state.rotation_unsaved && (
+            <div className="line" style={{ marginTop: 8 }}>
+              <span className="k">{t('recovery')}</span>
+              <Tag tone="warn">{t('settings.recovery_unsaved')}</Tag>
               <span className="spacer" />
-              <input
-                className="field"
-                type="password"
-                autoComplete="off"
-                aria-label={label}
-                placeholder={t('settings.key_placeholder')}
-                value={inputVal}
-                onChange={(e) =>
-                  setKeyInputs((prev) => ({ ...prev, [service]: e.target.value }))
-                }
-                style={{ width: 176 }}
-              />
-              <Pill type="submit" disabled={!inputVal.trim()}>
-                {t('save')}
-              </Pill>
-              {from === 'Own' && (
-                <Pill quiet onClick={() => onOwnKey(service, null)}>
-                  {t('remove')}
-                </Pill>
-              )}
-            </form>
-          );
-        })}
-      </section>
+              <Pill onClick={onCopyRotation}>{t('act.copy')}</Pill>
+              <Pill onClick={onRotationSaved}>{t('recovery.saved')}</Pill>
+            </div>
+          )}
 
-      {/* Audio retention */}
-      <section className="group">
-        <h2 className="h">{t('home.keep')}</h2>
-        <div className="line">
-          <Seg
-            options={keepOptions}
-            value={encodeKeep(state.setup.keep)}
-            ariaLabel={t('home.keep')}
-            onChange={(val) => onSetup({ ...state.setup, keep: decodeKeep(val) })}
-          />
-        </div>
-        <p className="k" style={{ marginTop: 8 }}>
-          {t('keep.tip')}
-        </p>
-      </section>
-
-      {/* Language & Appearance */}
-      <section className="group">
-        <h2 className="h">{t('s.language')}</h2>
-        <div className="line">
-          <select
-            className="field"
-            aria-label={t('s.language')}
-            value={state.setup.language ?? ''}
-            onChange={(e) =>
-              onSetup({
-                ...state.setup,
-                language: e.target.value === '' ? null : e.target.value,
-              })
-            }
-          >
-            <option value="">{t('lang.system')}</option>
-            {sortedLangs.map((code) => (
-              <option key={code} value={code}>
-                {langName(code, code)}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <h2 className="h" style={{ marginTop: 18 }}>
-          {t('settings.appearance')}
-        </h2>
-        <div className="line">
-          <Seg
-            options={themeOptions}
-            value={theme}
-            ariaLabel={t('settings.appearance')}
-            onChange={onThemeChange}
-          />
-        </div>
-      </section>
-
-      {/* Knowledge base entry card */}
-      <section className="group">
-        <h2 className="h">{t('knowledge.title')}</h2>
-        <div className="card">
-          <div className="line" style={{ minHeight: 0 }}>
-            <span className="grow" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 14, fontWeight: 600 }}>{t('knowledge.title')}</span>
-                <Tag>{t('knowledge.topics_count', topicsCount)}</Tag>
+          {showAdoptBanner && (
+            <div className="card adopt-banner">
+              <span className="grow k">
+                {t('settings.local_adopted', state.local_shelf.recordings)}
               </span>
-              <span className="k">{t('knowledge.send_notice')}</span>
-            </span>
-            <Pill onClick={onOpenKnowledge}>
-              {t('knowledge.open')}
-              <Icon name="chevron-right" size="s" />
-            </Pill>
-          </div>
-        </div>
-      </section>
-
-      {/* Caption window scenes */}
-      {onOpenCaptions && (
-        <section className="group">
-          <h2 className="h">{t('captions')}</h2>
-          <div className="line">
-            <span className="grow k">{t('captions.settings_tip')}</span>
-            <Pill onClick={onOpenCaptions}>
-              {t('captions.settings')}
-              <Icon name="chevron-right" size="s" />
-            </Pill>
-          </div>
+              <InlineConfirm
+                label={t('settings.local_discard')}
+                confirmLabel={t('settings.local_discard_confirm')}
+                onConfirm={onDiscardLocal}
+                disabled={recording}
+              />
+            </div>
+          )}
         </section>
       )}
 
-      {/* Outbound overview */}
-      {onOpenOutbound && (
+      {(showAll || section === 'quota') && (
         <section className="group">
-          <h2 className="h">{t('outbound.title')}</h2>
-          <div className="line">
-            <span className="grow k">{t('settings.outbound_tip')}</span>
-            <Pill onClick={onOpenOutbound}>
-              {t('outbound.title')}
-              <Icon name="chevron-right" size="s" />
-            </Pill>
+          {showAll && <h2 className="h">{t('settings.quota_section')}</h2>}
+
+          <div className="card quota-card">
+            {state.me ? (
+              <>
+                <div className="line" style={{ minHeight: 0 }}>
+                  <span style={{ fontSize: 14, fontWeight: 600 }}>
+                    {t('settings.quota_community')}
+                  </span>
+                  <Tag>{t('settings.quota_resets_daily')}</Tag>
+                  <span className="spacer" />
+                  {state.left !== null && (
+                    <span className="k num">{t('left', clock(state.left))}</span>
+                  )}
+                  <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
+                </div>
+
+                {state.quota ? (
+                  <div className="quota-grid">
+                    {quotaServices.map(({ id, label }) => {
+                      const sq = findServiceQuota(state.quota, id);
+                      const remaining = sq?.remaining ?? 0;
+                      const limit = sq?.limit ?? 0;
+                      const pct = quotaPercent(remaining, limit);
+                      const exhausted = limit > 0 && remaining === 0;
+                      return (
+                        <div key={id} className="quota-row">
+                          <span className="k">{label}</span>
+                          <span className="bar">
+                            <i className={exhausted ? 'warn' : undefined} style={{ width: `${pct}%` }} />
+                          </span>
+                          <span className="k quota-count">
+                            <span className="num">
+                              {t('settings.quota_remaining_today', remaining, limit)}
+                            </span>
+                            {exhausted && <Tag tone="warn">{t('settings.quota_exhausted')}</Tag>}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="k" style={{ margin: 0 }}>
+                    {t('settings.quota_loading')}
+                  </p>
+                )}
+              </>
+            ) : (
+              <div className="line" style={{ minHeight: 0 }}>
+                <span className="grow k">{t('settings.quota_signin_tip')}</span>
+                <Pill onClick={() => onOpenIdentity('ask')}>{t('signin')}</Pill>
+              </div>
+            )}
           </div>
+
+          <div className="line" style={{ marginTop: 16 }}>
+            <span className="k">{t('settings.own_keys')}</span>
+            <Tag>{t('settings.own_keys_precedence')}</Tag>
+          </div>
+
+          {state.keys.map(([service, from]) => {
+            const badge = keyFromView(from);
+            const inputVal = keyInputs[service] ?? '';
+            const label =
+              service === 'soniox'
+                ? t('key.soniox')
+                : service === 'openrouter'
+                  ? t('key.openrouter')
+                  : service;
+            const displayName =
+              service === 'soniox'
+                ? 'Soniox'
+                : service === 'openrouter'
+                  ? 'OpenRouter'
+                  : service;
+            return (
+              <form
+                key={service}
+                className="line"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = inputVal.trim();
+                  if (!trimmed) return;
+                  onOwnKey(service, trimmed);
+                  setKeyInputs((prev) => ({ ...prev, [service]: '' }));
+                }}
+              >
+                <span style={{ width: 96, fontWeight: 500 }}>{displayName}</span>
+                <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(badge.labelKey)}</Tag>
+                <span className="spacer" />
+                <input
+                  className="field"
+                  type="password"
+                  autoComplete="off"
+                  aria-label={label}
+                  placeholder={t('settings.key_placeholder')}
+                  value={inputVal}
+                  onChange={(e) =>
+                    setKeyInputs((prev) => ({ ...prev, [service]: e.target.value }))
+                  }
+                  style={{ width: 176 }}
+                />
+                <Pill type="submit" disabled={!inputVal.trim()}>
+                  {t('save')}
+                </Pill>
+                {from === 'Own' && (
+                  <Pill quiet onClick={() => onOwnKey(service, null)}>
+                    {t('remove')}
+                  </Pill>
+                )}
+              </form>
+            );
+          })}
         </section>
       )}
 
-      {/* Diagnostics & Runtime Health Overlay */}
-      <section className="group">
-        <h2 className="h">{t('settings.diagnostics')}</h2>
-        <div className="line">
-          <span className="grow k">{t('settings.diagnose_tip')}</span>
-          <Pill onClick={onDiagnose}>{t('diagnose')}</Pill>
-        </div>
-        <div className="line">
-          <span className="grow">{t('settings.overlay_toggle')}</span>
-          <Pill active={overlayOpen} aria-pressed={overlayOpen} onClick={onToggleOverlay}>
-            {overlayOpen ? t('settings.overlay_on') : t('settings.overlay_off')}
-          </Pill>
-        </div>
-      </section>
+      {(showAll || section === 'general') && (
+        <>
+          <section className="group">
+            <h2 className="h">{t('s.language')}</h2>
+            <div className="line">
+              <select
+                className="field"
+                aria-label={t('s.language')}
+                value={state.setup.language ?? ''}
+                onChange={(e) =>
+                  onSetup({
+                    ...state.setup,
+                    language: e.target.value === '' ? null : e.target.value,
+                  })
+                }
+              >
+                <option value="">{t('lang.system')}</option>
+                {sortedLangs.map((code) => (
+                  <option key={code} value={code}>
+                    {langName(code, code)}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-      {/* Version & updates */}
-      {(() => {
-        const readyVersion =
-          state.update ??
-          (state.update_status.is === 'Ready' ? state.update_status.version : null);
-        const updateBusy =
-          state.update_status.is === 'Checking' || state.update_status.is === 'Downloading';
-        return (
+            <h2 className="h" style={{ marginTop: 18 }}>
+              {t('settings.appearance')}
+            </h2>
+            <div className="line">
+              <Seg
+                options={themeOptions}
+                value={theme}
+                ariaLabel={t('settings.appearance')}
+                onChange={onThemeChange}
+              />
+            </div>
+          </section>
+
+          <section className="group">
+            <h2 className="h">{t('home.keep')}</h2>
+            <div className="line">
+              <Seg
+                options={keepOptions}
+                value={encodeKeep(state.setup.keep)}
+                ariaLabel={t('home.keep')}
+                onChange={(val) => onSetup({ ...state.setup, keep: decodeKeep(val) })}
+              />
+            </div>
+            <p className="k" style={{ marginTop: 8 }}>
+              {t('keep.tip')}
+            </p>
+          </section>
+        </>
+      )}
+
+      {showAll && (
+        <>
+          <section className="group">
+            <h2 className="h">{t('knowledge.title')}</h2>
+            <div className="card">
+              <div className="line" style={{ minHeight: 0 }}>
+                <span className="grow" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 14, fontWeight: 600 }}>{t('knowledge.title')}</span>
+                    <Tag>{t('knowledge.topics_count', topicsCount)}</Tag>
+                  </span>
+                  <span className="k">{t('knowledge.send_notice')}</span>
+                </span>
+                <Pill onClick={onOpenKnowledge}>
+                  {t('knowledge.open')}
+                  <Icon name="chevron-right" size="s" />
+                </Pill>
+              </div>
+            </div>
+          </section>
+
+          {onOpenCaptions && (
+            <section className="group">
+              <h2 className="h">{t('captions')}</h2>
+              <div className="line">
+                <span className="grow k">{t('captions.settings_tip')}</span>
+                <Pill onClick={onOpenCaptions}>
+                  {t('captions.settings')}
+                  <Icon name="chevron-right" size="s" />
+                </Pill>
+              </div>
+            </section>
+          )}
+
+          {onOpenOutbound && (
+            <section className="group">
+              <h2 className="h">{t('outbound.title')}</h2>
+              <div className="line">
+                <span className="grow k">{t('settings.outbound_tip')}</span>
+                <Pill onClick={onOpenOutbound}>
+                  {t('outbound.title')}
+                  <Icon name="chevron-right" size="s" />
+                </Pill>
+              </div>
+            </section>
+          )}
+        </>
+      )}
+
+      {(showAll || section === 'system') && (
+        <>
           <section className="group">
             <h2 className="h">{t('settings.version_title')}</h2>
             <div className="line">
@@ -474,14 +482,28 @@ export function SettingsView({
               )}
             </div>
           </section>
-        );
-      })()}
+
+          <section className="group">
+            <h2 className="h">{t('settings.diagnostics')}</h2>
+            <div className="line">
+              <span className="grow k">{t('settings.diagnose_tip')}</span>
+              <Pill onClick={onDiagnose}>{t('diagnose')}</Pill>
+            </div>
+            <div className="line">
+              <span className="grow">{t('settings.overlay_toggle')}</span>
+              <Pill active={overlayOpen} aria-pressed={overlayOpen} onClick={onToggleOverlay}>
+                {overlayOpen ? t('settings.overlay_on') : t('settings.overlay_off')}
+              </Pill>
+            </div>
+          </section>
+        </>
+      )}
     </div>
   );
 }
 
 /** Bus-connected Settings page. */
-export function SettingsPage() {
+export function SettingsPage({ section = 'all' }: { section?: SettingsSection | 'all' }) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const theme = useSource(themeSource);
@@ -505,6 +527,7 @@ export function SettingsPage() {
       theme={theme}
       overlayOpen={overlayOpen}
       recording={session !== null}
+      section={section}
       onOpenIdentity={openIdentitySheet}
       onSignOut={() => void send({ do: 'SignOut' })}
       onRefreshQuota={() => void send({ do: 'RefreshQuota' })}

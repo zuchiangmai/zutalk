@@ -170,6 +170,37 @@ fn main() {
                 move |seq| handle_pushed.state::<Core>().pushed(seq),
                 move |ops| windows::apply_captions(&handle_captions, ops),
             );
+            if let Some(main_win) = app.get_webview_window("main") {
+                let main_close_handle = app.handle().clone();
+                let main_win_hide = main_win.clone();
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let _ = windows::hide_captions(&main_close_handle); // dropped: immediate idempotent OS hide when main window closes
+                        let sent = main_close_handle
+                            .state::<Core>()
+                            .send(Command::Captions { show: false });
+                        let _ = sent; // dropped: core closed on exit
+                        #[cfg(target_os = "macos")]
+                        {
+                            api.prevent_close();
+                            let _ = main_win_hide.hide(); // dropped: best-effort macOS window hide so Dock reopen restores main
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = (&api, &main_win_hide); // dropped: non-macOS closes main window and exits app
+                            main_close_handle.exit(0);
+                        }
+                    }
+                    WindowEvent::Destroyed => {
+                        let _ = windows::hide_captions(&main_close_handle); // dropped: hide captions if main window is destroyed
+                        let sent = main_close_handle
+                            .state::<Core>()
+                            .send(Command::Captions { show: false });
+                        let _ = sent; // dropped: core closed on exit
+                    }
+                    _ => {}
+                });
+            }
             if let Some(cap_win) = app.get_webview_window("captions") {
                 windows::prepare_captions_window(&cap_win);
                 let (geo_tx, geo_rx) =
@@ -249,8 +280,16 @@ fn main() {
         Ok(app) => {
             let exiting = Arc::new(AtomicBool::new(false));
             app.run(move |handle, event| match event {
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => {
+                    if let Some(main_win) = handle.get_webview_window("main") {
+                        let _ = main_win.show(); // dropped: best-effort restore when Dock icon is clicked
+                        let _ = main_win.set_focus(); // dropped: best-effort focus when Dock icon is clicked
+                    }
+                }
                 RunEvent::ExitRequested { api, .. } => {
                     if !exiting.swap(true, Ordering::AcqRel) {
+                        let _ = windows::hide_captions(handle); // dropped: ensure captions overlay hides on app exit
                         let core = handle.state::<Core>();
                         if core.is_hosting() {
                             api.prevent_exit();

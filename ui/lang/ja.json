@@ -554,5 +554,8 @@
   "settings.update_downloading": "バージョン {0} をダウンロード中…",
   "settings.update_up_to_date": "最新です",
   "settings.update_failed": "アップデートを確認できませんでした",
-  "settings.update_recording_wait": "バージョン {0} の準備完了 — 録音終了後に更新できます"
+  "settings.update_recording_wait": "バージョン {0} の準備完了 — 録音終了後に更新できます",
+  "settings.nav.general": "一般と音声",
+  "settings.nav.system": "診断とアップデート",
+  "captions.drag_hint": "ドラッグして字幕ウィンドウを移動"
 }

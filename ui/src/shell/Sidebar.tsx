@@ -227,26 +227,6 @@ export function Sidebar({
             <span className="side-foot-label">{t('nav.settings')}</span>
             {hasUpdate && <span className="side-update-dot" aria-hidden="true" />}
           </button>
-          <button
-            type="button"
-            className={`side-foot-icon${route.page === 'captions' ? ' on' : ''}`}
-            aria-label={t('captions.settings')}
-            title={t('captions.settings')}
-            aria-current={route.page === 'captions' ? 'page' : undefined}
-            onClick={() => onGo({ page: 'captions' })}
-          >
-            <Icon name="captions" size="s" />
-          </button>
-          <button
-            type="button"
-            className={`side-foot-icon${route.page === 'knowledge' ? ' on' : ''}`}
-            aria-label={t('knowledge.manage')}
-            title={t('knowledge.manage')}
-            aria-current={route.page === 'knowledge' ? 'page' : undefined}
-            onClick={() => onGo({ page: 'knowledge' })}
-          >
-            <Icon name="book" size="s" />
-          </button>
         </div>
 
         {me ? (

@@ -452,3 +452,79 @@ describe('HealthOverlay', () => {
     expect(onDiagnose).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('Standalone Settings workspace inside Shell', () => {
+  it('replaces recordings sidebar with SettingsSidebar, switches categories, and returns on Back', async () => {
+    const stop = startBus({
+      send: () => Promise.resolve(),
+      query: async (q): Promise<QueryReply> => {
+        if (q.view === 'Topics') {
+          return {
+            version: 1,
+            value: {
+              view: 'Topics',
+              data: [
+                {
+                  id: 'always',
+                  name: '',
+                  domain: '',
+                  pinned: true,
+                  terms_count: 4,
+                  size_chars: 64,
+                  updated_at: 1_760_000_000_000,
+                },
+              ],
+            },
+          };
+        }
+        if (q.view === 'LibrarySummary') {
+          return { version: 1, value: { view: 'LibrarySummary', data: { total: 5, months: [] } } };
+        }
+        if (q.view === 'Outbound') {
+          return { version: 1, value: { view: 'Outbound', data: [] } };
+        }
+        return { version: 1, value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: { ...EMPTY, version: '0.9.8' } });
+        return () => {};
+      },
+    });
+
+    try {
+      const { container } = render(<Shell />);
+      expect(container.querySelector('[data-workspace="app"]')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Search recordings' })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+      expect(container.querySelector('[data-workspace="settings"]')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Search recordings' })).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Identity' })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Quota & keys' }));
+      expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'quota' });
+      expect(screen.getByRole('heading', { name: 'Quota & keys' })).toBeTruthy();
+      expect(screen.getByLabelText('Soniox key')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'General & audio' }));
+      expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'general' });
+      expect(screen.getByRole('heading', { name: 'General & audio' })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Caption window' }));
+      expect(routeSource.getSnapshot()).toEqual({ page: 'captions' });
+      expect(container.querySelector('[data-workspace="settings"]')).toBeTruthy();
+      expect(container.querySelector('.screen .capwin')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Diagnostics & updates' }));
+      expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'system' });
+      expect(screen.getByText('Current version v0.9.8')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+      expect(routeSource.getSnapshot()).toEqual({ page: 'home' });
+      expect(container.querySelector('[data-workspace="app"]')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Search recordings' })).toBeTruthy();
+    } finally {
+      stop();
+    }
+  });
+});

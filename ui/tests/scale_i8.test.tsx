@@ -481,6 +481,7 @@ describe('I8 UI scale & fault visibility acceptance', () => {
       await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy());
 
       // 3. Command refusal ('busy') -> surfaces NoticeToast and can be dismissed
+      fireEvent.click(screen.getByRole('button', { name: 'Diagnostics & updates' }));
       await act(async () => {
         fireEvent.click(screen.getByRole('button', { name: 'Export diagnostics' }));
       });

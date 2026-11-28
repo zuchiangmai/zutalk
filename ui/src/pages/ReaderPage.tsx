@@ -793,7 +793,7 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
         void send({ do: 'RememberTerm', topic_id, said, written })
       }
       onRefine={() => void send({ do: 'Refine', id })}
-      onOpenSettings={() => go({ page: 'settings' })}
+      onOpenSettings={() => go({ page: 'settings', section: 'quota' })}
       onCopy={handleCopy}
       onExport={handleExport}
       onDestroyAudio={() => void send({ do: 'DestroyAudio', id })}

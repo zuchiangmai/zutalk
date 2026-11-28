@@ -67,15 +67,21 @@ pub enum Stream {
     OneWay(String),         // each line with its translation into this one
 }
 
-/// The streams that fill these columns (up to [`MAX_COLUMNS`]): one connection translates
-/// into one language, or both ways between two.
+/// The streams that fill these columns (up to [`MAX_COLUMNS`]): one connection transcribes a
+/// single language, translates both ways between two, opens three symmetric `OneWay` lanes for
+/// three languages so speaking any language translates into all three, and packs four into three.
 pub fn plan(shown: &[String]) -> Vec<Stream> {
-    let shown = &shown[..shown.len().min(MAX_COLUMNS)];
-    let [a, b, more @ ..] = shown else {
-        return shown.iter().map(|_| Stream::Transcribe).collect();
-    };
-    let both = Stream::TwoWay(a.clone(), b.clone());
-    std::iter::once(both).chain(more.iter().cloned().map(Stream::OneWay)).collect()
+    match &shown[..shown.len().min(MAX_COLUMNS)] {
+        [] => Vec::new(),
+        [_] => vec![Stream::Transcribe],
+        [a, b] => vec![Stream::TwoWay(a.clone(), b.clone())],
+        [a, b, c] => {
+            vec![Stream::OneWay(a.clone()), Stream::OneWay(b.clone()), Stream::OneWay(c.clone())]
+        }
+        [a, b, more @ ..] => std::iter::once(Stream::TwoWay(a.clone(), b.clone()))
+            .chain(more.iter().cloned().map(Stream::OneWay))
+            .collect(),
+    }
 }
 
 /// The streams a recording opens for its captions, or the one reason it has none: the first

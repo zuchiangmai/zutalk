@@ -554,5 +554,8 @@
   "settings.update_downloading": "กำลังดาวน์โหลดเวอร์ชัน {0}…",
   "settings.update_up_to_date": "เป็นเวอร์ชันล่าสุดแล้ว",
   "settings.update_failed": "ไม่สามารถตรวจสอบอัปเดตได้",
-  "settings.update_recording_wait": "เวอร์ชัน {0} พร้อมแล้ว — หยุดบันทึกเสียงก่อนจึงอัปเดต"
+  "settings.update_recording_wait": "เวอร์ชัน {0} พร้อมแล้ว — หยุดบันทึกเสียงก่อนจึงอัปเดต",
+  "settings.nav.general": "ทั่วไปและเสียง",
+  "settings.nav.system": "การวินิจฉัยและอัปเดต",
+  "captions.drag_hint": "ลากเพื่อย้ายหน้าต่างคำบรรยาย"
 }

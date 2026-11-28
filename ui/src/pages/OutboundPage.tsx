@@ -22,7 +22,7 @@ export type OutboundViewProps = {
   session: Session | null;
   rows: readonly OutboundRow[];
   progressFile: Writing | null;
-  onBack: () => void;
+  onBack?: () => void;
   onStopOutbound: () => void;
   onOpenRecording: (id: string) => void;
 };
@@ -51,14 +51,16 @@ export function OutboundView({
 
   return (
     <div className="main" style={{ flex: 1 }}>
-      <header className="top">
-        <Pill quiet onClick={onBack}>
-          <Icon name="chevron-left" size="s" />
-          {t('nav.settings')}
-        </Pill>
-      </header>
+      {onBack && (
+        <header className="top">
+          <Pill quiet onClick={onBack}>
+            <Icon name="chevron-left" size="s" />
+            {t('nav.settings')}
+          </Pill>
+        </header>
+      )}
 
-      <div className="page">
+      <div className="page" style={onBack ? undefined : { paddingTop: 28 }}>
         <h1 className="page-t">{t('outbound.title')}</h1>
 
         <section className="group">
@@ -164,7 +166,7 @@ export function OutboundView({
 }
 
 /** Bus-connected OutboundPage container (`Query::Outbound` + live status). */
-export function OutboundPage() {
+export function OutboundPage({ embedded = false }: { embedded?: boolean } = {}) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const progress = useSource(progressSource);
@@ -177,7 +179,7 @@ export function OutboundPage() {
       session={session}
       rows={outboundQuery.data ?? []}
       progressFile={progress.file}
-      onBack={() => go({ page: 'settings' })}
+      onBack={embedded ? undefined : () => go({ page: 'settings' })}
       onStopOutbound={() => void send({ do: 'StopOutbound' })}
       onOpenRecording={(id) => go({ page: 'reader', id })}
     />

@@ -136,7 +136,8 @@ export function computeAutoFontPx(
   mode: Mode,
 ): number {
   if (width <= 0 || height <= 0) return CAPTION_FONT_DEFAULT_PX;
-  const heightBudget = height / 13;
+  const heightDivisor = mode === 'Audience' ? 8 : 12;
+  const heightBudget = height / heightDivisor;
   const cols = Math.max(languageCount, 1);
   const perColFactor = mode === 'Audience' ? 10 : 8;
   const separator = mode === 'Audience' ? AUDIENCE_COLUMN_SPACING : CONVERSATION_LANE_DIVIDER;
@@ -165,7 +166,7 @@ export function effectiveFontPx(
 
 /** Minimum column width for one language tile/lane at `fontPx` (0.8 `SubtitleOverlayLayoutPolicy`). */
 export function minColumnWidth(fontPx: number, mode: Mode): number {
-  return mode === 'Audience' ? Math.max(340, fontPx * 10) : Math.max(240, fontPx * 8);
+  return mode === 'Audience' ? Math.max(268, fontPx * 10) : Math.max(220, fontPx * 8);
 }
 
 /**
@@ -216,6 +217,23 @@ export function computeAdaptiveRows(
     MAX_CONVERSATION_ROWS,
     Math.max(MIN_CONVERSATION_ROWS, Math.floor(height / Math.max(rowHeight, 1))),
   );
+}
+
+/** Resolves visible line count per column: honors `style.lines` for SelfView/Band Audience strips and scales up on Stage or Conversation. */
+export function effectiveVisibleLines(
+  style: Pick<SceneStyle, 'lines'>,
+  scene: CaptionScene,
+  height: number,
+  fontPx: number,
+  mode: Mode,
+  lanesPerRow = 1,
+): number {
+  const configured = Math.min(CAPTION_LINES_MAX, Math.max(CAPTION_LINES_MIN, style.lines));
+  if (scene === 'Stage' || mode === 'Conversation') {
+    const adaptive = computeAdaptiveRows(height, fontPx, mode, lanesPerRow);
+    return Math.max(configured, adaptive);
+  }
+  return configured;
 }
 
 /**

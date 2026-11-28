@@ -260,6 +260,16 @@ pub struct Composer {
     bound_bytes: usize,
 }
 
+/// Maps caption column index `col` (`0..shown.len()`) to its backing lane index and [`Stream`].
+pub fn column_stream(streams: &[Stream], col: usize) -> Option<(usize, &Stream)> {
+    let s = if matches!(streams.first(), Some(Stream::TwoWay(_, _))) {
+        col.saturating_sub(1)
+    } else {
+        col
+    };
+    streams.get(s).map(|kind| (s, kind))
+}
+
 impl Composer {
     pub fn new(shown: &[String], streams: Vec<Stream>) -> Self {
         let n = streams.len();
@@ -271,8 +281,7 @@ impl Composer {
                 .take(MAX_COLUMNS)
                 .enumerate()
                 .filter_map(|(j, lang)| {
-                    let s = j.saturating_sub(1);
-                    let kind = streams.get(s)?;
+                    let (s, kind) = column_stream(&streams, j)?;
                     Some(ColState::new(lang.clone(), s, *kind == Stream::Transcribe))
                 })
                 .collect()

@@ -1096,6 +1096,7 @@ impl Hub {
     fn stop(&mut self) {
         if let Some((id, mode, _)) = self.recording.take() {
             mode.send_replace(Mode::Stopped);
+            self.state.captions = false;
             self.session_reg.set(None);
             self.frame_reg.set(Frame::default());
             self.level_reg.set(SoundLevel::default());
