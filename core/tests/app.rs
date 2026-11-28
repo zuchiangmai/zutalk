@@ -139,6 +139,7 @@ fn commands_that_need_a_person_are_listed_in_one_table() {
         (Command::CreateIdentity { handle: None }, false),
         (Command::RecoverIdentity { did: "did:zu:made-up-1".into(), key: "z".into() }, false),
         (Command::RefreshQuota, true),
+        (Command::RefreshDevices, false),
         (Command::DiscardLocal, true),
         (Command::SignOut, false),
         (Command::RotationSaved, false),
@@ -3340,6 +3341,110 @@ async fn manual_reconnect_uses_heard_watermark_not_sent_for_gap_origin() {
     };
     assert_eq!(gap_t0, 400, "manual Reconnect must start gap at heard_at (400), got {gap_t0}");
 
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+}
+
+/// When the sole capture source fails fatally (such as `audio.mic.denied`), the recording ends
+/// immediately out loud and leaves no empty entry on the shelf; when recording `Both` and only
+/// the microphone is denied, the notice is spoken while computer sound keeps recording.
+#[tokio::test]
+async fn fatal_microphone_permission_denial_ends_recording_out_loud_and_keeps_no_empty_record() {
+    use zutalk_core::app::proto::Sound;
+    use zutalk_core::capture::audio::{
+        Capture, Feed, Hearing, Keep, Open, Sink, Source, Tell, offer,
+    };
+    use zutalk_core::capture::clock::Gap;
+    use zutalk_core::rt::supervise::End;
+
+    let _guard = STORE.lock().await;
+    hub::signed_in();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let plugged_dev = plugged.clone();
+    let mut cfg = hub::config(dir.path());
+    cfg.devices = Arc::new(move || {
+        let mut out = vec![zutalk_core::app::proto::Device {
+            id: "built-in".into(),
+            name: "MacBook Microphone".into(),
+            default: true,
+        }];
+        if plugged_dev.load(std::sync::atomic::Ordering::Acquire) {
+            out.push(zutalk_core::app::proto::Device {
+                id: "usb-mic".into(),
+                name: "USB Condenser".into(),
+                default: false,
+            });
+        }
+        out
+    });
+    cfg.hear = Arc::new(|source: Source, sink: Sink, notice: Tell, stats: &Stats| {
+        let denied: Open = Box::new(|_, _| Err(End::Fatal("audio.mic.denied")));
+        let opens = match source {
+            Source::Mic { .. } | Source::System | Source::File(_) => vec![denied],
+            Source::Both { .. } => {
+                let live: Open = Box::new(|_, lost| {
+                    let (mut ring, feed) = Feed::new(16_000, 1, lost.clone())?;
+                    std::thread::spawn(move || {
+                        while !ring.is_abandoned() {
+                            offer(&mut ring, (0..320).map(|i| (i as f32 * 0.17).sin() * 0.3));
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    });
+                    Ok((feed, Box::new(|| None) as Keep))
+                });
+                vec![denied, live]
+            }
+        };
+        Ok(Box::new(Capture::with(opens, |_| Gap::Keep, stats, wall_ms, sink, notice))
+            as Box<dyn Hearing>)
+    });
+
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.is_some() && s.devices.len() == 1).await;
+    assert_eq!(app.outlet.state.now().1.setup.sound, Sound::Mic);
+    assert_eq!(app.outlet.state.now().1.setup.device, None);
+
+    plugged.store(true, std::sync::atomic::Ordering::Release);
+    app.send(Command::RefreshDevices);
+    app.until(|s| s.devices.len() == 2).await;
+    assert_eq!(app.outlet.state.now().1.devices[1].id, "usb-mic");
+
+    app.send(Command::Setup {
+        setup: Setup { sound: Sound::Mic, shown: Vec::new(), ..Setup::default() },
+    });
+    app.until(|s| s.setup.sound == Sound::Mic && s.setup.shown.is_empty()).await;
+
+    app.send(Command::Start);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !app.seen.of("recording.end").iter().any(|l| l.text("code") == Some("audio.mic.denied")) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "recording did not end on audio.mic.denied"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    app.session(|s| s.is_none()).await;
+    assert!(
+        app.seen.of("notice.said").iter().any(|l| l.text("code") == Some("audio.mic.denied")),
+        "expected audio.mic.denied notice"
+    );
+    assert!(
+        hub::shelf(dir.path()).list().expect("shelf list").is_empty(),
+        "empty denied recording must not remain on shelf"
+    );
+
+    app.send(Command::Setup {
+        setup: Setup { sound: Sound::Both, shown: Vec::new(), ..Setup::default() },
+    });
+    app.until(|s| s.setup.sound == Sound::Both).await;
+    app.send(Command::Start);
+    app.session(|s| s.is_some()).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        app.outlet.session.now().1.is_some(),
+        "Both recording must stay active when computer sound survives mic denial"
+    );
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
 }

@@ -40,9 +40,9 @@ const FRAME_MS: u64 = 100;
 const BLOCK_MS: u64 = 100;
 /// How often the watcher samples gauges and publishes `Water`: 1 Hz (`P1.md` §3.5).
 pub const WATCH_EVERY_MS: u64 = 1_000;
-/// Audio blocks buffered on the broadcast bus to caption lanes: 64 × 100 ms = 6.4 s; a lane skips
-/// to the live edge at 20 blocks (`P1.md` §3.7).
-pub const AUDIO_FANOUT_BLOCKS: usize = 64;
+/// Audio blocks buffered on the broadcast bus to caption lanes: 160 × 100 ms = 16 s covers
+/// cold-start key leasing plus WebSocket TLS handshake within Soniox's 15 s catch-up window.
+pub const AUDIO_FANOUT_BLOCKS: usize = 160;
 /// Caption events buffered between lanes and the frame composer: 64 events absorbs bursts without
 /// stalling lanes on the same path (`P1.md` §3.7).
 pub const LANE_QUEUE_EVENTS: usize = 64;
@@ -1080,14 +1080,26 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     let _ = sink_audio.send(block); // dropped: fanout returns 0 when no caption lanes are listening
                 };
 
+                let total_sources = match &source {
+                    Source::Both { .. } => 2usize,
+                    Source::Mic { .. } | Source::System | Source::File(_) => 1usize,
+                };
+                let mut fatal_sources = 0usize;
                 let notice_ended = ended_tx.clone();
                 let notice_said = start.said.clone();
                 let notice = move |notice| match notice {
                     Notice::Ended => {
                         end_once(&notice_ended, if file { "done" } else { "audio.closed" })
                     }
-                    Notice::Fatal(code) if file => end_once(&notice_ended, code),
-                    Notice::Restarted(code) | Notice::Fatal(code) => notice_said.say(code),
+                    Notice::Fatal(code) => {
+                        fatal_sources += 1;
+                        if fatal_sources >= total_sources {
+                            end_once(&notice_ended, code);
+                        } else {
+                            notice_said.say(code);
+                        }
+                    }
+                    Notice::Restarted(code) => notice_said.say(code),
                 };
 
                 let hearing = (start.config.hear)(source, Box::new(sink), Box::new(notice), &stats)

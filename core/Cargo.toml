@@ -30,7 +30,7 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"]
 tokio-util = { version = "0.7.20", features = ["rt"] }
 ts-rs = "12.0.1"
 zeroize = "1.9.1"
-zu = { version = "0.9.7", path = "../zu" }
+zu = { version = "0.9.8", path = "../zu" }
 zutalk-log = { path = "../log" }
 
 [dev-dependencies]
@@ -42,6 +42,11 @@ zutalk-server = { path = "../server" }
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "~0.18.2", features = ["pipewire"] }
 dbus-secret-service-keyring-store = "1.0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1.1.0"

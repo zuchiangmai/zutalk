@@ -41,8 +41,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use zutalk_core::capture::audio::{
-    Capture, Feed, Keep, Notice, Open, PUMP_MAIL_MSGS, Pump, Resampler, Ring, STALL_MS, Source,
-    Turner, ZERO_RUN_MS, devices, mix, offer, zero_run,
+    Capture, Feed, Keep, MicAccess, Notice, Open, PUMP_MAIL_MSGS, Pump, Resampler, Ring, STALL_MS,
+    Source, Turner, ZERO_RUN_MS, check_mic_access, devices, mix, offer, zero_run,
 };
 use zutalk_core::capture::clock::{BLOCK, Block, Gap, GapPolicy, wall_clock_policy};
 use zutalk_core::rt::queue::ThreadTx;
@@ -1070,6 +1070,41 @@ fn samples_the_ring_could_not_take_are_counted_and_said() {
 /// Keeps `_stuck` in the closure that owns it.
 fn drop_never<T>(_stuck: &T) -> bool {
     false
+}
+
+/// Verifies microphone access decision table and macOS `AVCaptureDevice` status query linkage.
+#[test]
+fn mic_access_rule_grants_authorized_refuses_denied_and_asks_only_when_undetermined() {
+    assert_eq!(
+        check_mic_access(MicAccess::Authorized, || panic!("must not prompt when authorized")),
+        Ok(())
+    );
+    assert_eq!(
+        check_mic_access(MicAccess::Denied, || panic!("must not prompt when denied")),
+        Err(End::Fatal("audio.mic.denied"))
+    );
+    assert_eq!(
+        check_mic_access(MicAccess::Restricted, || panic!("must not prompt when restricted")),
+        Err(End::Fatal("audio.mic.denied"))
+    );
+    assert_eq!(check_mic_access(MicAccess::NotDetermined, || Some(true)), Ok(()));
+    assert_eq!(
+        check_mic_access(MicAccess::NotDetermined, || Some(false)),
+        Err(End::Fatal("audio.mic.denied"))
+    );
+    assert_eq!(check_mic_access(MicAccess::NotDetermined, || None), Err(End::Done));
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = zutalk_core::capture::audio::macos_mic_status();
+        assert!(matches!(
+            status,
+            MicAccess::Authorized
+                | MicAccess::Denied
+                | MicAccess::Restricted
+                | MicAccess::NotDetermined
+        ));
+    }
 }
 
 // ---- By hand ----

@@ -46,6 +46,7 @@ export type HomeViewProps = {
   onGoLive: () => void;
   onOpenSettings: () => void;
   onOpenKnowledge?: () => void;
+  onRefreshDevices?: () => void;
 };
 
 /** Pure props Home screen (Main.dc.html): single primary Start button, next-recording setup, topics, import, 0.8 migration. */
@@ -61,10 +62,17 @@ export function HomeView({
   onGoLive,
   onOpenSettings,
   onOpenKnowledge,
+  onRefreshDevices,
 }: HomeViewProps) {
   const [picker, setPicker] = useState<'languages' | 'topics' | null>(null);
   const { setup, devices, languages, unmoved } = state;
   const recording = session !== null;
+  const defaultDevice = devices.find((dev) => dev.default);
+  const defaultLabel = defaultDevice
+    ? `${t('device.default')} · ${defaultDevice.name}`
+    : t('device.default');
+  const selectedDevice =
+    setup.device && devices.some((dev) => dev.id === setup.device) ? setup.device : '';
 
   // Plan B: unified single language list drives both recognition hints (spoken) and live captions (shown).
   const activeLanguages = (setup.shown.length > 0 ? setup.shown : setup.spoken).slice(
@@ -261,10 +269,12 @@ export function HomeView({
               <select
                 className="field"
                 aria-label={t('device')}
-                value={setup.device ?? ''}
+                value={selectedDevice}
+                onFocus={() => onRefreshDevices?.()}
+                onMouseDown={() => onRefreshDevices?.()}
                 onChange={(e) => onSetup({ ...setup, device: e.target.value || null })}
               >
-                <option value="">{t('device.default')}</option>
+                <option value="">{defaultLabel}</option>
                 {devices.map((dev) => (
                   <option key={dev.id} value={dev.id}>
                     {dev.name}
@@ -367,6 +377,7 @@ export function HomePage() {
       onGoLive={() => go({ page: 'live' })}
       onOpenSettings={() => go({ page: 'settings' })}
       onOpenKnowledge={() => go({ page: 'knowledge' })}
+      onRefreshDevices={() => void send({ do: 'RefreshDevices' })}
     />
   );
 }

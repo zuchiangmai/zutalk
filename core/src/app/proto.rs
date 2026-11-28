@@ -550,6 +550,7 @@ pub enum Command {
     CreateIdentity { handle: Option<String> },
     RecoverIdentity { did: String, key: String },
     RefreshQuota,
+    RefreshDevices,
     DiscardLocal,
     SignOut,
     RotationSaved,
@@ -621,6 +622,7 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("RecoverIdentity").field("did", did).field("key", &"…").finish()
             }
             Command::RefreshQuota => f.write_str("RefreshQuota"),
+            Command::RefreshDevices => f.write_str("RefreshDevices"),
             Command::DiscardLocal => f.write_str("DiscardLocal"),
             Command::SignOut => f.write_str("SignOut"),
             Command::RotationSaved => f.write_str("RotationSaved"),
@@ -704,6 +706,7 @@ impl Command {
             Command::CreateIdentity { .. } => "CreateIdentity",
             Command::RecoverIdentity { .. } => "RecoverIdentity",
             Command::RefreshQuota => "RefreshQuota",
+            Command::RefreshDevices => "RefreshDevices",
             Command::DiscardLocal => "DiscardLocal",
             Command::SignOut => "SignOut",
             Command::RotationSaved => "RotationSaved",
@@ -756,6 +759,7 @@ impl Command {
             | Command::CancelSignIn
             | Command::CreateIdentity { .. }
             | Command::RecoverIdentity { .. }
+            | Command::RefreshDevices
             | Command::SignOut
             | Command::RotationSaved
             | Command::CopyRotation

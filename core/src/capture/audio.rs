@@ -46,13 +46,90 @@ const FILE_MAIL_MSGS: usize = 8;
 /// Names of the source threads, indexed by source slot (microphone, computer sound).
 const SOURCE_THREADS: [&str; 2] = ["capture.source.0", "capture.source.1"];
 /// What a source's trouble is called (none, denied, gone, changed): microphone, computer.
-/// What the system does with a source it refuses is not always an error: macOS opens a
-/// microphone or a tap all the same and delivers exact zeros. That is never `denied` here; the
-/// zero-run watchdog reports it as `audio.silent`, ever more patiently.
+/// On macOS, microphone authorization is verified through `AVCaptureDevice` before opening
+/// CoreAudio; for a system audio tap where the OS delivers exact zeros without an error, the
+/// zero-run watchdog reports `audio.silent`, ever more patiently.
 const CODES: [[&str; 4]; 2] = [
     ["audio.mic.none", "audio.mic.denied", "audio.mic.gone", "audio.mic.changed"],
     ["audio.system.none", "audio.system.denied", "audio.system.lost", "audio.system.output"],
 ];
+
+/// Microphone authorization states reported by the operating system before opening hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicAccess {
+    Authorized,
+    Denied,
+    Restricted,
+    NotDetermined,
+}
+
+/// Pure microphone authorization rule: grants immediately when `Authorized`, refuses with
+/// `End::Fatal("audio.mic.denied")` when `Denied`, `Restricted`, or declined in `ask`, and
+/// ends cleanly with `End::Done` if cancelled before `ask` answers.
+pub fn check_mic_access(status: MicAccess, ask: impl FnOnce() -> Option<bool>) -> Result<(), End> {
+    match status {
+        MicAccess::Authorized => Ok(()),
+        MicAccess::Denied | MicAccess::Restricted => Err(End::Fatal("audio.mic.denied")),
+        MicAccess::NotDetermined => match ask() {
+            Some(true) => Ok(()),
+            Some(false) => Err(End::Fatal("audio.mic.denied")),
+            None => Err(End::Done),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {}
+
+/// Queries macOS `AVCaptureDevice` microphone authorization without triggering a system prompt.
+#[cfg(target_os = "macos")]
+pub fn macos_mic_status() -> MicAccess {
+    let cls = objc2::class!(AVCaptureDevice);
+    let media = objc2_foundation::ns_string!("soun");
+    let raw: isize = unsafe { objc2::msg_send![cls, authorizationStatusForMediaType: media] };
+    match raw {
+        0 => MicAccess::NotDetermined,
+        1 => MicAccess::Restricted,
+        2 => MicAccess::Denied,
+        _ => MicAccess::Authorized,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_mic_access() -> Result<(), End> {
+    check_mic_access(macos_mic_status(), || {
+        let pair = Arc::new((std::sync::Mutex::new(None::<bool>), std::sync::Condvar::new()));
+        let pair_cb = pair.clone();
+        let block = block2::RcBlock::new(move |granted: objc2::runtime::Bool| {
+            if let Ok(mut slot) = pair_cb.0.lock() {
+                *slot = Some(granted.as_bool());
+                pair_cb.1.notify_all();
+            }
+        });
+        let cls = objc2::class!(AVCaptureDevice);
+        let media = objc2_foundation::ns_string!("soun");
+        unsafe {
+            let (): () =
+                objc2::msg_send![cls, requestAccessForMediaType: media, completionHandler: &*block];
+        }
+        let Ok(mut guard) = pair.0.lock() else {
+            return None;
+        };
+        while guard.is_none() {
+            let Ok(next) = pair.1.wait(guard) else {
+                return None;
+            };
+            guard = next;
+        }
+        *guard
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_mic_access() -> Result<(), End> {
+    Ok(())
+}
 
 pub enum Source {
     Mic { device: Option<String> }, // by its id from `devices()`, else the default one
@@ -349,6 +426,9 @@ impl Pump {
 fn cpal_source(output: bool, wanted: Option<String>) -> Open {
     let code = move |n: usize| CODES[output as usize][n];
     Box::new(move |ender, lost| {
+        if !output {
+            ensure_mic_access()?;
+        }
         let wanted = wanted.clone();
         let pick = move |host: &cpal::Host| match output {
             true => host.default_output_device(),

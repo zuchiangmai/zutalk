@@ -68,6 +68,7 @@ describe('HomeView', () => {
     const onImport = vi.fn();
     const onGoLive = vi.fn();
     const onOpenSettings = vi.fn();
+    const onRefreshDevices = vi.fn();
 
     render(
       <HomeView
@@ -79,6 +80,7 @@ describe('HomeView', () => {
         onImport={onImport}
         onGoLive={onGoLive}
         onOpenSettings={onOpenSettings}
+        onRefreshDevices={onRefreshDevices}
       />,
     );
 
@@ -105,7 +107,11 @@ describe('HomeView', () => {
 
     // Switch microphone device
     onSetup.mockClear();
-    fireEvent.change(screen.getByRole('combobox', { name: 'Device' }), { target: { value: 'usb' } });
+    const deviceSelect = screen.getByRole('combobox', { name: 'Device' });
+    expect(screen.getByRole('option', { name: 'Default microphone · Built-in Mic' })).toBeTruthy();
+    fireEvent.focus(deviceSelect);
+    expect(onRefreshDevices).toHaveBeenCalled();
+    fireEvent.change(deviceSelect, { target: { value: 'usb' } });
     expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ device: 'usb' }));
 
     // Import button

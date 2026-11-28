@@ -1423,6 +1423,79 @@ async fn every_open_says_how_it_went() {
     assert_eq!(seen.refused(), 0);
 }
 
+/// Cold-start key leasing plus TLS WebSocket handshake often takes 5–9 s over real networks:
+/// buffered opening speech within `START_BACKLOG_BLOCKS` reaches the service whole with no gap,
+/// while a mid-session flood after catching up still skips to the live edge.
+#[tokio::test(start_paused = true)]
+async fn cold_start_handshake_up_to_ten_seconds_keeps_opening_speech_without_a_gap() {
+    let seen = zutalk_log::capture(zutalk_log::Level::Info);
+    let stats = Stats::new();
+    let (dial, mut conns) = duplex_dial();
+    let audio = queue::fanout(&stats, "audio", 160);
+    let heard = audio.subscribe();
+    let (mode, mode_rx) = watch::channel(Mode::Recording);
+    let (_kick, kick_rx) = watch::channel(0u64);
+    let (out, mut events) = queue::bounded(&stats, "lane.events", 1024, Full::Wait);
+    let gauges = Gauges::default();
+    let cfg = setup("ws://duplex.local");
+    let keys = Arc::new(TestKeys::default());
+    let lane_stats = stats.clone();
+    let task = tokio::spawn(zutalk_log::carry(async move {
+        run(
+            0,
+            Stream::Transcribe,
+            &cfg,
+            keys,
+            dial,
+            lane_stats,
+            gauges,
+            heard,
+            mode_rx,
+            kick_rx,
+            out,
+        )
+        .await
+    }));
+
+    assert_eq!(soon(events.recv()).await, Some(link_event(Link::Connecting)));
+    for n in 0..85u32 {
+        let _ = audio.send(Arc::new(Block { t_ms: n * 100, pcm: loud() }));
+    }
+
+    let (mut ws, _) = duplex_accept(&mut conns).await;
+    for _ in 0..85 {
+        assert_eq!(duplex_sent(&mut ws).await, Sent::Audio(BLOCK * 2));
+    }
+    assert_eq!(soon(events.recv()).await, Some(link_event(Link::Live)));
+    assert!(seen.of("lane.gap").is_empty(), "cold-start speech must not be dropped as a gap");
+
+    duplex_say(
+        &mut ws,
+        json!({"tokens": [word("opening", 100, 450), end()], "total_audio_proc_ms": 8_500}),
+    )
+    .await;
+    let mut got_opening = false;
+    while !got_opening {
+        if let Some(Event::Lines { lines, .. }) = soon(events.recv()).await {
+            assert_eq!((lines[0].text.as_str(), lines[0].t0, lines[0].t1), ("opening", 100, 450));
+            got_opening = true;
+        }
+    }
+
+    for n in 85..115u32 {
+        let _ = audio.send(Arc::new(Block { t_ms: n * 100, pcm: loud() }));
+    }
+    while soon(events.recv()).await != Some(link_event(Link::Behind)) {}
+
+    mode.send(Mode::Stopped).unwrap();
+    assert_eq!(duplex_sent(&mut ws).await, Sent::Finish);
+    duplex_say(&mut ws, json!({"tokens": [], "finished": true, "total_audio_proc_ms": 8_500}))
+        .await;
+    let end = soon(task).await.unwrap();
+    assert_eq!(end, End::Done);
+    assert_eq!(seen.refused(), 0);
+}
+
 // ---- the real service ----
 
 /// The person's own key, every time.

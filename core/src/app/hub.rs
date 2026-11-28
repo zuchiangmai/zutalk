@@ -855,6 +855,7 @@ impl Hub {
                 self.set_auth(AuthEvent::BeginRecover, "recover");
             }
             Command::RefreshQuota => self.work.refresh_quota()?,
+            Command::RefreshDevices => self.work.refresh_devices(),
             Command::DiscardLocal => {
                 if self.recording.is_some() {
                     return Err("discard.busy");

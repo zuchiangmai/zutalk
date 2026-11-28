@@ -721,6 +721,7 @@ export function mockBus(recording = false): Bus {
       };
       on({ kind: 'Notice', is: 'quota.refreshed' });
     },
+    RefreshDevices: () => {},
     DiscardLocal: () => {
       if (session) {
         on({ kind: 'Notice', is: 'discard.busy' });

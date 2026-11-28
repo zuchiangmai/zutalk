@@ -370,6 +370,7 @@ pub(crate) struct Work {
     host_live: Arc<Mutex<Option<ActiveHost>>>,
     host_busy: Register<bool>,
     host_ops: Arc<AtomicUsize>,
+    devices_busy: Arc<AtomicBool>,
     jobs_done: Counter,
     jobs_failed: Counter,
 }
@@ -743,6 +744,7 @@ impl Work {
             host_live,
             host_busy,
             host_ops,
+            devices_busy: Arc::new(AtomicBool::new(false)),
             jobs_done,
             jobs_failed,
         }
@@ -779,6 +781,41 @@ impl Work {
                 Err(_) => {
                     if !tree.is_cancelled() {
                         warn!("boot.step", step = "devices", code = "panic", ms = ms, n = 0usize);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Re-enumerates audio input devices off-hub so newly connected USB or Bluetooth microphones
+    /// appear without restarting the app; concurrent requests coalesce behind `devices_busy`.
+    pub(crate) fn refresh_devices(&self) {
+        if self.devices_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let devices = self.config.devices.clone();
+        let tree = self.tree.clone();
+        let results = self.results.clone();
+        let busy = self.devices_busy.clone();
+        let seq = self.alloc_seq();
+        let jobs_done = self.jobs_done.clone();
+        let jobs_failed = self.jobs_failed.clone();
+        self.tree.spawn("devices.refresh", async move {
+            info!("job.start", kind = "devices", job = seq, waited_ms = 0u64);
+            let started = std::time::Instant::now();
+            let outcome = tree.blocking("devices", move || (devices)()).await;
+            let ms = started.elapsed().as_millis() as u64;
+            busy.store(false, Ordering::Release);
+            match outcome {
+                Ok(list) => {
+                    info!("job.done", kind = "devices", job = seq, code = "ok", ms = ms);
+                    jobs_done.add(1);
+                    let _ = results.send(Msg::Devices(list)).await; // dropped: the hub has ended
+                }
+                Err(_) => {
+                    if !tree.is_cancelled() {
+                        warn!("job.done", kind = "devices", job = seq, code = "panic", ms = ms);
+                        jobs_failed.add(1);
                     }
                 }
             }

@@ -70,6 +70,17 @@ fn the_app_is_the_one_the_0_8_app_updates_to() {
     assert!(build.is_some_and(|build| build >= 70), "0.9.1 must exceed 0.8.8 (68) and 0.9.0 (69)");
     assert_eq!(mac["minimumSystemVersion"], "12.5");
     assert_eq!(mac["signingIdentity"], "-");
+    assert_eq!(
+        mac["entitlements"], "Entitlements.plist",
+        "Hardened Runtime requires macOS entitlements file configured in tauri.conf.json"
+    );
+    let entitlements =
+        fs::read_to_string(root().join("app/Entitlements.plist")).expect("app/Entitlements.plist");
+    assert!(
+        entitlements.contains("<key>com.apple.security.device.audio-input</key>")
+            && entitlements.contains("<true/>"),
+        "macOS Hardened Runtime requires com.apple.security.device.audio-input for tccd microphone access"
+    );
     let plist = fs::read_to_string(root().join("app/Info.plist")).expect("app/Info.plist");
     assert!(plist.contains("SUPublicEDKey"), "Sparkle 2 requires SUPublicEDKey in the new bundle");
     assert!(plist.contains("NSMicrophoneUsageDescription"), "macOS requires mic usage description");

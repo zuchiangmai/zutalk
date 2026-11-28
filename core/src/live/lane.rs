@@ -38,6 +38,9 @@ const TAIL_MS: u64 = 5_000;
 /// this far behind what it was sent, is not live any more. 15 s is the most 0.8 would catch up
 /// (LESSONS.md, Soniox).
 const BACKLOG_BLOCKS: usize = 20;
+/// Cold-start audio blocks buffered while the initial key lease and WebSocket handshake finish:
+/// 120 × 100 ms = 12 s, digested at ~2x realtime within `BEHIND_MS` (`LESSONS.md` §Soniox).
+const START_BACKLOG_BLOCKS: usize = 120;
 /// See above: 0.8's 15 s window to catch up in (LESSONS.md, Soniox).
 const BEHIND_MS: u32 = 15_000;
 /// A connection near its key's cap gives way at a pause in its last minute. 0.8's handover lead.
@@ -501,8 +504,9 @@ async fn open<K: Keys>(mut lane: OwnedMutexGuard<Lane<K>>) -> Result<Conn<K>, En
             Err(_) => return Err(End::Retry("connect")),
         };
         let hello = config(lease.key.expose(), &lane.kind, &lane.setup).to_string();
+        let opening = lane.edge == 0 && lane.why == "start";
         let (cap, feed) = (lease.session_cap, Feed::default());
-        let mut conn = Conn { lane, ws, feed, dialed, cap, ending: None, wake: dialed };
+        let mut conn = Conn { lane, ws, feed, dialed, cap, ending: None, wake: dialed, opening };
         tokio::select! {
             biased;
             _ = stop_mode.wait_for(|m| *m == Mode::Stopped) => return Err(End::Done),
@@ -583,6 +587,7 @@ struct Conn<K> {
     cap: Option<Duration>, // how long the key lets one connection last
     ending: Option<End>,   // the audio is over: how this ends once the last words are in
     wake: Instant,         // the next keepalive while paused; the end of the wait when ending
+    opening: bool,
 }
 
 impl<K> Drop for Conn<K> {
@@ -708,18 +713,23 @@ impl<K: Keys> Conn<K> {
     }
 
     async fn take(&mut self, block: Result<Arc<Block>, RecvError>) -> Result<(), End> {
+        let max_backlog = if self.opening { START_BACKLOG_BLOCKS } else { BACKLOG_BLOCKS };
         let (lane, feed) = (&mut *self.lane, &mut self.feed);
         let block = match block {
-            Ok(block) if lane.audio.len() <= BACKLOG_BLOCKS => block,
+            Ok(block) if lane.audio.len() <= max_backlog => block,
             Err(RecvError::Closed) => return self.finish(End::Done).await,
             // Behind, not dead: what waits is skipped, and it carries on from the live edge.
             _ => {
+                self.opening = false;
                 (lane.audio, lane.why) = (lane.audio.resubscribe(), "behind");
                 lane.gauges.sent.because("behind");
                 lane.say(Link::Behind).await;
                 return Ok(());
             }
         };
+        if lane.audio.len() <= BACKLOG_BLOCKS {
+            self.opening = false;
+        }
         if !lane.why.is_empty() {
             if lane.why != "start" && block.t_ms > lane.edge {
                 let (stream, t0, t1, why) = (lane.stream, lane.edge, block.t_ms, lane.why);
