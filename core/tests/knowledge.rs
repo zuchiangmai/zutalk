@@ -456,6 +456,9 @@ async fn book_club_end_to_end_topics_context_titles_tags_and_search() {
     let title_req = asked_titles.lock().unwrap()[0].clone();
     assert_eq!(title_req.pointer("/provider/zdr"), Some(&json!(true)));
     assert_eq!(title_req.pointer("/provider/data_collection"), Some(&json!("deny")));
+    assert_eq!(title_req.pointer("/provider/require_parameters"), Some(&json!(true)));
+    assert_eq!(title_req.pointer("/provider/allow_fallbacks"), Some(&json!(false)));
+    assert_eq!(title_req.pointer("/provider/only"), Some(&json!(["amazon-bedrock"])));
 
     // 5. Verify Query::Search hits both 2-char ("押金") and >=3-char ("读书会讨论") Tag hits,
     //    and Query::LibraryRecent filters accurately by LibraryFilter.tag.

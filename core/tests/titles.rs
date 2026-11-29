@@ -14,9 +14,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zutalk_core::ai::titles::{
     TITLES_MAX_CANDIDATES, TITLES_MAX_INPUT_CHARS, TITLES_MAX_TAG_CHARS, TITLES_MAX_TAGS,
-    TITLES_MAX_TITLE_CHARS, TitleAction, build_candidates, parse_reply, sample_transcript,
-    title_plan,
+    TITLES_MAX_TITLE_CHARS, TitleAction, build_candidates, parse_reply, request as title_request,
+    sample_transcript, title_plan,
 };
+use zutalk_core::ai::write::MODELS;
 use zutalk_core::app::hub::Config;
 use zutalk_core::app::proto::{Change, Command, ContentTag, Query, QueryValue, TitleBy};
 use zutalk_core::id::keys;
@@ -320,4 +321,23 @@ async fn background_titling_never_blocks_refining_protects_hand_title_and_respec
         assert!(!dumped.contains(secret), "title/tag secret `{secret}` leaked into logs");
     }
     assert_eq!(app.seen.refused(), 0);
+}
+
+#[test]
+fn title_request_locks_every_model_to_amazon_bedrock_zdr_without_fallbacks() {
+    let spoken = vec!["zh".into(), "en".into()];
+    for model in MODELS {
+        let body = title_request(model, &spoken, "governance", "[00:01] Hello");
+        let provider = &body["provider"];
+        assert_eq!(body["model"], model.id);
+        assert_eq!(provider["zdr"], true);
+        assert_eq!(provider["data_collection"], "deny");
+        assert_eq!(provider["require_parameters"], true);
+        assert_eq!(provider["allow_fallbacks"], false);
+        assert_eq!(provider["only"], json!(["amazon-bedrock"]));
+        assert_eq!(body["reasoning"]["effort"], model.reasoning);
+        assert_eq!(body["reasoning"]["exclude"], true);
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+    }
 }

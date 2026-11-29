@@ -218,6 +218,7 @@ pub fn request(model: &Model, spoken: &[String], topic_hint: &str, excerpt: &str
             "zdr": true,
             "data_collection": "deny",
             "require_parameters": true,
+            "allow_fallbacks": false,
             "only": model.only,
         },
         "reasoning": { "effort": model.reasoning, "exclude": true },

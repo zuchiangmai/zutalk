@@ -381,6 +381,8 @@ fn every_request_says_nothing_may_be_kept_and_holds_the_translator_to_the_schema
         assert_eq!(provider["zdr"], true);
         assert_eq!(provider["data_collection"], "deny");
         assert_eq!(provider["require_parameters"], true);
+        assert_eq!(provider["allow_fallbacks"], false);
+        assert_eq!(provider["only"], json!(["amazon-bedrock"]));
         assert_eq!(provider["only"], json!(model.only));
         assert!(!model.only.is_empty());
         assert_eq!(body["model"], model.id);
@@ -402,8 +404,11 @@ fn every_request_says_nothing_may_be_kept_and_holds_the_translator_to_the_schema
         assert_eq!(user["lines"][0]["id"], 7);
         assert_eq!(user["lines"][0]["line"]["text"], "We ship 5,000 units.");
     }
-    // Sonnet 5.5 cannot reason less than `low`; the others are asked not to.
+    let ids: Vec<&str> = MODELS.iter().map(|m| m.id).collect();
+    assert_eq!(ids, ["anthropic/claude-sonnet-4.6", "x-ai/grok-4.7", "z-ai/glm-5.3"]);
     assert_eq!(MODELS[0].reasoning, "low");
+    assert_eq!(MODELS[1].reasoning, "low");
+    assert_eq!(MODELS[2].reasoning, "low");
 }
 
 fn reply(content: &str) -> Value {

@@ -103,9 +103,9 @@ pub struct Model {
 
 #[rustfmt::skip]
 pub const MODELS: &[Model] = &[
-    Model { id: "anthropic/claude-sonnet-5.5", reasoning: "low", only: &["google-vertex"] },
-    Model { id: "openai/gpt-6.1-terra", reasoning: "none", only: &["azure"] },
-    Model { id: "anthropic/claude-haiku-5.5", reasoning: "none", only: &["google-vertex"] },
+    Model { id: "anthropic/claude-sonnet-4.6", reasoning: "low", only: &["amazon-bedrock"] },
+    Model { id: "x-ai/grok-4.7", reasoning: "low", only: &["amazon-bedrock"] },
+    Model { id: "z-ai/glm-5.3", reasoning: "low", only: &["amazon-bedrock"] },
 ];
 
 // The whole-session transcription marks no ends: a line ends where the old app ended one.
@@ -400,7 +400,7 @@ pub fn request(model: &Model, plan: &Plan, before: &[&Line], batch: &[(usize, &L
     json!({
         "model": model.id,
         "provider": { "zdr": true, "data_collection": "deny", "require_parameters": true,
-                      "only": model.only },
+                      "allow_fallbacks": false, "only": model.only },
         "reasoning": { "effort": model.reasoning, "exclude": true },
         "messages": [{ "role": "system", "content": system },
                      { "role": "user", "content": json!({ "before": before, "lines": lines }).to_string() }],
