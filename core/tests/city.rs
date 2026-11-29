@@ -678,3 +678,57 @@ fn archive_types_table_matches_packed_records() {
     let types: Vec<&str> = papers.held.records.iter().map(|r| r.path.ty.as_str()).collect();
     assert_eq!(types, vec![city::ARCHIVE_TYPES.take, city::ARCHIVE_TYPES.note]);
 }
+
+#[tokio::test]
+async fn calendar_skips_cancelled_events() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    let active = city.event("open", json!({ "title": "Active talk", "start": 200 }));
+    city.event("gone", json!({ "title": "Cancelled talk", "start": 100, "cancelled": true }));
+
+    let cal = city::calendar(&reqwest::Client::new(), &server.uri()).await.unwrap();
+    assert_eq!(cal.events.len(), 1);
+    assert_eq!(cal.events[0].path, active);
+    assert_eq!(cal.events[0].title, "Active talk");
+}
+
+#[tokio::test]
+async fn filed_audio_parts_carry_per_second_waveform_levels_and_note() {
+    let _store = STORE.lock().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    signed_in();
+    let (city, server) = City::open().await;
+    let event = city.event("wave", json!({ "title": "Waveform talk", "start": 100 }));
+    let data = tempfile::tempdir().unwrap();
+    let id = recording(data.path(), 2_000);
+    let filer = Filer {
+        http: reqwest::Client::new(),
+        me: Me { did: ME.into(), key: Arc::new(key(ME)) },
+        shelf: Arc::new(shelf(data.path())),
+        tapes: data.path().join("tape"),
+    };
+    let filing_key = "c".repeat(32);
+    let filing = Filing {
+        city: server.uri(),
+        did: CITY.into(),
+        event,
+        title: "Waveform talk".into(),
+        audio: true,
+        key: filing_key.clone(),
+        state: String::new(),
+    };
+    let tree = Tree::root("test", Stats::new());
+    let said = city::file(&tree, &filer, &id, filing, |_| {}).await;
+    assert_eq!(said, "city.filed");
+    tree.wait().await;
+
+    let bodies = city.bodies(&filing_key);
+    assert!(bodies.contains_key(&("arc/item".into(), format!("tape-{filing_key}"))));
+    let take = &bodies[&("tape/take".into(), filing_key)];
+    let parts = take["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["dur"], 2_000);
+    let lv = parts[0]["lv"].as_str().unwrap();
+    assert_eq!(lv.len(), 2, "expected one loudness digit per second, got {lv:?}");
+    assert!(lv.chars().all(|c| c.is_ascii_digit()), "lv must contain only 0-9 digits: {lv:?}");
+}

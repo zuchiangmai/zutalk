@@ -65,8 +65,13 @@ const SPEAKER_LABEL_UNITS: usize = 8;
 const SPEAKER_NAME_UNITS: usize = 40;
 const LANGUAGE_UNITS: usize = 40;
 const PARTS_MAX: usize = 2000;
+const LV_MAX_UNITS: usize = 3_600;
 const SPEAKERS_MAX: usize = 200;
 const TRANSLATIONS_MAX: usize = 20;
+/// Capture tape PCM sample rate (`capture::clock`), used to derive exact segment durations.
+const TAPE_RATE_HZ: u32 = 16_000;
+/// One waveform loudness bucket per second of audio, matching `pol` archive `lv` bars.
+const LV_WINDOW_MS: u32 = 1_000;
 
 /// Progress step emitted while filing a recording to a city archive (`layers.sh`: keeps `out`
 /// independent of `app::proto`).
@@ -275,6 +280,22 @@ fn transcript(recording: &Recording) -> Result<Texts, &'static str> {
     Ok(texts)
 }
 
+/// Metadata for one WAV audio segment carried inside a `tape/take` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioPart {
+    t0: u32,
+    dur: u32,
+    lv: String,
+    file: Blob,
+}
+
+/// Converts a 16-bit PCM peak amplitude into a `'0'..='9'` waveform level character.
+fn level_char(peak: i32) -> char {
+    let norm = (peak.clamp(0, i32::from(i16::MAX)) as f32) / f32::from(i16::MAX);
+    let digit = (norm.sqrt() * 9.0).round().clamp(0.0, 9.0) as u8;
+    char::from(b'0' + digit)
+}
+
 /// What goes to the city for `filing`, signed by `me`: the recording as pol's archive reads one,
 /// a `tape/take` under the filing's key naming the event it is filed to, its audio's parts
 /// (none when no audio goes, so that none filed before stays named), its speakers and its text
@@ -286,6 +307,28 @@ pub fn records(
     filing: &Filing,
     recording: &Recording,
     audio: &[(u32, Blob)],
+    at: i64,
+) -> Result<Papers, &'static str> {
+    let length = recording.about.length_ms;
+    let ends = audio.iter().skip(1).map(|(t0, _)| *t0).chain([length]);
+    let parts: Vec<AudioPart> = audio
+        .iter()
+        .zip(ends)
+        .map(|((t0, file), end)| AudioPart {
+            t0: *t0,
+            dur: end.saturating_sub(*t0),
+            lv: String::new(),
+            file: file.clone(),
+        })
+        .collect();
+    records_parts(me, filing, recording, &parts, at)
+}
+
+fn records_parts(
+    me: &Me,
+    filing: &Filing,
+    recording: &Recording,
+    audio: &[AudioPart],
     at: i64,
 ) -> Result<Papers, &'static str> {
     let event: Path = filing.event.parse().map_err(|_| "city.event.gone")?;
@@ -303,17 +346,16 @@ pub fn records(
     ];
     if !audio.is_empty() {
         fits(audio.len() <= PARTS_MAX)?;
-        let ends = audio.iter().skip(1).map(|(t0, _)| *t0).chain([length]);
-        let parts = (0..).zip(audio.iter().zip(ends)).map(|(n, ((t0, file), end))| {
+        let parts = (0..).zip(audio.iter()).map(|(n, part)| {
             map(vec![
                 ("n", Value::Int(n)),
-                ("file", text(&file.cid.to_string())),
-                ("size", size(file)),
-                ("t0", Value::Int(i64::from(*t0))),
-                ("dur", Value::Int(i64::from(end.saturating_sub(*t0)))),
-                ("mime", text(AUDIO_TYPE)),
-                ("lv", text("")),
-                ("blob", file.value()),
+                ("file", text(&part.file.cid.to_string())),
+                ("size", size(&part.file)),
+                ("t0", Value::Int(i64::from(part.t0))),
+                ("dur", Value::Int(i64::from(part.dur))),
+                ("mime", text(&part.file.mime)),
+                ("lv", text(&clip(&part.lv, LV_MAX_UNITS))),
+                ("blob", part.file.value()),
             ])
         });
         take.push(("mime", text(AUDIO_TYPE)));
@@ -387,6 +429,9 @@ pub async fn calendar(http: &Client, address: &str) -> Result<Calendar, End> {
         for record in &held.records {
             let body = record.body.and_then(|cid| held.bodies.get(&cid));
             let Some(Value::Map(body)) = body else { continue };
+            if matches!(body.get("cancelled"), Some(Value::Bool(true))) {
+                continue;
+            }
             let (Some(Value::Str(title)), start) = (body.get("title"), body.get("start")) else {
                 continue;
             };
@@ -578,7 +623,7 @@ async fn sign(
     filer: &Filer,
     id: &str,
     filing: &Filing,
-) -> Result<(Papers, Vec<(u32, Blob)>), End> {
+) -> Result<(Papers, Vec<AudioPart>), End> {
     let recording = filer.shelf.read(id).map_err(|_| End::Fatal("shelf"))?;
     let recording = recording.ok_or(End::Fatal("recording.gone"))?;
     // Audio destroyed since it was asked for, by the person or by their choice of how long it
@@ -586,7 +631,7 @@ async fn sign(
     let tape = filer.tape(id)?;
     let named =
         if filing.audio && tape::kept(&tape.0) { named(tree, tape).await? } else { Vec::new() };
-    let papers = records(&filer.me, filing, &recording, &named, wall_ms() as i64);
+    let papers = records_parts(&filer.me, filing, &recording, &named, wall_ms() as i64);
     Ok((papers.map_err(End::Fatal)?, named))
 }
 
@@ -647,35 +692,78 @@ fn audio(end: End) -> End {
     }
 }
 
+struct PartBuilder {
+    t0: u32,
+    pcm: Vec<u8>,
+    lv: String,
+    sec_idx: u32,
+    sec_peak: i32,
+    has_sec: bool,
+}
+
+impl PartBuilder {
+    fn new(t0: u32) -> Self {
+        Self { t0, pcm: Vec::new(), lv: String::new(), sec_idx: 0, sec_peak: 0, has_sec: false }
+    }
+
+    fn push_block(&mut self, t_ms: u32, samples: &[i16]) {
+        let rel = t_ms.saturating_sub(self.t0);
+        let idx = rel / LV_WINDOW_MS;
+        let peak = samples.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
+        if self.has_sec && idx != self.sec_idx {
+            self.lv.push(level_char(self.sec_peak));
+            let gap = idx.saturating_sub(self.sec_idx + 1);
+            for _ in 0..gap {
+                self.lv.push('0');
+            }
+            self.sec_peak = peak;
+            self.sec_idx = idx;
+        } else {
+            self.has_sec = true;
+            self.sec_idx = idx;
+            self.sec_peak = self.sec_peak.max(peak);
+        }
+        self.pcm.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+    }
+
+    fn finish(mut self) -> (AudioPart, Vec<u8>) {
+        if self.has_sec {
+            self.lv.push(level_char(self.sec_peak));
+        }
+        let samples = (self.pcm.len() / 2) as u64;
+        let dur = ((samples * 1_000) / u64::from(TAPE_RATE_HZ)) as u32;
+        let wav = [wav_header(samples as u32), self.pcm].concat();
+        let file = Blob {
+            cid: Cid::of(Codec::Raw, &wav),
+            mime: AUDIO_TYPE.into(),
+            size: wav.len() as u64,
+        };
+        (AudioPart { t0: self.t0, dur, lv: self.lv, file }, wav)
+    }
+}
+
 /// The recording's audio as WAV files of `PART` each, read on a supervised blocking task as they
-/// are wanted, each with where it starts and how it is named: one part in memory at a time,
-/// none on disk in the clear.
+/// are wanted, each with its start offset, duration, waveform levels, and blob descriptor: one
+/// part in memory at a time, none on disk in the clear.
 fn parts(
     tree: &Tree,
     (dir, key): (PathBuf, [u8; 32]),
-) -> queue::Rx<io::Result<(u32, Blob, Vec<u8>)>> {
+) -> queue::Rx<io::Result<(AudioPart, Vec<u8>)>> {
     let (tx, rx) = queue::bounded(tree.stats(), "city.audio", CITY_QUEUE_PARTS, Full::Wait);
     let blocking_tree = tree.clone();
     tree.spawn("city.audio", async move {
         let tx_block = tx.clone();
         let outcome = blocking_tree
             .blocking("city.audio", move || {
-                let mut part = (0, Vec::new());
-                // A send fails only once nobody is listening any more.
-                let send = |(t0, pcm): (u32, Vec<u8>)| {
-                    let wav = [wav_header(pcm.len() as u32 / 2), pcm].concat();
-                    let file = Blob {
-                        cid: Cid::of(Codec::Raw, &wav),
-                        mime: AUDIO_TYPE.into(),
-                        size: wav.len() as u64,
-                    };
-                    let _ = tx_block.send_blocking(Ok((t0, file, wav))); // dropped: send fails only after the filing task stopped listening
+                let mut part = PartBuilder::new(0);
+                let send = |builder: PartBuilder| {
+                    let _ = tx_block.send_blocking(Ok(builder.finish())); // dropped: send fails only after the filing task stopped listening
                 };
                 let read = tape::read(&dir, &key, &Pass::City, |block| {
-                    if block.t_ms / PART != part.0 / PART {
-                        send(std::mem::replace(&mut part, (block.t_ms, Vec::new())));
+                    if block.t_ms / PART != part.t0 / PART {
+                        send(std::mem::replace(&mut part, PartBuilder::new(block.t_ms)));
                     }
-                    part.1.extend(block.pcm.iter().flat_map(|sample| sample.to_le_bytes()));
+                    part.push_block(block.t_ms, &block.pcm);
                 });
                 match read {
                     Ok(0) => {}
@@ -694,11 +782,11 @@ fn parts(
 }
 
 /// Each part of the audio, read once to name it before anything goes.
-async fn named(tree: &Tree, tape: (PathBuf, [u8; 32])) -> Result<Vec<(u32, Blob)>, End> {
+async fn named(tree: &Tree, tape: (PathBuf, [u8; 32])) -> Result<Vec<AudioPart>, End> {
     let (mut parts, mut named) = (parts(tree, tape), Vec::new());
     while let Some(part) = parts.recv().await {
-        let (t0, file, _) = part.map_err(|_| End::Fatal("tape"))?;
-        named.push((t0, file));
+        let (meta, _) = part.map_err(|_| End::Fatal("tape"))?;
+        named.push(meta);
     }
     Ok(named)
 }
@@ -710,17 +798,17 @@ async fn upload(
     http: &Client,
     origin: &str,
     tape: (PathBuf, [u8; 32]),
-    named: &[(u32, Blob)],
+    named: &[AudioPart],
     sent: &AtomicUsize,
     tell: &(dyn Fn(usize) + Sync),
 ) -> Result<(), End> {
     let mut parts = parts(tree, tape);
-    for (n, (_, file)) in named.iter().enumerate() {
+    for (n, expected) in named.iter().enumerate() {
         let part = parts.recv().await.ok_or(End::Fatal("tape"))?;
-        let (_, read, wav) =
-            part.ok().filter(|(_, read, _)| read == file).ok_or(End::Fatal("tape"))?;
+        let (read, wav) =
+            part.ok().filter(|(read, _)| read == expected).ok_or(End::Fatal("tape"))?;
         if n >= sent.load(Relaxed) {
-            let url = zu::blob::upload(origin, &read.cid).map_err(|_| End::Fatal("tape"))?;
+            let url = zu::blob::upload(origin, &read.file.cid).map_err(|_| End::Fatal("tape"))?;
             let put = http.put(url).header(CONTENT_TYPE, "application/octet-stream").body(wav);
             status(put.send().await.map_err(|_| End::Retry("city.unreachable"))?).map_err(audio)?;
             sent.store(n + 1, Relaxed);
