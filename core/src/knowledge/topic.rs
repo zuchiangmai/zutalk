@@ -13,11 +13,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 use ts_rs::TS;
 use zutalk_log::info;
 
 /// Fixed id of the pinned "used in every recording" topic (`P6.md` §3.2).
 pub const ALWAYS_TOPIC_ID: &str = "always";
+/// Ids of the three built-in starter knowledge bases shipped in every ZuTalk installation.
+pub const STARTER_TOPIC_IDS: [&str; 3] =
+    ["biohacking-longevity", "humanities-anthropology", "zuzalu"];
+
+const STARTER_TOPIC_JSONS: [&str; 3] = [
+    include_str!("starters/biohacking_longevity.json"),
+    include_str!("starters/humanities_anthropology.json"),
+    include_str!("starters/zuzalu.json"),
+];
 /// Total character budget of one topic (`Knowledge.dc.html` `x / 10,000` and Soniox ceiling).
 pub const TOPIC_MAX_CHARS: usize = 10_000;
 /// Maximum background narrative characters stored in one topic (`P6.md` §3.2).
@@ -513,6 +523,21 @@ fn default_always(terms: Vec<Term>) -> Topic {
     Topic { id: ALWAYS_TOPIC_ID.into(), pinned: true, terms, ..Topic::default() }
 }
 
+/// Returns the normalized built-in starter knowledge bases in deterministic order.
+pub fn starter_topics() -> &'static [Topic] {
+    static STARTERS: OnceLock<Vec<Topic>> = OnceLock::new();
+    STARTERS.get_or_init(|| {
+        STARTER_TOPIC_JSONS
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<Topic>(raw).ok())
+            .filter_map(|mut topic| {
+                topic.updated_at = 0;
+                normalize(topic, 0).ok()
+            })
+            .collect()
+    })
+}
+
 /// Losslessly migrates legacy `talk/term` records into the pinned `"always"` topic if `"always"`
 /// has not yet been written to `topics.jsonl`. Returns `Ok(true)` if a migration occurred.
 pub fn ensure_migrated(shelf: &Shelf, now: i64) -> Result<bool, &'static str> {
@@ -531,9 +556,10 @@ pub fn ensure_migrated(shelf: &Shelf, now: i64) -> Result<bool, &'static str> {
 
 /// Lists every topic on `shelf`, always placing the pinned `"always"` topic first (synthesized
 /// from legacy `talk/term` without writing to disk if not yet persisted), followed by custom
-/// topics newest-updated first.
+/// topics newest-updated first and untouched built-in starter topics.
 pub fn list(shelf: &Shelf) -> Result<Vec<Topic>, &'static str> {
     let kept = shelf.kept::<Topic>(TOPIC).map_err(|_| "shelf")?;
+    let known = shelf.known_kept(TOPIC).map_err(|_| "shelf")?;
     let mut always: Option<Topic> = None;
     let mut others: Vec<Topic> = Vec::new();
     for (key, mut topic) in kept {
@@ -545,6 +571,11 @@ pub fn list(shelf: &Shelf) -> Result<Vec<Topic>, &'static str> {
             always = Some(topic);
         } else {
             others.push(topic);
+        }
+    }
+    for starter in starter_topics() {
+        if !known.contains(&starter.id) {
+            others.push(starter.clone());
         }
     }
     let always = match always {
@@ -574,19 +605,26 @@ pub fn summaries(shelf: &Shelf) -> Result<Vec<TopicSummary>, &'static str> {
         .collect())
 }
 
-/// Reads one topic by id (`"always"` is always present, synthesized if not yet on disk).
+/// Reads one topic by id (`"always"` and untouched starter topics are synthesized on read).
 pub fn get(shelf: &Shelf, id: &str) -> Result<Option<Topic>, &'static str> {
     if id == ALWAYS_TOPIC_ID {
         return Ok(list(shelf)?.into_iter().next());
     }
     let kept = shelf.kept::<Topic>(TOPIC).map_err(|_| "shelf")?;
-    Ok(kept.into_iter().find_map(|(key, mut topic)| {
+    if let Some(found) = kept.into_iter().find_map(|(key, mut topic)| {
         if topic.id.is_empty() {
             topic.id = key;
         }
         topic.pinned = false;
         (topic.id == id).then_some(topic)
-    }))
+    }) {
+        return Ok(Some(found));
+    }
+    let known = shelf.known_kept(TOPIC).map_err(|_| "shelf")?;
+    if known.contains(id) {
+        return Ok(None);
+    }
+    Ok(starter_topics().iter().find(|t| t.id == id).cloned())
 }
 
 /// Validates, normalizes, and persists one `talk/topic` record onto `shelf`.
@@ -596,13 +634,16 @@ pub fn save(shelf: &Shelf, topic: Topic, now: i64) -> Result<Topic, &'static str
     Ok(saved)
 }
 
-/// Removes a custom topic by writing a `None` tombstone. Rejects `"always"` with `"topic.pinned"`.
+/// Removes a custom or starter topic by writing a `None` tombstone. Rejects `"always"` with `"topic.pinned"`.
 pub fn remove(shelf: &Shelf, id: &str, now: i64) -> Result<(), &'static str> {
     if id == ALWAYS_TOPIC_ID {
         return Err("topic.pinned");
     }
     let kept = shelf.kept::<Topic>(TOPIC).map_err(|_| "shelf")?;
-    if !kept.iter().any(|(key, _)| key == id) {
+    let known = shelf.known_kept(TOPIC).map_err(|_| "shelf")?;
+    let in_kept = kept.iter().any(|(key, _)| key == id);
+    let in_starters = !known.contains(id) && starter_topics().iter().any(|t| t.id == id);
+    if !in_kept && !in_starters {
         return Err("topic.missing");
     }
     shelf.put::<Topic>("", TOPIC, &[(id.to_owned(), None)], now).map_err(|_| "shelf")

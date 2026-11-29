@@ -4,7 +4,6 @@ import type { CityEvent } from '$proto/CityEvent';
 import type { HostEvent } from '$proto/HostEvent';
 import type { HostState } from '$proto/HostState';
 import type { Setup } from '$proto/Setup';
-import type { Sound } from '$proto/Sound';
 import type { State } from '$proto/State';
 import {
   cityLoadSource,
@@ -25,10 +24,9 @@ import {
 import { Icon } from '../ds/icons';
 import { Button, Pill, Tag } from '../ds/primitives';
 import { QrCode } from '../ds/QrCode';
+import { AudioInputMenu } from './AudioInputMenu';
 import { CityEventPicker } from './CityEventPicker';
 import { MAX_CAPTION_COLUMNS } from './HomePage';
-
-const SOUND_OPTIONS: readonly Sound[] = ['Mic', 'System', 'Both'];
 
 /** Shortens an audience URL for display while keeping the host and masked prefix/fragment visible. */
 export function shortenAudienceLink(url: string): string {
@@ -67,6 +65,7 @@ export type HostViewProps = {
   onCancel: () => void;
   onCopyLink: (link: string) => void;
   onSetup?: (setup: Setup) => void;
+  onRefreshDevices?: () => void;
   onToggleCaptionsWindow?: () => void;
 };
 
@@ -83,6 +82,7 @@ export function HostView({
   onCancel,
   onCopyLink,
   onSetup,
+  onRefreshDevices,
   onToggleCaptionsWindow,
 }: HostViewProps) {
   const { host, setup, devices, languages } = state;
@@ -360,40 +360,16 @@ export function HostView({
 
           {onSetup && (
             <>
-              <span className="set-k">{t('sound')}</span>
-              <div className="set-v" role="group" aria-label={t('sound')}>
-                {SOUND_OPTIONS.map((sound) => (
-                  <Pill
-                    key={sound}
-                    active={setup.sound === sound}
-                    aria-pressed={setup.sound === sound}
-                    onClick={() => onSetup({ ...setup, sound })}
-                  >
-                    {t(`sound.${sound}`)}
-                  </Pill>
-                ))}
+              <span className="set-k">{t('device')}</span>
+              <div className="set-v">
+                <AudioInputMenu
+                  setup={setup}
+                  devices={devices}
+                  onSetup={onSetup}
+                  onRefreshDevices={onRefreshDevices}
+                  onOpen={() => setLangPickerOpen(false)}
+                />
               </div>
-
-              {setup.sound !== 'System' && (
-                <>
-                  <span className="set-k">{t('device')}</span>
-                  <div className="set-v">
-                    <select
-                      className="field"
-                      aria-label={t('device')}
-                      value={setup.device ?? ''}
-                      onChange={(e) => onSetup({ ...setup, device: e.target.value || null })}
-                    >
-                      <option value="">{t('device.default')}</option>
-                      {devices.map((dev) => (
-                        <option key={dev.id} value={dev.id}>
-                          {dev.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </>
-              )}
             </>
           )}
 
@@ -541,6 +517,7 @@ export function HostPage() {
         go({ page: 'home' });
       }}
       onSetup={(setup) => void send({ do: 'Setup', setup })}
+      onRefreshDevices={() => void send({ do: 'RefreshDevices' })}
       onToggleCaptionsWindow={() => void send({ do: 'Captions', show: !state.captions })}
       onCopyLink={(link) => {
         if (globalThis.navigator?.clipboard?.writeText) {

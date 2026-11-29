@@ -1,0 +1,1090 @@
+{
+  "id": "biohacking-longevity",
+  "name": "长寿与生物黑客",
+  "domain": "Longevity Medicine, Peptides, Health Data & Biohacking / 长寿医学、多肽与健康数据",
+  "facts": [
+    {
+      "key": "subfields",
+      "value": "Longevity Biotech, Geroscience, Peptide Protocols, Quantified Self, Preventive Medicine 3.0, DeSci"
+    },
+    {
+      "key": "peptides",
+      "value": "BPC-157, TB-500, GHK-Cu, Epitalon, MOTS-c, SS-31, Thymosin Alpha-1, Semax, Selank, CJC-1295, Ipamorelin, GLP-1, Semaglutide, Tirzepatide, Retatrutide"
+    },
+    {
+      "key": "molecules",
+      "value": "Rapamycin, Metformin, NAD+, NMN, NR, Spermidine, Urolithin A, Ca-AKG, Taurine, Fisetin, Dasatinib, Quercetin, GlyNAC, Methylene Blue"
+    },
+    {
+      "key": "biomarkers",
+      "value": "HRV, VO2 max, ApoB, Lp(a), hs-CRP, HbA1c, Fasting Insulin, Homocysteine, IGF-1, Cystatin C, DunedinPACE, GrimAge, Horvath Clock"
+    },
+    {
+      "key": "devices",
+      "value": "Oura Ring, WHOOP, Eight Sleep, Continuous Glucose Monitor (CGM), Dexcom, FreeStyle Libre, DEXA Scan, Whole-Body MRI"
+    },
+    {
+      "key": "modalities",
+      "value": "Zone 2 Cardio, Red Light Therapy (Photobiomodulation), Hyperbaric Oxygen (HBOT), Cold Plunge, Sauna, Circadian Alignment"
+    },
+    {
+      "key": "ecosystem",
+      "value": "Zuzalu Longevity Biotech, Vitalia, Blueprint, Don't Die, VitaDAO, Healthy Longevity Clinic"
+    },
+    {
+      "key": "instructions",
+      "value": "Keep technical abbreviations and peptide codes (BPC-157, TB-500, GHK-Cu, NAD+, NMN, HRV, VO2 max, CGM, ApoB, Lp(a), mTOR, AMPK) exact"
+    }
+  ],
+  "background": "本知识库覆盖长寿科学（Longevity & Geroscience）、多肽干预（Peptides & Bioregulators）、可穿戴与临床健康数据（Health Data & Biomarkers）及生物黑客（Biohacking / Quantified Self）讨论。\n\n1. 衰老机制与前沿干预：区分实际年龄（Chronological Age）与生物年龄（Biological Age），围绕衰老标志（Hallmarks of Aging）、mTOR / AMPK / Sirtuins 营养感应通路、细胞自噬（Autophagy）与线粒体自噬（Mitophagy）、炎性衰老（Inflammaging）、衰老细胞清除剂（Senolytics，如 Dasatinib + Quercetin、Fisetin）、端粒与端粒酶、山中因子（Yamanaka Factors / OSKM）部分细胞重编程（Partial Reprogramming）以及长寿逃逸速度（Longevity Escape Velocity, LEV）。\n2. 多肽与小分子抗衰方案：常见多肽包括组织修复肽 BPC-157 与 TB-500（Thymosin Beta-4）、蓝铜胜肽 GHK-Cu、松果体肽 Epitalon、线粒体肽 MOTS-c 与 SS-31（Elamipretide）、胸腺法新 Thymosin Alpha-1、促生长激素释放肽 CJC-1295 与 Ipamorelin、神经肽 Semax 与 Selank、抗菌抗炎肽 KPV 与 LL-37，以及代谢类激动剂 GLP-1、Semaglutide（司美格鲁肽）、Tirzepatide（替尔泊肽）、Retatrutide（瑞他鲁肽）。经典抗衰分子涵盖 Rapamycin（雷帕霉素）、Metformin（二甲双胍）、Acarbose（阿卡波糖）、NAD+ 前体 NMN 与 NR、Spermidine（亚精胺）、Urolithin A（尿石素A）、Ca-AKG、Taurine（牛磺酸）、GlyNAC、Creatine（肌酸）与 Methylene Blue（亚甲蓝）。\n3. 健康数据、生物标志物与物理方案：日常追踪依赖 Oura Ring、WHOOP、Eight Sleep 与动态血糖仪 CGM（Dexcom、FreeStyle Libre），核心指标包括心率变异性 HRV、静息心率、深睡与 REM 睡眠结构、最大摄氧量 VO2 max、二区有氧（Zone 2）；临床检测涵盖 DEXA 体成分与内脏脂肪、全身核磁（Whole-Body MRI / Prenuvo）、心血管与代谢血检（ApoB、Lp(a)、hs-CRP、HbA1c、空腹胰岛素、HOMA-IR、同型半胱氨酸 Homocysteine、IGF-1、Cystatin C）及表观遗传甲基化时钟（Horvath Clock、GrimAge、PhenoAge、DunedinPACE）；常见物理干预包括红光与近红外光生物调节（Photobiomodulation）、高压氧舱（HBOT）、冰浴冷暴露（Cold Plunge）、桑拿热疗（Sauna）与限时进食（TRE）；代表社区与研究者包括 Bryan Johnson（Blueprint / Don't Die）、Peter Attia（Medicine 3.0）、David Sinclair、Aubrey de Grey、Zuzalu Longevity、Vitalia 与 VitaDAO（DeSci）。",
+  "terms": [
+    {
+      "said": "Longevity",
+      "written": {
+        "zh": "长寿科学"
+      }
+    },
+    {
+      "said": "Biohacking",
+      "written": {
+        "zh": "生物黑客"
+      }
+    },
+    {
+      "said": "Biohacker",
+      "written": {
+        "zh": "生物黑客"
+      }
+    },
+    {
+      "said": "Geroscience",
+      "written": {
+        "zh": "衰老科学"
+      }
+    },
+    {
+      "said": "Healthspan",
+      "written": {
+        "zh": "健康寿命"
+      }
+    },
+    {
+      "said": "Lifespan",
+      "written": {
+        "zh": "生命周期"
+      }
+    },
+    {
+      "said": "Biological age",
+      "written": {
+        "zh": "生物年龄"
+      }
+    },
+    {
+      "said": "Chronological age",
+      "written": {
+        "zh": "实际年龄"
+      }
+    },
+    {
+      "said": "Longevity Escape Velocity",
+      "written": {
+        "zh": "长寿逃逸速度"
+      }
+    },
+    {
+      "said": "Medicine 3.0",
+      "written": {
+        "zh": "医学3.0"
+      }
+    },
+    {
+      "said": "Quantified Self",
+      "written": {
+        "zh": "量化自我"
+      }
+    },
+    {
+      "said": "Biomarker",
+      "written": {
+        "zh": "生物标志物"
+      }
+    },
+    {
+      "said": "Epigenetic clock",
+      "written": {
+        "zh": "表观遗传时钟"
+      }
+    },
+    {
+      "said": "DNA methylation",
+      "written": {
+        "zh": "DNA甲基化"
+      }
+    },
+    {
+      "said": "Horvath Clock",
+      "written": {
+        "zh": "霍瓦特时钟"
+      }
+    },
+    {
+      "said": "GrimAge",
+      "written": {}
+    },
+    {
+      "said": "PhenoAge",
+      "written": {}
+    },
+    {
+      "said": "DunedinPACE",
+      "written": {}
+    },
+    {
+      "said": "Telomere",
+      "written": {
+        "zh": "端粒"
+      }
+    },
+    {
+      "said": "Telomerase",
+      "written": {
+        "zh": "端粒酶"
+      }
+    },
+    {
+      "said": "Hallmarks of Aging",
+      "written": {
+        "zh": "衰老标志"
+      }
+    },
+    {
+      "said": "Autophagy",
+      "written": {
+        "zh": "细胞自噬"
+      }
+    },
+    {
+      "said": "Mitophagy",
+      "written": {
+        "zh": "线粒体自噬"
+      }
+    },
+    {
+      "said": "Cellular senescence",
+      "written": {
+        "zh": "细胞衰老"
+      }
+    },
+    {
+      "said": "Senolytics",
+      "written": {
+        "zh": "衰老细胞清除剂"
+      }
+    },
+    {
+      "said": "Senomorphics",
+      "written": {}
+    },
+    {
+      "said": "mTOR",
+      "written": {}
+    },
+    {
+      "said": "AMPK",
+      "written": {}
+    },
+    {
+      "said": "Sirtuins",
+      "written": {
+        "zh": "去乙酰化酶"
+      }
+    },
+    {
+      "said": "Yamanaka factors",
+      "written": {
+        "zh": "山中因子"
+      }
+    },
+    {
+      "said": "OSKM",
+      "written": {}
+    },
+    {
+      "said": "Partial reprogramming",
+      "written": {
+        "zh": "部分重编程"
+      }
+    },
+    {
+      "said": "Mitochondria",
+      "written": {
+        "zh": "线粒体"
+      }
+    },
+    {
+      "said": "Inflammaging",
+      "written": {
+        "zh": "炎性衰老"
+      }
+    },
+    {
+      "said": "Proteostasis",
+      "written": {
+        "zh": "蛋白质稳态"
+      }
+    },
+    {
+      "said": "Stem cell exhaustion",
+      "written": {
+        "zh": "干细胞耗竭"
+      }
+    },
+    {
+      "said": "Peptide",
+      "written": {
+        "zh": "多肽"
+      }
+    },
+    {
+      "said": "Peptides",
+      "written": {
+        "zh": "多肽"
+      }
+    },
+    {
+      "said": "Bioregulator",
+      "written": {
+        "zh": "生物调节肽"
+      }
+    },
+    {
+      "said": "BPC-157",
+      "written": {}
+    },
+    {
+      "said": "TB-500",
+      "written": {}
+    },
+    {
+      "said": "Thymosin Beta-4",
+      "written": {
+        "zh": "胸腺肽β4"
+      }
+    },
+    {
+      "said": "Thymosin Alpha-1",
+      "written": {
+        "zh": "胸腺法新"
+      }
+    },
+    {
+      "said": "GHK-Cu",
+      "written": {
+        "zh": "蓝铜胜肽"
+      }
+    },
+    {
+      "said": "Copper peptide",
+      "written": {
+        "zh": "铜肽"
+      }
+    },
+    {
+      "said": "Epitalon",
+      "written": {
+        "zh": "松果体肽"
+      }
+    },
+    {
+      "said": "Epithalamin",
+      "written": {}
+    },
+    {
+      "said": "MOTS-c",
+      "written": {}
+    },
+    {
+      "said": "SS-31",
+      "written": {}
+    },
+    {
+      "said": "Elamipretide",
+      "written": {}
+    },
+    {
+      "said": "Humanin",
+      "written": {}
+    },
+    {
+      "said": "Semax",
+      "written": {}
+    },
+    {
+      "said": "Selank",
+      "written": {}
+    },
+    {
+      "said": "Cerebrolysin",
+      "written": {
+        "zh": "脑蛋白水解物"
+      }
+    },
+    {
+      "said": "Dihexa",
+      "written": {}
+    },
+    {
+      "said": "CJC-1295",
+      "written": {}
+    },
+    {
+      "said": "Ipamorelin",
+      "written": {
+        "zh": "伊帕瑞林"
+      }
+    },
+    {
+      "said": "Tesamorelin",
+      "written": {
+        "zh": "替沙瑞林"
+      }
+    },
+    {
+      "said": "Sermorelin",
+      "written": {
+        "zh": "舍莫瑞林"
+      }
+    },
+    {
+      "said": "MK-677",
+      "written": {}
+    },
+    {
+      "said": "Ibutamoren",
+      "written": {}
+    },
+    {
+      "said": "GLP-1",
+      "written": {}
+    },
+    {
+      "said": "Semaglutide",
+      "written": {
+        "zh": "司美格鲁肽"
+      }
+    },
+    {
+      "said": "Tirzepatide",
+      "written": {
+        "zh": "替尔泊肽"
+      }
+    },
+    {
+      "said": "Retatrutide",
+      "written": {
+        "zh": "瑞他鲁肽"
+      }
+    },
+    {
+      "said": "KPV",
+      "written": {}
+    },
+    {
+      "said": "LL-37",
+      "written": {}
+    },
+    {
+      "said": "AOD-9604",
+      "written": {}
+    },
+    {
+      "said": "5-Amino-1MQ",
+      "written": {}
+    },
+    {
+      "said": "Kisspeptin",
+      "written": {}
+    },
+    {
+      "said": "PT-141",
+      "written": {}
+    },
+    {
+      "said": "Pinealon",
+      "written": {}
+    },
+    {
+      "said": "Rapamycin",
+      "written": {
+        "zh": "雷帕霉素"
+      }
+    },
+    {
+      "said": "Sirolimus",
+      "written": {
+        "zh": "西罗莫司"
+      }
+    },
+    {
+      "said": "Metformin",
+      "written": {
+        "zh": "二甲双胍"
+      }
+    },
+    {
+      "said": "Acarbose",
+      "written": {
+        "zh": "阿卡波糖"
+      }
+    },
+    {
+      "said": "NAD+",
+      "written": {}
+    },
+    {
+      "said": "NMN",
+      "written": {}
+    },
+    {
+      "said": "Nicotinamide mononucleotide",
+      "written": {
+        "zh": "烟酰胺单核苷酸"
+      }
+    },
+    {
+      "said": "NR",
+      "written": {}
+    },
+    {
+      "said": "Nicotinamide riboside",
+      "written": {
+        "zh": "烟酰胺核糖"
+      }
+    },
+    {
+      "said": "Spermidine",
+      "written": {
+        "zh": "亚精胺"
+      }
+    },
+    {
+      "said": "Urolithin A",
+      "written": {
+        "zh": "尿石素A"
+      }
+    },
+    {
+      "said": "Ca-AKG",
+      "written": {
+        "zh": "α-酮戊二酸钙"
+      }
+    },
+    {
+      "said": "Alpha-ketoglutarate",
+      "written": {
+        "zh": "α-酮戊二酸"
+      }
+    },
+    {
+      "said": "Fisetin",
+      "written": {
+        "zh": "非瑟酮"
+      }
+    },
+    {
+      "said": "Quercetin",
+      "written": {
+        "zh": "槲皮素"
+      }
+    },
+    {
+      "said": "Dasatinib",
+      "written": {
+        "zh": "达沙替尼"
+      }
+    },
+    {
+      "said": "Resveratrol",
+      "written": {
+        "zh": "白藜芦醇"
+      }
+    },
+    {
+      "said": "Pterostilbene",
+      "written": {
+        "zh": "紫檀芪"
+      }
+    },
+    {
+      "said": "Taurine",
+      "written": {
+        "zh": "牛磺酸"
+      }
+    },
+    {
+      "said": "GlyNAC",
+      "written": {}
+    },
+    {
+      "said": "Glutathione",
+      "written": {
+        "zh": "谷胱甘肽"
+      }
+    },
+    {
+      "said": "NAC",
+      "written": {}
+    },
+    {
+      "said": "Creatine",
+      "written": {
+        "zh": "肌酸"
+      }
+    },
+    {
+      "said": "Methylene Blue",
+      "written": {
+        "zh": "亚甲蓝"
+      }
+    },
+    {
+      "said": "Berberine",
+      "written": {
+        "zh": "小檗碱"
+      }
+    },
+    {
+      "said": "Astaxanthin",
+      "written": {
+        "zh": "虾青素"
+      }
+    },
+    {
+      "said": "CoQ10",
+      "written": {
+        "zh": "辅酶Q10"
+      }
+    },
+    {
+      "said": "Ubiquinol",
+      "written": {
+        "zh": "还原型辅酶Q10"
+      }
+    },
+    {
+      "said": "PQQ",
+      "written": {}
+    },
+    {
+      "said": "Plasmalogen",
+      "written": {
+        "zh": "缩醛磷脂"
+      }
+    },
+    {
+      "said": "Sulforaphane",
+      "written": {
+        "zh": "萝卜硫素"
+      }
+    },
+    {
+      "said": "Ergothioneine",
+      "written": {
+        "zh": "麦角硫因"
+      }
+    },
+    {
+      "said": "Health data",
+      "written": {
+        "zh": "健康数据"
+      }
+    },
+    {
+      "said": "HRV",
+      "written": {
+        "zh": "心率变异性"
+      }
+    },
+    {
+      "said": "Heart rate variability",
+      "written": {
+        "zh": "心率变异性"
+      }
+    },
+    {
+      "said": "VO2 max",
+      "written": {
+        "zh": "最大摄氧量"
+      }
+    },
+    {
+      "said": "Resting heart rate",
+      "written": {
+        "zh": "静息心率"
+      }
+    },
+    {
+      "said": "CGM",
+      "written": {
+        "zh": "动态血糖仪"
+      }
+    },
+    {
+      "said": "Continuous glucose monitor",
+      "written": {
+        "zh": "持续葡萄糖监测"
+      }
+    },
+    {
+      "said": "Glycemic variability",
+      "written": {
+        "zh": "血糖波动"
+      }
+    },
+    {
+      "said": "Oura Ring",
+      "written": {}
+    },
+    {
+      "said": "WHOOP",
+      "written": {}
+    },
+    {
+      "said": "Eight Sleep",
+      "written": {}
+    },
+    {
+      "said": "Dexcom",
+      "written": {}
+    },
+    {
+      "said": "FreeStyle Libre",
+      "written": {
+        "zh": "瞬感动态血糖仪"
+      }
+    },
+    {
+      "said": "DEXA scan",
+      "written": {
+        "zh": "双能X线骨密度与体成分扫描"
+      }
+    },
+    {
+      "said": "Visceral fat",
+      "written": {
+        "zh": "内脏脂肪"
+      }
+    },
+    {
+      "said": "Whole-body MRI",
+      "written": {
+        "zh": "全身核磁共振"
+      }
+    },
+    {
+      "said": "Prenuvo",
+      "written": {}
+    },
+    {
+      "said": "ApoB",
+      "written": {
+        "zh": "载脂蛋白B"
+      }
+    },
+    {
+      "said": "Lp(a)",
+      "written": {
+        "zh": "脂蛋白a"
+      }
+    },
+    {
+      "said": "Lipoprotein(a)",
+      "written": {
+        "zh": "脂蛋白a"
+      }
+    },
+    {
+      "said": "hs-CRP",
+      "written": {
+        "zh": "超敏C反应蛋白"
+      }
+    },
+    {
+      "said": "HbA1c",
+      "written": {
+        "zh": "糖化血红蛋白"
+      }
+    },
+    {
+      "said": "Fasting insulin",
+      "written": {
+        "zh": "空腹胰岛素"
+      }
+    },
+    {
+      "said": "HOMA-IR",
+      "written": {
+        "zh": "胰岛素抵抗指数"
+      }
+    },
+    {
+      "said": "Homocysteine",
+      "written": {
+        "zh": "同型半胱氨酸"
+      }
+    },
+    {
+      "said": "IGF-1",
+      "written": {
+        "zh": "胰岛素样生长因子-1"
+      }
+    },
+    {
+      "said": "Cystatin C",
+      "written": {
+        "zh": "胱抑素C"
+      }
+    },
+    {
+      "said": "eGFR",
+      "written": {
+        "zh": "估算肾小球滤过率"
+      }
+    },
+    {
+      "said": "Omega-3 Index",
+      "written": {
+        "zh": "Omega-3指数"
+      }
+    },
+    {
+      "said": "Gut microbiome",
+      "written": {
+        "zh": "肠道菌群"
+      }
+    },
+    {
+      "said": "Zone 2",
+      "written": {
+        "zh": "二区有氧"
+      }
+    },
+    {
+      "said": "Norwegian 4x4",
+      "written": {}
+    },
+    {
+      "said": "Photobiomodulation",
+      "written": {
+        "zh": "光生物调节"
+      }
+    },
+    {
+      "said": "Red light therapy",
+      "written": {
+        "zh": "红光疗法"
+      }
+    },
+    {
+      "said": "Near-infrared",
+      "written": {
+        "zh": "近红外光"
+      }
+    },
+    {
+      "said": "HBOT",
+      "written": {
+        "zh": "高压氧疗法"
+      }
+    },
+    {
+      "said": "Hyperbaric oxygen therapy",
+      "written": {
+        "zh": "高压氧舱治疗"
+      }
+    },
+    {
+      "said": "Cold plunge",
+      "written": {
+        "zh": "冰浴冷暴露"
+      }
+    },
+    {
+      "said": "Sauna",
+      "written": {
+        "zh": "桑拿热疗"
+      }
+    },
+    {
+      "said": "Heat shock proteins",
+      "written": {
+        "zh": "热休克蛋白"
+      }
+    },
+    {
+      "said": "Circadian rhythm",
+      "written": {
+        "zh": "昼夜节律"
+      }
+    },
+    {
+      "said": "Sleep architecture",
+      "written": {
+        "zh": "睡眠结构"
+      }
+    },
+    {
+      "said": "Deep sleep",
+      "written": {
+        "zh": "深睡"
+      }
+    },
+    {
+      "said": "REM sleep",
+      "written": {
+        "zh": "快速眼动睡眠"
+      }
+    },
+    {
+      "said": "Time-restricted eating",
+      "written": {
+        "zh": "限时进食"
+      }
+    },
+    {
+      "said": "Intermittent fasting",
+      "written": {
+        "zh": "间歇性断食"
+      }
+    },
+    {
+      "said": "Vagus nerve stimulation",
+      "written": {
+        "zh": "迷走神经刺激"
+      }
+    },
+    {
+      "said": "Neurofeedback",
+      "written": {
+        "zh": "神经反馈"
+      }
+    },
+    {
+      "said": "Bryan Johnson",
+      "written": {}
+    },
+    {
+      "said": "Blueprint",
+      "written": {}
+    },
+    {
+      "said": "Don't Die",
+      "written": {}
+    },
+    {
+      "said": "Peter Attia",
+      "written": {}
+    },
+    {
+      "said": "David Sinclair",
+      "written": {}
+    },
+    {
+      "said": "Aubrey de Grey",
+      "written": {}
+    },
+    {
+      "said": "Matt Kaeberlein",
+      "written": {}
+    },
+    {
+      "said": "Rhonda Patrick",
+      "written": {}
+    },
+    {
+      "said": "Andrew Huberman",
+      "written": {}
+    },
+    {
+      "said": "Vitalia",
+      "written": {}
+    },
+    {
+      "said": "VitaDAO",
+      "written": {}
+    },
+    {
+      "said": "DeSci",
+      "written": {
+        "zh": "去中心化科学"
+      }
+    },
+    {
+      "said": "Healthy Longevity Clinic",
+      "written": {
+        "zh": "健康长寿诊所"
+      }
+    },
+    {
+      "said": "Cryonics",
+      "written": {
+        "zh": "人体冷冻"
+      }
+    }
+  ],
+  "translation_terms": [
+    {
+      "source": "healthspan",
+      "target": "健康寿命"
+    },
+    {
+      "source": "biological age",
+      "target": "生物年龄"
+    },
+    {
+      "source": "chronological age",
+      "target": "实际年龄"
+    },
+    {
+      "source": "epigenetic clock",
+      "target": "表观遗传时钟"
+    },
+    {
+      "source": "DNA methylation",
+      "target": "DNA甲基化"
+    },
+    {
+      "source": "longevity escape velocity",
+      "target": "长寿逃逸速度"
+    },
+    {
+      "source": "cellular senescence",
+      "target": "细胞衰老"
+    },
+    {
+      "source": "senolytics",
+      "target": "衰老细胞清除剂"
+    },
+    {
+      "source": "autophagy",
+      "target": "细胞自噬"
+    },
+    {
+      "source": "mitophagy",
+      "target": "线粒体自噬"
+    },
+    {
+      "source": "partial reprogramming",
+      "target": "部分细胞重编程"
+    },
+    {
+      "source": "Yamanaka factors",
+      "target": "山中因子"
+    },
+    {
+      "source": "inflammaging",
+      "target": "炎性衰老"
+    },
+    {
+      "source": "peptide therapy",
+      "target": "多肽疗法"
+    },
+    {
+      "source": "copper peptide",
+      "target": "蓝铜胜肽 (GHK-Cu)"
+    },
+    {
+      "source": "Semaglutide",
+      "target": "司美格鲁肽"
+    },
+    {
+      "source": "Tirzepatide",
+      "target": "替尔泊肽"
+    },
+    {
+      "source": "Retatrutide",
+      "target": "瑞他鲁肽"
+    },
+    {
+      "source": "Rapamycin",
+      "target": "雷帕霉素"
+    },
+    {
+      "source": "Metformin",
+      "target": "二甲双胍"
+    },
+    {
+      "source": "Spermidine",
+      "target": "亚精胺"
+    },
+    {
+      "source": "Urolithin A",
+      "target": "尿石素A"
+    },
+    {
+      "source": "Methylene Blue",
+      "target": "亚甲蓝"
+    },
+    {
+      "source": "heart rate variability",
+      "target": "心率变异性 (HRV)"
+    },
+    {
+      "source": "continuous glucose monitor",
+      "target": "动态血糖仪 (CGM)"
+    },
+    {
+      "source": "VO2 max",
+      "target": "最大摄氧量"
+    },
+    {
+      "source": "visceral fat",
+      "target": "内脏脂肪"
+    },
+    {
+      "source": "fasting insulin",
+      "target": "空腹胰岛素"
+    },
+    {
+      "source": "homocysteine",
+      "target": "同型半胱氨酸"
+    },
+    {
+      "source": "photobiomodulation",
+      "target": "光生物调节 (红光疗法)"
+    },
+    {
+      "source": "hyperbaric oxygen therapy",
+      "target": "高压氧疗法 (HBOT)"
+    },
+    {
+      "source": "cold plunge",
+      "target": "冰浴冷暴露"
+    },
+    {
+      "source": "circadian rhythm",
+      "target": "昼夜节律"
+    },
+    {
+      "source": "time-restricted eating",
+      "target": "限时进食"
+    },
+    {
+      "source": "intermittent fasting",
+      "target": "间歇性断食"
+    },
+    {
+      "source": "quantified self",
+      "target": "量化自我"
+    },
+    {
+      "source": "decentralized science",
+      "target": "去中心化科学 (DeSci)"
+    }
+  ],
+  "source_file": null,
+  "suggested_terms": [],
+  "pinned": false,
+  "updated_at": 1795931117361
+}

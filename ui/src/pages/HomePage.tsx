@@ -2,7 +2,6 @@ import { useState } from 'react';
 import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
 import type { Setup } from '$proto/Setup';
-import type { Sound } from '$proto/Sound';
 import type { State } from '$proto/State';
 import type { TopicSummary } from '$proto/TopicSummary';
 import {
@@ -21,12 +20,11 @@ import {
 } from '../bus';
 import { Icon } from '../ds/icons';
 import { Card, Pill, Tag } from '../ds/primitives';
+import { AudioInputMenu } from './AudioInputMenu';
 import { MAX_SELECTED_TOPICS } from './KnowledgePage';
 
 /** Core enforces at most 4 simultaneous live caption columns (core/src/live/mod.rs). */
 export const MAX_CAPTION_COLUMNS = 4;
-
-const SOUND_OPTIONS: readonly Sound[] = ['Mic', 'System', 'Both'];
 
 function keepLabel(keep: number | null): string {
   if (keep === null) return t('keep.always');
@@ -67,12 +65,6 @@ export function HomeView({
   const [picker, setPicker] = useState<'languages' | 'topics' | null>(null);
   const { setup, devices, languages, unmoved } = state;
   const recording = session !== null;
-  const defaultDevice = devices.find((dev) => dev.default);
-  const defaultLabel = defaultDevice
-    ? `${t('device.default')} · ${defaultDevice.name}`
-    : t('device.default');
-  const selectedDevice =
-    setup.device && devices.some((dev) => dev.id === setup.device) ? setup.device : '';
 
   // Plan B: unified single language list drives both recognition hints (spoken) and live captions (shown).
   const activeLanguages = (setup.shown.length > 0 ? setup.shown : setup.spoken).slice(
@@ -248,42 +240,16 @@ export function HomeView({
           )}
         </div>
 
-        <span className="set-k">{t('sound')}</span>
-        <div className="set-v" role="group" aria-label={t('sound')}>
-          {SOUND_OPTIONS.map((sound) => (
-            <Pill
-              key={sound}
-              active={setup.sound === sound}
-              aria-pressed={setup.sound === sound}
-              onClick={() => onSetup({ ...setup, sound })}
-            >
-              {t(`sound.${sound}`)}
-            </Pill>
-          ))}
+        <span className="set-k">{t('device')}</span>
+        <div className="set-v">
+          <AudioInputMenu
+            setup={setup}
+            devices={devices}
+            onSetup={onSetup}
+            onRefreshDevices={onRefreshDevices}
+            onOpen={() => setPicker(null)}
+          />
         </div>
-
-        {setup.sound !== 'System' && (
-          <>
-            <span className="set-k">{t('device')}</span>
-            <div className="set-v">
-              <select
-                className="field"
-                aria-label={t('device')}
-                value={selectedDevice}
-                onFocus={() => onRefreshDevices?.()}
-                onMouseDown={() => onRefreshDevices?.()}
-                onChange={(e) => onSetup({ ...setup, device: e.target.value || null })}
-              >
-                <option value="">{defaultLabel}</option>
-                {devices.map((dev) => (
-                  <option key={dev.id} value={dev.id}>
-                    {dev.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </>
-        )}
 
         <span className="set-k">{t('home.keep')}</span>
         <div className="set-v">

@@ -22,9 +22,9 @@ use zutalk_core::id::keys;
 use zutalk_core::knowledge::glossary::{self, Term};
 use zutalk_core::knowledge::topic::{
     self, ALWAYS_TOPIC_ID, CONTEXT_MAX_GENERAL_ITEMS, CONTEXT_MAX_TERMS, CONTEXT_MAX_TEXT_CHARS,
-    CONTEXT_MAX_TRANSLATION_TERMS, MAX_SELECTED_TOPICS, TOPIC_IMPORT_BACKGROUND_CHARS,
-    TOPIC_IMPORT_MAX_BYTES, TOPIC_MAX_CHARS, TOPIC_MAX_SUGGESTED_TERMS, Topic, TopicFact,
-    TranslationPair,
+    CONTEXT_MAX_TRANSLATION_TERMS, MAX_SELECTED_TOPICS, STARTER_TOPIC_IDS,
+    TOPIC_IMPORT_BACKGROUND_CHARS, TOPIC_IMPORT_MAX_BYTES, TOPIC_MAX_CHARS,
+    TOPIC_MAX_SUGGESTED_TERMS, Topic, TopicFact, TranslationPair,
 };
 use zutalk_core::live::lines::Line;
 use zutalk_core::record::shelf::{About, LINE, RECORDING, Said, Shelf};
@@ -41,12 +41,19 @@ fn always_topic_is_always_present_cannot_be_removed_and_migrates_legacy_terms() 
     let dir = tempfile::tempdir().expect("tempdir");
     let shelf = Shelf::new(dir.path(), ME, Arc::new(SecretKey::from_seed(&[5; 32])));
 
-    // Empty shelf still lists synthesized pinned `always` topic without writing to disk.
+    // Empty shelf lists synthesized pinned `always` plus the 3 built-in starter topics without writing to disk.
     let initial = topic::list(&shelf).expect("list empty");
-    assert_eq!(initial.len(), 1);
+    assert_eq!(initial.len(), 1 + STARTER_TOPIC_IDS.len());
     assert_eq!(initial[0].id, ALWAYS_TOPIC_ID);
     assert!(initial[0].pinned);
     assert!(initial[0].terms.is_empty());
+    let starter_ids: Vec<&str> = initial[1..].iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(starter_ids, STARTER_TOPIC_IDS);
+    for starter in &initial[1..] {
+        assert!(!starter.pinned);
+        assert!(starter.terms.len() >= 100);
+        assert!(topic::size_chars(starter) <= TOPIC_MAX_CHARS);
+    }
     assert!(!shelf.pack_path("", zutalk_core::record::shelf::TOPIC).exists());
 
     // Legacy `talk/term` records migrate losslessly into `always` with all multilingual `written`.
@@ -69,6 +76,22 @@ fn always_topic_is_always_present_cannot_be_removed_and_migrates_legacy_terms() 
     // Pinned `always` topic can never be removed.
     assert_eq!(topic::remove(&shelf, ALWAYS_TOPIC_ID, NOW + 20), Err("topic.pinned"));
     assert!(topic::get(&shelf, ALWAYS_TOPIC_ID).expect("still there").is_some());
+
+    // Built-in starter topics can be customized or tombstoned without resurrecting on reload.
+    let mut edited_zuzalu =
+        topic::get(&shelf, "zuzalu").expect("get zuzalu").expect("zuzalu starter");
+    edited_zuzalu.name = "Zuzalu Custom".into();
+    topic::save(&shelf, edited_zuzalu, NOW + 30).expect("save customized starter");
+    assert_eq!(topic::get(&shelf, "zuzalu").expect("get").expect("present").name, "Zuzalu Custom");
+
+    topic::remove(&shelf, "biohacking-longevity", NOW + 31).expect("remove starter");
+    assert!(topic::get(&shelf, "biohacking-longevity").expect("get removed").is_none());
+    assert_eq!(topic::remove(&shelf, "biohacking-longevity", NOW + 32), Err("topic.missing"));
+    let remaining_ids: Vec<String> =
+        topic::list(&shelf).expect("list after remove").into_iter().map(|t| t.id).collect();
+    assert!(!remaining_ids.iter().any(|id| id == "biohacking-longevity"));
+    assert!(remaining_ids.iter().any(|id| id == "humanities-anthropology"));
+    assert!(remaining_ids.iter().any(|id| id == "zuzalu"));
 }
 
 #[test]

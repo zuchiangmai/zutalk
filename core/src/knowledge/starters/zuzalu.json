@@ -1,0 +1,998 @@
+{
+  "id": "zuzalu",
+  "name": "Zuzalu",
+  "domain": "Zuzalu, Pop-up Cities, Vitalik Buterin & Ethereum Ecosystem / 快闪城市、以太坊与去中心化社区",
+  "facts": [
+    {
+      "key": "origin",
+      "value": "Zuzalu 始于 2023 年黑山 Luštica Bay 由 Vitalik Buterin 发起的 200 人两个月共居实验，衍生出全球快闪城市与常驻社区网络"
+    },
+    {
+      "key": "hubs_and_events",
+      "value": "Zuzalu, ZuConnect, Zuzalu Chiangmai, 4Seas (四海社区), ETHChiangmai, Edge City, Edge Lanna, Edge Esmeralda, Vitalia, ShanHaiWoo (山海坞), Zuitzerland, Devcon, Devconnect"
+    },
+    {
+      "key": "vitalik_themes",
+      "value": "d/acc (防御性/去中心化差异化加速主义), Plurality (多元性), Quadratic Funding/Voting, RetroPGF, Public Goods, Soulbound Tokens (DeSoc), Credible Neutrality, Cypherpunk, Sanctuary Tech"
+    },
+    {
+      "key": "ethereum_roadmap",
+      "value": "Proof of Stake, The Merge, Surge/Scourge/Verge/Purge/Splurge, Layer 2 Rollups, EIP-4844 Blobs & Danksharding, ERC-4337 & EIP-7702 Account Abstraction, Social Recovery, Single-Slot Finality"
+    },
+    {
+      "key": "zk_and_privacy",
+      "value": "Zero-Knowledge Proofs (zk-SNARK, zk-STARK), Zupass, Proof-Carrying Data (PCD), Semaphore, MACI, ZuPoll, TLSNotary, zkEmail, Anon Aadhaar, FHE, MPC, TEE, 0xPARC, PSE"
+    },
+    {
+      "key": "local_stack",
+      "value": "Zu 签名记录协议, did:zu 去中心化身份, Pol 城邦平台 (zuchiangmai.com), ZuTalk 实时多语字幕与加密录音, Ink (zuzalu.ink), Social Layer, Local-First 本地优先架构"
+    },
+    {
+      "key": "instructions",
+      "value": "Keep proper nouns exact: Zuzalu (never Suzalu), Vitalik Buterin, Ethereum, Devcon (never Depcon), Zupass, ZuConnect, d/acc, 4Seas, ETHChiangmai, RetroPGF, MACI"
+    }
+  ],
+  "background": "本知识库围绕 Zuzalu 运动、快闪城市与常驻社区生态、Vitalik Buterin 的技术与社会治理思想，以及 Ethereum（以太坊）协议、零知识密码学与本地优先（Local-First）公共基础设施展开。\n\n1. Zuzalu 与快闪城市（Pop-up Cities）网络：2023 年春由 Vitalik Buterin 与社区协作者在黑山（Montenegro）Luštica Bay 发起首届为期两个月的共居共创实验，汇聚以太坊研究者、零知识密码学团队（0xPARC、PSE）、长寿生物科技学者、公共物品治理与 AI 安全研究者，随后在伊斯坦布尔举办 ZuConnect，并生长出清迈常驻节点 4Seas / Zuzalu Chiangmai、ETHChiangmai、Edge City（Edge Lanna、Edge Esmeralda）、Vitalia、ShanHaiWoo（山海坞）、Zuitzerland、ZuVillage 等跨地域社区，探索网络国家（Network State）、世界在地主义与高信任线下共居。\n2. Vitalik Buterin 的核心理念与公共物品治理：强调密码朋克（Cypherpunk）精神回归、可信中立（Credible Neutrality）、去信任化与走开测试（Walkaway Test）、庇护所技术（Sanctuary Tech）；提出 d/acc（Defensive / Decentralized / Democratic Differential Acceleration，防御性与去中心化差异化加速主义，区别于盲目的 e/acc），倡导信息防务、生物安全、物理韧性与开放协作技术；治理与经济机制涵盖与 Glen Weyl、Audrey Tang（唐凤）共同推动的多元性（Plurality）、二次方投票（Quadratic Voting）与二次方资助（Quadratic Funding / Gitcoin）、追溯性公共物品资助（RetroPGF）、Deep Funding、哈伯格税（Harberger Tax）、预测市场治理（Futarchy）、去中心化社会（DeSoc）与灵魂绑定代币（SBT），以及克服摩洛克（Moloch）协调失灵。\n3. 以太坊技术路线与隐私密码学栈：涵盖以太坊基金会（EF）、Devcon / Devconnect、权益证明（PoS）与合并（The Merge），以及 The Surge（Layer 2 Rollup 扩容、EIP-4844 Blobs 与 Danksharding）、The Scourge（MEV 与提议者-构建者分离 PBS）、The Verge（Verkle Trees 与无状态验证）、The Purge、The Splurge；账户抽象（ERC-4337 / EIP-7702）、通行密钥（Passkeys）与社交恢复钱包；隐私与可验证凭证涵盖零知识证明（ZKP：zk-SNARK / zk-STARK）、Zupass、携带证明的数据（PCD）、Semaphore、抗合谋投票 MACI / ZuPoll、TLSNotary、zkEmail、人格证明（Proof of Personhood）、全同态加密（FHE）与多方安全计算（MPC），以及清迈城邦实践的 Zu 协议、did:zu 身份、Pol、ZuTalk 与 Ink 本地优先体系。",
+  "terms": [
+    {
+      "said": "Zuzalu",
+      "written": {}
+    },
+    {
+      "said": "ZuConnect",
+      "written": {}
+    },
+    {
+      "said": "Zuzalu Chiangmai",
+      "written": {
+        "zh": "Zuzalu清迈"
+      }
+    },
+    {
+      "said": "4Seas",
+      "written": {
+        "zh": "四海社区"
+      }
+    },
+    {
+      "said": "4Seas Nimman",
+      "written": {}
+    },
+    {
+      "said": "ETHChiangmai",
+      "written": {}
+    },
+    {
+      "said": "Pop-up city",
+      "written": {
+        "zh": "快闪城市"
+      }
+    },
+    {
+      "said": "Pop-up cities",
+      "written": {
+        "zh": "快闪城市"
+      }
+    },
+    {
+      "said": "Permanent hub",
+      "written": {
+        "zh": "常驻节点"
+      }
+    },
+    {
+      "said": "Network State",
+      "written": {
+        "zh": "网络国家"
+      }
+    },
+    {
+      "said": "Luštica Bay",
+      "written": {}
+    },
+    {
+      "said": "Montenegro",
+      "written": {
+        "zh": "黑山"
+      }
+    },
+    {
+      "said": "Edge City",
+      "written": {}
+    },
+    {
+      "said": "Edge Lanna",
+      "written": {}
+    },
+    {
+      "said": "Edge Esmeralda",
+      "written": {}
+    },
+    {
+      "said": "Vitalia",
+      "written": {}
+    },
+    {
+      "said": "Zuitzerland",
+      "written": {}
+    },
+    {
+      "said": "ZuVillage",
+      "written": {}
+    },
+    {
+      "said": "ShanHaiWoo",
+      "written": {
+        "zh": "山海坞"
+      }
+    },
+    {
+      "said": "ZuGarden",
+      "written": {}
+    },
+    {
+      "said": "ZuBerlin",
+      "written": {}
+    },
+    {
+      "said": "ZuAfrique",
+      "written": {}
+    },
+    {
+      "said": "Aleph",
+      "written": {}
+    },
+    {
+      "said": "Cabin",
+      "written": {}
+    },
+    {
+      "said": "Urbe",
+      "written": {}
+    },
+    {
+      "said": "Questions That Matter",
+      "written": {}
+    },
+    {
+      "said": "Social Layer",
+      "written": {}
+    },
+    {
+      "said": "Vitalik Buterin",
+      "written": {}
+    },
+    {
+      "said": "Vitalik",
+      "written": {}
+    },
+    {
+      "said": "Balaji Srinivasan",
+      "written": {}
+    },
+    {
+      "said": "Glen Weyl",
+      "written": {}
+    },
+    {
+      "said": "Audrey Tang",
+      "written": {
+        "zh": "唐凤"
+      }
+    },
+    {
+      "said": "Juan Benet",
+      "written": {}
+    },
+    {
+      "said": "Aya Miyaguchi",
+      "written": {}
+    },
+    {
+      "said": "Danny Ryan",
+      "written": {}
+    },
+    {
+      "said": "Justin Drake",
+      "written": {}
+    },
+    {
+      "said": "Dankrad Feist",
+      "written": {}
+    },
+    {
+      "said": "Barry Whitehat",
+      "written": {}
+    },
+    {
+      "said": "Gubsheep",
+      "written": {}
+    },
+    {
+      "said": "0xPARC",
+      "written": {}
+    },
+    {
+      "said": "PSE",
+      "written": {}
+    },
+    {
+      "said": "Privacy and Scaling Explorations",
+      "written": {}
+    },
+    {
+      "said": "d/acc",
+      "written": {
+        "zh": "防御性加速主义"
+      }
+    },
+    {
+      "said": "Defensive accelerationism",
+      "written": {
+        "zh": "防御性加速主义"
+      }
+    },
+    {
+      "said": "Differential acceleration",
+      "written": {
+        "zh": "差异化加速"
+      }
+    },
+    {
+      "said": "e/acc",
+      "written": {
+        "zh": "有效加速主义"
+      }
+    },
+    {
+      "said": "Plurality",
+      "written": {
+        "zh": "多元性"
+      }
+    },
+    {
+      "said": "Quadratic Voting",
+      "written": {
+        "zh": "二次方投票"
+      }
+    },
+    {
+      "said": "Quadratic Funding",
+      "written": {
+        "zh": "二次方资助"
+      }
+    },
+    {
+      "said": "Gitcoin",
+      "written": {}
+    },
+    {
+      "said": "RetroPGF",
+      "written": {
+        "zh": "追溯性公共物品资助"
+      }
+    },
+    {
+      "said": "Retroactive Public Goods Funding",
+      "written": {
+        "zh": "追溯性公共物品资助"
+      }
+    },
+    {
+      "said": "Public goods",
+      "written": {
+        "zh": "公共物品"
+      }
+    },
+    {
+      "said": "Deep Funding",
+      "written": {}
+    },
+    {
+      "said": "Soulbound Token",
+      "written": {
+        "zh": "灵魂绑定代币"
+      }
+    },
+    {
+      "said": "SBT",
+      "written": {}
+    },
+    {
+      "said": "DeSoc",
+      "written": {
+        "zh": "去中心化社会"
+      }
+    },
+    {
+      "said": "Decentralized Society",
+      "written": {
+        "zh": "去中心化社会"
+      }
+    },
+    {
+      "said": "Harberger Tax",
+      "written": {
+        "zh": "哈伯格税"
+      }
+    },
+    {
+      "said": "Futarchy",
+      "written": {
+        "zh": "预测市场治理"
+      }
+    },
+    {
+      "said": "Conviction Voting",
+      "written": {
+        "zh": "信念投票"
+      }
+    },
+    {
+      "said": "Moloch",
+      "written": {
+        "zh": "摩洛克协调失灵"
+      }
+    },
+    {
+      "said": "Coordinape",
+      "written": {}
+    },
+    {
+      "said": "Credible neutrality",
+      "written": {
+        "zh": "可信中立"
+      }
+    },
+    {
+      "said": "Trustlessness",
+      "written": {
+        "zh": "去信任化"
+      }
+    },
+    {
+      "said": "Permissionless",
+      "written": {
+        "zh": "无需许可"
+      }
+    },
+    {
+      "said": "Censorship resistance",
+      "written": {
+        "zh": "抗审查"
+      }
+    },
+    {
+      "said": "Walkaway test",
+      "written": {}
+    },
+    {
+      "said": "Cypherpunk",
+      "written": {
+        "zh": "密码朋克"
+      }
+    },
+    {
+      "said": "Sanctuary tech",
+      "written": {
+        "zh": "庇护所技术"
+      }
+    },
+    {
+      "said": "Ethereum",
+      "written": {
+        "zh": "以太坊"
+      }
+    },
+    {
+      "said": "ETH",
+      "written": {}
+    },
+    {
+      "said": "Ethereum Foundation",
+      "written": {
+        "zh": "以太坊基金会"
+      }
+    },
+    {
+      "said": "Devcon",
+      "written": {}
+    },
+    {
+      "said": "Devconnect",
+      "written": {}
+    },
+    {
+      "said": "ETHGlobal",
+      "written": {}
+    },
+    {
+      "said": "EVM",
+      "written": {
+        "zh": "以太坊虚拟机"
+      }
+    },
+    {
+      "said": "Solidity",
+      "written": {}
+    },
+    {
+      "said": "EIP",
+      "written": {}
+    },
+    {
+      "said": "ERC",
+      "written": {}
+    },
+    {
+      "said": "Smart contract",
+      "written": {
+        "zh": "智能合约"
+      }
+    },
+    {
+      "said": "Proof of Stake",
+      "written": {
+        "zh": "权益证明"
+      }
+    },
+    {
+      "said": "PoS",
+      "written": {}
+    },
+    {
+      "said": "The Merge",
+      "written": {
+        "zh": "以太坊合并"
+      }
+    },
+    {
+      "said": "The Surge",
+      "written": {}
+    },
+    {
+      "said": "The Scourge",
+      "written": {}
+    },
+    {
+      "said": "The Verge",
+      "written": {}
+    },
+    {
+      "said": "The Purge",
+      "written": {}
+    },
+    {
+      "said": "The Splurge",
+      "written": {}
+    },
+    {
+      "said": "Layer 2",
+      "written": {
+        "zh": "二层网络"
+      }
+    },
+    {
+      "said": "Rollup",
+      "written": {}
+    },
+    {
+      "said": "Optimistic Rollup",
+      "written": {}
+    },
+    {
+      "said": "ZK-Rollup",
+      "written": {
+        "zh": "零知识汇总"
+      }
+    },
+    {
+      "said": "Arbitrum",
+      "written": {}
+    },
+    {
+      "said": "Optimism",
+      "written": {}
+    },
+    {
+      "said": "OP Stack",
+      "written": {}
+    },
+    {
+      "said": "Base",
+      "written": {}
+    },
+    {
+      "said": "Starknet",
+      "written": {}
+    },
+    {
+      "said": "zkSync",
+      "written": {}
+    },
+    {
+      "said": "Scroll",
+      "written": {}
+    },
+    {
+      "said": "Linea",
+      "written": {}
+    },
+    {
+      "said": "Taiko",
+      "written": {}
+    },
+    {
+      "said": "Danksharding",
+      "written": {
+        "zh": "丹克分片"
+      }
+    },
+    {
+      "said": "Proto-Danksharding",
+      "written": {}
+    },
+    {
+      "said": "EIP-4844",
+      "written": {}
+    },
+    {
+      "said": "Blobs",
+      "written": {}
+    },
+    {
+      "said": "Verkle trees",
+      "written": {
+        "zh": "Verkle树"
+      }
+    },
+    {
+      "said": "Statelessness",
+      "written": {
+        "zh": "无状态客户端"
+      }
+    },
+    {
+      "said": "Single-slot finality",
+      "written": {
+        "zh": "单槽最终性"
+      }
+    },
+    {
+      "said": "Account Abstraction",
+      "written": {
+        "zh": "账户抽象"
+      }
+    },
+    {
+      "said": "ERC-4337",
+      "written": {}
+    },
+    {
+      "said": "EIP-7702",
+      "written": {}
+    },
+    {
+      "said": "Passkey",
+      "written": {
+        "zh": "通行密钥"
+      }
+    },
+    {
+      "said": "Multisig",
+      "written": {
+        "zh": "多签钱包"
+      }
+    },
+    {
+      "said": "Safe",
+      "written": {}
+    },
+    {
+      "said": "Social recovery",
+      "written": {
+        "zh": "社交恢复"
+      }
+    },
+    {
+      "said": "ENS",
+      "written": {}
+    },
+    {
+      "said": "Ethereum Name Service",
+      "written": {}
+    },
+    {
+      "said": "MEV",
+      "written": {
+        "zh": "最大可提取价值"
+      }
+    },
+    {
+      "said": "Proposer-Builder Separation",
+      "written": {
+        "zh": "提议者-构建者分离"
+      }
+    },
+    {
+      "said": "Restaking",
+      "written": {
+        "zh": "再质押"
+      }
+    },
+    {
+      "said": "EigenLayer",
+      "written": {}
+    },
+    {
+      "said": "Zero-knowledge proof",
+      "written": {
+        "zh": "零知识证明"
+      }
+    },
+    {
+      "said": "ZKP",
+      "written": {
+        "zh": "零知识证明"
+      }
+    },
+    {
+      "said": "zk-SNARK",
+      "written": {}
+    },
+    {
+      "said": "zk-STARK",
+      "written": {}
+    },
+    {
+      "said": "Circom",
+      "written": {}
+    },
+    {
+      "said": "Halo2",
+      "written": {}
+    },
+    {
+      "said": "Noir",
+      "written": {}
+    },
+    {
+      "said": "zkVM",
+      "written": {}
+    },
+    {
+      "said": "Zupass",
+      "written": {}
+    },
+    {
+      "said": "PCD",
+      "written": {
+        "zh": "携带证明的数据"
+      }
+    },
+    {
+      "said": "Proof-Carrying Data",
+      "written": {
+        "zh": "携带证明的数据"
+      }
+    },
+    {
+      "said": "POD",
+      "written": {
+        "zh": "可证明对象数据"
+      }
+    },
+    {
+      "said": "Semaphore",
+      "written": {}
+    },
+    {
+      "said": "MACI",
+      "written": {
+        "zh": "最小抗合谋基础设施"
+      }
+    },
+    {
+      "said": "ZuPoll",
+      "written": {}
+    },
+    {
+      "said": "FrogCrypto",
+      "written": {}
+    },
+    {
+      "said": "TLSNotary",
+      "written": {}
+    },
+    {
+      "said": "zkEmail",
+      "written": {}
+    },
+    {
+      "said": "Anon Aadhaar",
+      "written": {}
+    },
+    {
+      "said": "Rarimo",
+      "written": {}
+    },
+    {
+      "said": "World ID",
+      "written": {}
+    },
+    {
+      "said": "Proof of Personhood",
+      "written": {
+        "zh": "人格证明"
+      }
+    },
+    {
+      "said": "Sybil resistance",
+      "written": {
+        "zh": "抗女巫攻击"
+      }
+    },
+    {
+      "said": "FHE",
+      "written": {
+        "zh": "全同态加密"
+      }
+    },
+    {
+      "said": "Fully Homomorphic Encryption",
+      "written": {
+        "zh": "全同态加密"
+      }
+    },
+    {
+      "said": "MPC",
+      "written": {
+        "zh": "多方安全计算"
+      }
+    },
+    {
+      "said": "Multi-Party Computation",
+      "written": {
+        "zh": "多方安全计算"
+      }
+    },
+    {
+      "said": "TEE",
+      "written": {
+        "zh": "可信执行环境"
+      }
+    },
+    {
+      "said": "Local-first",
+      "written": {
+        "zh": "本地优先"
+      }
+    },
+    {
+      "said": "Self-sovereign identity",
+      "written": {
+        "zh": "自主主权身份"
+      }
+    },
+    {
+      "said": "DID",
+      "written": {
+        "zh": "去中心化身份"
+      }
+    },
+    {
+      "said": "did:zu",
+      "written": {}
+    },
+    {
+      "said": "did:key",
+      "written": {}
+    },
+    {
+      "said": "Ed25519",
+      "written": {}
+    },
+    {
+      "said": "End-to-end encryption",
+      "written": {
+        "zh": "端到端加密"
+      }
+    },
+    {
+      "said": "CRDT",
+      "written": {}
+    },
+    {
+      "said": "IPFS",
+      "written": {}
+    },
+    {
+      "said": "Zu protocol",
+      "written": {
+        "zh": "Zu协议"
+      }
+    },
+    {
+      "said": "Pol",
+      "written": {}
+    },
+    {
+      "said": "ZuTalk",
+      "written": {}
+    },
+    {
+      "said": "zuzalu.ink",
+      "written": {}
+    },
+    {
+      "said": "zuchiangmai.com",
+      "written": {}
+    }
+  ],
+  "translation_terms": [
+    {
+      "source": "Suzalu",
+      "target": "Zuzalu"
+    },
+    {
+      "source": "Zoozalu",
+      "target": "Zuzalu"
+    },
+    {
+      "source": "Depcon",
+      "target": "Devcon"
+    },
+    {
+      "source": "Zoo pass",
+      "target": "Zupass"
+    },
+    {
+      "source": "Zoo connect",
+      "target": "ZuConnect"
+    },
+    {
+      "source": "Four Seas",
+      "target": "4Seas"
+    },
+    {
+      "source": "pop-up city",
+      "target": "快闪城市"
+    },
+    {
+      "source": "network state",
+      "target": "网络国家"
+    },
+    {
+      "source": "permanent hub",
+      "target": "常驻节点"
+    },
+    {
+      "source": "defensive accelerationism",
+      "target": "防御性加速主义 (d/acc)"
+    },
+    {
+      "source": "differential acceleration",
+      "target": "差异化加速"
+    },
+    {
+      "source": "quadratic voting",
+      "target": "二次方投票"
+    },
+    {
+      "source": "quadratic funding",
+      "target": "二次方资助"
+    },
+    {
+      "source": "retroactive public goods funding",
+      "target": "追溯性公共物品资助 (RetroPGF)"
+    },
+    {
+      "source": "public goods",
+      "target": "公共物品"
+    },
+    {
+      "source": "soulbound token",
+      "target": "灵魂绑定代币 (SBT)"
+    },
+    {
+      "source": "decentralized society",
+      "target": "去中心化社会 (DeSoc)"
+    },
+    {
+      "source": "credible neutrality",
+      "target": "可信中立"
+    },
+    {
+      "source": "censorship resistance",
+      "target": "抗审查"
+    },
+    {
+      "source": "permissionless",
+      "target": "无需许可"
+    },
+    {
+      "source": "cypherpunk",
+      "target": "密码朋克"
+    },
+    {
+      "source": "sanctuary tech",
+      "target": "庇护所技术"
+    },
+    {
+      "source": "Ethereum Foundation",
+      "target": "以太坊基金会"
+    },
+    {
+      "source": "smart contract",
+      "target": "智能合约"
+    },
+    {
+      "source": "Proof of Stake",
+      "target": "权益证明 (PoS)"
+    },
+    {
+      "source": "The Merge",
+      "target": "以太坊合并"
+    },
+    {
+      "source": "Layer 2",
+      "target": "二层网络 (L2)"
+    },
+    {
+      "source": "Account Abstraction",
+      "target": "账户抽象"
+    },
+    {
+      "source": "social recovery",
+      "target": "社交恢复"
+    },
+    {
+      "source": "zero-knowledge proof",
+      "target": "零知识证明 (ZKP)"
+    },
+    {
+      "source": "proof-carrying data",
+      "target": "携带证明的数据 (PCD)"
+    },
+    {
+      "source": "minimum anti-collusion infrastructure",
+      "target": "最小抗合谋基础设施 (MACI)"
+    },
+    {
+      "source": "proof of personhood",
+      "target": "人格证明"
+    },
+    {
+      "source": "Sybil resistance",
+      "target": "抗女巫攻击"
+    },
+    {
+      "source": "fully homomorphic encryption",
+      "target": "全同态加密 (FHE)"
+    },
+    {
+      "source": "multi-party computation",
+      "target": "多方安全计算 (MPC)"
+    },
+    {
+      "source": "trusted execution environment",
+      "target": "可信执行环境 (TEE)"
+    },
+    {
+      "source": "local-first",
+      "target": "本地优先"
+    },
+    {
+      "source": "end-to-end encryption",
+      "target": "端到端加密"
+    },
+    {
+      "source": "decentralized identifier",
+      "target": "去中心化身份 (DID)"
+    }
+  ],
+  "source_file": null,
+  "suggested_terms": [],
+  "pinned": false,
+  "updated_at": 1795931117363
+}

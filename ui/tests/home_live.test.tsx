@@ -100,19 +100,26 @@ describe('HomeView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove English' }));
     expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ spoken: ['zh'], shown: ['zh'] }));
 
-    // Switch sound source
     onSetup.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Microphone + computer' }));
-    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Both' }));
+    const audioTrigger = screen.getByRole('button', { name: 'Audio input' });
+    expect(screen.getByText('System default (Built-in Mic)')).toBeTruthy();
+    fireEvent.click(audioTrigger);
+    expect(onRefreshDevices).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole('menuitemradio', { name: 'System default (Built-in Mic)' }).getAttribute('aria-checked'),
+    ).toBe('true');
 
-    // Switch microphone device
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'USB Mic' }));
+    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Mic', device: 'usb' }));
+
     onSetup.mockClear();
-    const deviceSelect = screen.getByRole('combobox', { name: 'Device' });
-    expect(screen.getByRole('option', { name: 'Default microphone · Built-in Mic' })).toBeTruthy();
-    fireEvent.focus(deviceSelect);
-    expect(onRefreshDevices).toHaveBeenCalled();
-    fireEvent.change(deviceSelect, { target: { value: 'usb' } });
-    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ device: 'usb' }));
+    fireEvent.click(audioTrigger);
+    fireEvent.click(
+      screen.getByRole('menuitemradio', {
+        name: 'Default microphone + computer audio (online meeting)',
+      }),
+    );
+    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Both', device: null }));
 
     // Import button
     fireEvent.click(screen.getByRole('button', { name: 'Import' }));
@@ -122,6 +129,59 @@ describe('HomeView', () => {
     expect(screen.getByText('41 / 175')).toBeTruthy();
     expect(screen.getByText('Board call')).toBeTruthy();
     expect(screen.getByText('Its audio from ZuTalk 0.8 does not open')).toBeTruthy();
+  });
+
+  it('keeps the unified audio input menu visible with muted warning in System mode and preserves pinned mic in Both mode', () => {
+    ui.lang = 'zh-Hans';
+    const onSetup = vi.fn<(setup: Setup) => void>();
+    const { rerender } = render(
+      <HomeView
+        state={{
+          ...baseState,
+          setup: { ...baseState.setup, sound: 'Mic', device: 'usb' },
+        }}
+        session={null}
+        progress={progress}
+        onStart={vi.fn()}
+        onSetup={onSetup}
+        onImport={vi.fn()}
+        onGoLive={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    const trigger = screen.getByRole('button', { name: '录入设备' });
+    expect(screen.getByText('USB Mic')).toBeTruthy();
+    fireEvent.click(trigger);
+    fireEvent.click(
+      screen.getByRole('menuitemradio', { name: 'USB Mic + 电脑播放声（线上会议）' }),
+    );
+    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Both', device: 'usb' }));
+
+    onSetup.mockClear();
+    rerender(
+      <HomeView
+        state={{
+          ...baseState,
+          setup: { ...baseState.setup, sound: 'System', device: null },
+        }}
+        session={null}
+        progress={progress}
+        onStart={vi.fn()}
+        onSetup={onSetup}
+        onImport={vi.fn()}
+        onGoLive={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    const mutedTrigger = screen.getByRole('button', { name: '录入设备' });
+    expect(mutedTrigger.classList.contains('warn')).toBe(true);
+    expect(screen.getByText('仅电脑播放声（关闭麦克风）')).toBeTruthy();
+
+    fireEvent.click(mutedTrigger);
+    fireEvent.click(screen.getByRole('menuitemradio', { name: '系统默认（Built-in Mic）' }));
+    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Mic', device: null }));
   });
 });
 

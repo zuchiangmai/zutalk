@@ -806,9 +806,11 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh calendar' }));
     expect(onLoadCity).toHaveBeenCalledWith('zuchiangmai.com');
 
-    // Interactive setup controls on HostView update sound & local caption window.
-    fireEvent.click(screen.getByRole('button', { name: 'Computer sound' }));
-    expect(onSetup).toHaveBeenCalledWith({ ...armedState.setup, sound: 'System' });
+    fireEvent.click(screen.getByRole('button', { name: 'Audio input' }));
+    fireEvent.click(
+      screen.getByRole('menuitemradio', { name: 'Computer audio only (mute microphone)' }),
+    );
+    expect(onSetup).toHaveBeenCalledWith({ ...armedState.setup, sound: 'System', device: null });
     fireEvent.click(screen.getByRole('button', { name: 'Open caption window' }));
     expect(onToggleCaptionsWindow).toHaveBeenCalledTimes(1);
 
