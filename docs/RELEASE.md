@@ -46,7 +46,7 @@ rm -P "$K"
    RUSTC_WRAPPER="" scripts/build/check.sh
    ```
 
-3. **在 Mac 上构建、签名（含内置一次性 0.8 交接 helper，支持 0.8.5/0.8.6 一跳直升）。** 在仓库根目录跑。通用二进制，一份给 Apple 芯片和 Intel 两种 Mac。`app/src/main.rs` 默认连生产中转服务器 `https://zutalk.exe.xyz`（也可用 `ZUTALK_SERVER` 覆盖）：
+3. **在 Mac 上构建、签名（含内置一次性 0.8 交接 helper，支持 0.8.5/0.8.6 一跳直升）。** 在仓库根目录跑。通用二进制，一份给 Apple 芯片和 Intel 两种 Mac。`app/src/main.rs` 默认连生产城邦主机 `https://zuchiangmai.com`（`/.well-known/zu-svc/zutalk/*` 配额、实时钥匙、录后转写与翻译）及房间中继 `https://zutalk.exe.xyz`（可用 `ZUTALK_SERVER` 与 `ZUTALK_ROOMS` 覆盖；切勿把 `ZUTALK_SERVER` 错设为房间中继地址）：
 
    ```sh
    rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -55,7 +55,8 @@ rm -P "$K"
 
    TAURI_SIGNING_PRIVATE_KEY="$(security find-generic-password -s zutalk-update -w)" \
    TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
-   ZUTALK_SERVER="https://zutalk.exe.xyz" \
+   ZUTALK_SERVER="https://zuchiangmai.com" \
+   ZUTALK_ROOMS="https://zutalk.exe.xyz" \
    cargo tauri build --target universal-apple-darwin \
      --config '{"bundle":{"macOS":{"files":{"Helpers/zutalk-handover-08":"../build/handover/zutalk-handover-08"}}}}'
    ```
@@ -63,8 +64,8 @@ rm -P "$K"
    `target/universal-apple-darwin/release/bundle/` 下面：`macos/ZuTalk.app.tar.gz` 和它的 `.sig` 给更新用；`dmg/ZuTalk_<版本>_universal.dmg` 给新装的人，也给 Sparkle 那一跳（§4）。`codesign --verify --deep --strict` 核一下 `macos/ZuTalk.app`：整包是 ad-hoc 签名（配置里 `signingIdentity: "-"`），和旧版一样。后续如切到 Apple Developer ID 签名与公证，将 `signingIdentity` 改为证书名并在构建后跑 `xcrun notarytool submit ... --wait` + `xcrun stapler staple`，再核对 `spctl --assess --type execute`。
 4. **Windows、Linux（三平台打包与图标补齐）。**
    - 当前 `app/icons/` 只含 `32x32.png`、`128x128.png`、`icon.png`。首次打 Windows / Linux 包前，在 `app/` 下执行 `cargo tauri icon icons/icon.png` 生成 `icons/icon.ico` 与 `icons/icon.icns` 并加入 `app/tauri.conf.json` 的 `bundle.icon`。
-   - 在 Windows / Linux 机器上构建时不签（同样传生产 `ZUTALK_SERVER`）：
-     `ZUTALK_SERVER="https://<正式服务器域名>" cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'`
+   - 在 Windows / Linux 机器上构建时不签（同样显式传 `ZUTALK_SERVER` 与 `ZUTALK_ROOMS`）：
+     `ZUTALK_SERVER="https://zuchiangmai.com" ZUTALK_ROOMS="https://zutalk.exe.xyz" cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'`
    - 把产物 `bundle/nsis/ZuTalk_<版本>_x64-setup.exe` 或 `bundle/appimage/ZuTalk_<版本>_amd64.AppImage` 拷回本机 Mac 上签名，私钥不离开本机 Mac：
 
      ```sh

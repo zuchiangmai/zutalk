@@ -332,9 +332,22 @@ fn runtime_sources_contain_no_placeholder_secrets_or_personal_emails() {
 
 #[test]
 fn release_doc_matches_server_routes_and_handoff_commands() {
+    let main_rs =
+        fs::read_to_string(root().join("app/src/main.rs")).expect("app/src/main.rs must exist");
+    assert!(
+        main_rs.contains("option_env!(\"ZUTALK_SERVER\").unwrap_or(\"https://zuchiangmai.com\")"),
+        "app/src/main.rs must default ZUTALK_SERVER to https://zuchiangmai.com"
+    );
+    assert!(
+        main_rs.contains("option_env!(\"ZUTALK_ROOMS\").unwrap_or(\"https://zutalk.exe.xyz\")"),
+        "app/src/main.rs must default ZUTALK_ROOMS to https://zutalk.exe.xyz"
+    );
+
     let doc =
         fs::read_to_string(root().join("docs/RELEASE.md")).expect("docs/RELEASE.md must exist");
     for required in [
+        "ZUTALK_SERVER=\"https://zuchiangmai.com\"",
+        "ZUTALK_ROOMS=\"https://zutalk.exe.xyz\"",
         "/healthz",
         "/grants",
         "/quota",
@@ -351,7 +364,13 @@ fn release_doc_matches_server_routes_and_handoff_commands() {
     ] {
         assert!(doc.contains(required), "docs/RELEASE.md missing required entry `{required}`");
     }
-    for forbidden in ["/keys/*", "/invites/*", "/signin/*", "macos/ZuTalk/build/Debug/ZuTalk.app"] {
+    for forbidden in [
+        "ZUTALK_SERVER=\"https://zutalk.exe.xyz\"",
+        "/keys/*",
+        "/invites/*",
+        "/signin/*",
+        "macos/ZuTalk/build/Debug/ZuTalk.app",
+    ] {
         assert!(
             !doc.contains(forbidden),
             "docs/RELEASE.md must not contain stale or nonexistent `{forbidden}`"
