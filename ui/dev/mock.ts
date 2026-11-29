@@ -596,7 +596,14 @@ export function mockBus(recording = false): Bus {
       const rec = recs.find((r) => r.row.id === id);
       if (!rec) return;
       if (op.op === 'Add') {
-        rec.notes.push({ key: `n${++noteSeq}`, at_ms: op.at_ms, text: op.text, anchor: op.anchor });
+        rec.notes.push({
+          key: `n${++noteSeq}`,
+          at_ms: op.at_ms,
+          text: op.text,
+          anchor: op.anchor,
+          ...(op.quote ? { quote: op.quote } : {}),
+          ...(op.anchors && op.anchors.length > 0 ? { anchors: op.anchors } : {}),
+        });
       } else if (op.op === 'Edit') {
         const target = rec.notes.find((n) => n.key === op.key);
         if (target) target.text = op.text;

@@ -55,7 +55,15 @@ export type ResultViewProps = {
   onExport: (exporter: string, languages: string[]) => void;
   onEditLine: (key: string, language: string, text: string) => void;
   onEditSpeaker: (label: string, name: string) => void;
-  onAddNote: (at_ms: number, text: string, anchor: string | null) => void;
+  onAddNote: (
+    at_ms: number,
+    text: string,
+    anchor: string | null,
+    quote?: string,
+    anchors?: string[],
+  ) => void;
+  onEditNote?: (key: string, text: string) => void;
+  onRemoveNote?: (key: string) => void;
   onLoadedLinesChange?: (lines: [string, Said][]) => void;
   archiveSlot?: ReactNode;
 };
@@ -75,6 +83,8 @@ export function ResultView({
   onEditLine,
   onEditSpeaker,
   onAddNote,
+  onEditNote,
+  onRemoveNote,
   onLoadedLinesChange,
   archiveSlot,
 }: ResultViewProps) {
@@ -278,6 +288,8 @@ export function ResultView({
         onEditLine={onEditLine}
         onEditSpeaker={onEditSpeaker}
         onAddNote={onAddNote}
+        onEditNote={onEditNote}
+        onRemoveNote={onRemoveNote}
         onLoadedLinesChange={onLoadedLinesChange}
       />
     </article>
@@ -348,9 +360,11 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
       onEditSpeaker={(label, name) =>
         void send({ do: 'Change', id, change: { what: 'Speaker', label, name } })
       }
-      onAddNote={(at_ms, text, anchor) =>
-        void send({ do: 'Note', id, op: { op: 'Add', at_ms, text, anchor } })
+      onAddNote={(at_ms, text, anchor, quote, anchors) =>
+        void send({ do: 'Note', id, op: { op: 'Add', at_ms, text, anchor, quote, anchors } })
       }
+      onEditNote={(key, text) => void send({ do: 'Note', id, op: { op: 'Edit', key, text } })}
+      onRemoveNote={(key) => void send({ do: 'Note', id, op: { op: 'Remove', key } })}
       archiveSlot={
         <FileArchiveCard
           key={recording.row.id}

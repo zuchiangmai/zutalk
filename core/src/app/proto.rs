@@ -492,14 +492,29 @@ pub enum Event {
     Notice(String),
 }
 
-/// One operation on a recording's timestamped notes (`P2.md` §3.3.1).
+/// One operation on a recording's timestamped notes and highlights (`P2.md` §3.3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "op")]
 pub enum NoteOp {
-    Add { at_ms: u32, text: String, anchor: Option<String> },
-    Edit { key: String, text: String },
-    Remove { key: String },
+    Add {
+        at_ms: u32,
+        text: String,
+        anchor: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        quote: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        anchors: Option<Vec<String>>,
+    },
+    Edit {
+        key: String,
+        text: String,
+    },
+    Remove {
+        key: String,
+    },
 }
 
 /// One change a person makes to a recording; each is one more record. A line's `language`

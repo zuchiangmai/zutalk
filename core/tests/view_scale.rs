@@ -1045,6 +1045,8 @@ async fn surgical_edits_on_real_4_hour_zu_pack_avoid_full_reparse_and_preserve_a
             at_ms: 120_000,
             text: "SurgicalNoteLandmark".into(),
             anchor: Some(format!("{rec_id}.1.00021")),
+            quote: None,
+            anchors: None,
         },
     });
     app.wait_recording(rec_id, |v| v.is_some_and(|r| r.notes.len() == 1)).await;

@@ -469,9 +469,20 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 return Err("recording.gone");
             }
             match op {
-                NoteOp::Add { at_ms, text, anchor } => {
+                NoteOp::Add { at_ms, text, anchor, quote, anchors } => {
                     let rand = getrandom::u32().map_err(|_| "random")?;
-                    notes::add(&shelf, &id, at_ms, text, anchor, rand, now()).map_err(fail)?;
+                    notes::add_with_span(
+                        &shelf,
+                        &id,
+                        at_ms,
+                        text,
+                        anchor,
+                        quote,
+                        anchors.unwrap_or_default(),
+                        rand,
+                        now(),
+                    )
+                    .map_err(fail)?;
                 }
                 NoteOp::Edit { key, text } => {
                     notes::edit(&shelf, &id, &key, text, now())?;

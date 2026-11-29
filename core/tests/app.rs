@@ -106,7 +106,13 @@ fn commands_that_need_a_person_are_listed_in_one_table() {
         (
             Command::Note {
                 id: "id".into(),
-                op: NoteOp::Add { at_ms: 0, text: "n".into(), anchor: None },
+                op: NoteOp::Add {
+                    at_ms: 0,
+                    text: "n".into(),
+                    anchor: None,
+                    quote: None,
+                    anchors: None,
+                },
             },
             false,
         ),

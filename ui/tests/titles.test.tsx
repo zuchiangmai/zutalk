@@ -204,10 +204,8 @@ describe('ReaderView titles, tag jump, and remember term', () => {
         progressTitle={null}
         exporters={EMPTY.exporters}
         isRecordingThis={false}
-        topics={SAMPLE_TOPICS}
         onPickTitle={onPickTitle}
         onGenerateTitle={onGenerateTitle}
-        onRememberTerm={vi.fn()}
         {...handlers}
       />,
     );
@@ -236,10 +234,8 @@ describe('ReaderView titles, tag jump, and remember term', () => {
         progressTitle={{ id: 'rec-titles', step: 'titling', done: 0, of: 1 }}
         exporters={EMPTY.exporters}
         isRecordingThis={false}
-        topics={SAMPLE_TOPICS}
         onPickTitle={onPickTitle}
         onGenerateTitle={onGenerateTitle}
-        onRememberTerm={vi.fn()}
         {...handlers}
       />,
     );
@@ -250,9 +246,8 @@ describe('ReaderView titles, tag jump, and remember term', () => {
     expect(screen.getByText('Writing title')).toBeTruthy();
   });
 
-  it('jumps and highlights the matching transcript line when clicking a tag chip, and remembers terms from hand-edited lines', async () => {
+  it('jumps and highlights the matching transcript line when clicking a tag chip without rendering per-row knowledge buttons', async () => {
     mountTranscriptBus();
-    const onRememberTerm = vi.fn();
     const handlers = baseHandlers();
 
     const { container } = render(
@@ -262,10 +257,8 @@ describe('ReaderView titles, tag jump, and remember term', () => {
         progressTitle={null}
         exporters={EMPTY.exporters}
         isRecordingThis={false}
-        topics={SAMPLE_TOPICS}
         onPickTitle={vi.fn()}
         onGenerateTitle={vi.fn()}
-        onRememberTerm={onRememberTerm}
         {...handlers}
       />,
     );
@@ -274,29 +267,16 @@ describe('ReaderView titles, tag jump, and remember term', () => {
       expect(container.querySelector('li[data-line-key="k1"]')).toBeTruthy();
     });
 
-    // Click tag chip "Valdrada 0:40" -> highlights line k1.
     const tagBtn = screen.getByRole('button', { name: /Valdrada/ });
     fireEvent.click(tagBtn);
     expect(tagBtn.getAttribute('aria-pressed')).toBe('true');
     expect(container.querySelector('li[data-line-key="k1"]')?.classList.contains('hit')).toBe(true);
 
-    // Clicking the same tag chip again clears highlight.
     fireEvent.click(tagBtn);
     expect(tagBtn.getAttribute('aria-pressed')).toBe('false');
     expect(container.querySelector('li[data-line-key="k1"]')?.classList.contains('hit')).toBe(false);
 
-    // Hand-edited line k1 displays "+ Add to knowledge base" button inline; submitting dispatches onRememberTerm.
-    const rememberButtons = screen.getAllByRole('button', { name: 'Add to knowledge base' });
-    fireEvent.click(rememberButtons[0]);
-
-    const termInput = screen.getByRole('textbox', { name: 'Term' }) as HTMLInputElement;
-    fireEvent.change(termInput, { target: { value: 'Valdrada' } });
-    const topicSelect = screen.getByRole('combobox', { name: 'Save to topic' }) as HTMLSelectElement;
-    // Defaults to recording's first topic ('bookclub01').
-    expect(topicSelect.value).toBe('bookclub01');
-
-    fireEvent.submit(termInput.closest('form')!);
-    expect(onRememberTerm).toHaveBeenCalledWith('bookclub01', 'Valdrada', {});
+    expect(screen.queryByRole('button', { name: 'Add to knowledge base' })).toBeNull();
   });
 
   it('keeps pending distant tag jump alive across chunk 0 and highlights target line once chunk 2 loads', async () => {
@@ -373,10 +353,8 @@ describe('ReaderView titles, tag jump, and remember term', () => {
         progressTitle={null}
         exporters={EMPTY.exporters}
         isRecordingThis={false}
-        topics={SAMPLE_TOPICS}
         onPickTitle={vi.fn()}
         onGenerateTitle={vi.fn()}
-        onRememberTerm={vi.fn()}
         {...baseHandlers()}
       />,
     );
@@ -415,47 +393,6 @@ describe('ReaderView titles, tag jump, and remember term', () => {
       expect(targetRow).toBeTruthy();
       expect(targetRow?.classList.contains('hit')).toBe(true);
     });
-  });
-
-  it('defaults remember-term topic to always when the recording references a deleted topic id', async () => {
-    mountTranscriptBus();
-    const onRememberTerm = vi.fn();
-    const recWithDeletedTopic: RecordingView = {
-      ...makeRecording('Ai'),
-      row: { ...makeRecording('Ai').row, topics: ['deleted_topic_id'] },
-      topics: ['deleted_topic_id'],
-    };
-
-    const { container } = render(
-      <ReaderView
-        recording={recWithDeletedTopic}
-        progressRefine={null}
-        progressTitle={null}
-        exporters={EMPTY.exporters}
-        isRecordingThis={false}
-        topics={SAMPLE_TOPICS}
-        onPickTitle={vi.fn()}
-        onGenerateTitle={vi.fn()}
-        onRememberTerm={onRememberTerm}
-        {...baseHandlers()}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(container.querySelector('li[data-line-key="k1"]')).toBeTruthy();
-    });
-
-    const rememberButtons = screen.getAllByRole('button', { name: 'Add to knowledge base' });
-    fireEvent.click(rememberButtons[0]);
-
-    const topicSelect = screen.getByRole('combobox', { name: 'Save to topic' }) as HTMLSelectElement;
-    expect(topicSelect.value).toBe('always');
-
-    const termInput = screen.getByRole('textbox', { name: 'Term' }) as HTMLInputElement;
-    fireEvent.change(termInput, { target: { value: 'Valdrada' } });
-    fireEvent.submit(termInput.closest('form')!);
-
-    expect(onRememberTerm).toHaveBeenCalledWith('always', 'Valdrada', {});
   });
 });
 

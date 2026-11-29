@@ -868,7 +868,13 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
     let v_before_note = app.outlet.invalidated.now().1.next;
     app.send(Command::Note {
         id: imported_id.clone(),
-        op: NoteOp::Add { at_ms: 250, text: "AlphaNoteToken".into(), anchor: None },
+        op: NoteOp::Add {
+            at_ms: 250,
+            text: "AlphaNoteToken".into(),
+            anchor: None,
+            quote: None,
+            anchors: None,
+        },
     });
     let mut inv_rx = app.outlet.invalidated.clone();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

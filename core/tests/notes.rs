@@ -74,6 +74,8 @@ fn timestamped_notes_add_edit_remove_and_bare_mark() {
             at_ms: 45_000,
             text: "Follow up on Q3 pricing".into(),
             anchor: anchor_a,
+            quote: None,
+            anchors: None,
         }
     );
     let after_edit = notes::read(&shelf, ID).expect("read after edit");
@@ -112,7 +114,14 @@ fn legacy_single_string_note_reads_alongside_timestamped_notes() {
     assert_eq!(
         list,
         vec![
-            Note { key: ID.to_string(), at_ms: 0, text: "Legacy summary".into(), anchor: None },
+            Note {
+                key: ID.to_string(),
+                at_ms: 0,
+                text: "Legacy summary".into(),
+                anchor: None,
+                quote: None,
+                anchors: None,
+            },
             added.clone(),
         ]
     );
@@ -155,11 +164,19 @@ async fn notes_work_during_live_recording_and_never_leave_to_city() {
             at_ms: 1_500,
             text: "Private live note".into(),
             anchor: Some(format!("{rec_id}.0.00000")),
+            quote: None,
+            anchors: None,
         },
     });
     app.send(Command::Note {
         id: rec_id.clone(),
-        op: NoteOp::Add { at_ms: 2_500, text: String::new(), anchor: None },
+        op: NoteOp::Add {
+            at_ms: 2_500,
+            text: String::new(),
+            anchor: None,
+            quote: None,
+            anchors: None,
+        },
     });
 
     // Wait for both notes to land on disk while still recording.
@@ -213,4 +230,37 @@ async fn notes_work_during_live_recording_and_never_leave_to_city() {
         assert!(!text.contains("Private live note"), "note text leaked into a city file: {text}");
     }
     let _ = BTreeMap::<String, String>::new();
+}
+
+#[test]
+fn highlight_quote_and_multiline_anchors_roundtrip_and_survive_edit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shelf = make_shelf(dir.path());
+    seed_recording(&shelf, ID);
+
+    let anchors = vec![format!("{ID}.1.00001"), format!("{ID}.1.00002")];
+    let added = notes::add_with_span(
+        &shelf,
+        ID,
+        12_000,
+        String::new(),
+        Some(anchors[0].clone()),
+        Some("  selected excerpt across lines  ".into()),
+        anchors.clone(),
+        0x1234,
+        NOW + 1,
+    )
+    .expect("add span highlight");
+
+    assert_eq!(added.quote.as_deref(), Some("selected excerpt across lines"));
+    assert_eq!(added.anchors.as_deref(), Some(anchors.as_slice()));
+
+    let edited = notes::edit(&shelf, ID, &added.key, "Follow-up thought".into(), NOW + 2)
+        .expect("edit highlight into note");
+    assert_eq!(edited.text, "Follow-up thought");
+    assert_eq!(edited.quote.as_deref(), Some("selected excerpt across lines"));
+    assert_eq!(edited.anchors.as_deref(), Some(anchors.as_slice()));
+
+    let reread = notes::read(&shelf, ID).expect("read back");
+    assert_eq!(reread, vec![edited]);
 }

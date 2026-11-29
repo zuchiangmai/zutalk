@@ -160,7 +160,13 @@ fn adopt_one_recording(
             .map(|n| {
                 (
                     n.key.clone(),
-                    Some(NoteBody { at: n.at_ms, text: n.text.clone(), anchor: n.anchor.clone() }),
+                    Some(NoteBody {
+                        at: n.at_ms,
+                        text: n.text.clone(),
+                        anchor: n.anchor.clone(),
+                        quote: n.quote.clone(),
+                        anchors: n.anchors.clone().unwrap_or_default(),
+                    }),
                 )
             })
             .collect();

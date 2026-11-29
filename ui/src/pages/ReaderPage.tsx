@@ -4,7 +4,6 @@ import type { Note } from '$proto/Note';
 import type { RecordingView } from '$proto/RecordingView';
 import type { Said } from '$proto/Said';
 import type { TitleBy } from '$proto/TitleBy';
-import type { TopicSummary } from '$proto/TopicSummary';
 import type { Writing } from '$proto/Writing';
 import {
   clock,
@@ -75,7 +74,6 @@ export type ReaderViewProps = {
   progressTitle?: Writing | null;
   exporters: readonly string[];
   isRecordingThis: boolean;
-  topics?: readonly TopicSummary[];
   initialTab?: 'transcript' | 'notes';
   initialTake?: number;
   highlightLineKey?: string | null;
@@ -84,10 +82,15 @@ export type ReaderViewProps = {
   onGenerateTitle?: () => void;
   onEditLine: (key: string, language: string, text: string) => void;
   onEditSpeaker: (label: string, name: string) => void;
-  onAddNote: (at_ms: number, text: string, anchor: string | null) => void;
+  onAddNote: (
+    at_ms: number,
+    text: string,
+    anchor: string | null,
+    quote?: string,
+    anchors?: string[],
+  ) => void;
   onEditNote: (key: string, text: string) => void;
   onRemoveNote: (key: string) => void;
-  onRememberTerm?: (topicId: string, said: string, written: Record<string, string>) => void;
   onRefine: () => void;
   onOpenSettings: () => void;
   onCopy: (langs: string[], take: number) => void;
@@ -105,7 +108,6 @@ export function ReaderView({
   progressTitle = null,
   exporters,
   isRecordingThis,
-  topics = [],
   initialTab = 'transcript',
   initialTake,
   highlightLineKey = null,
@@ -117,7 +119,6 @@ export function ReaderView({
   onAddNote,
   onEditNote,
   onRemoveNote,
-  onRememberTerm,
   onRefine,
   onOpenSettings,
   onCopy,
@@ -596,14 +597,13 @@ export function ReaderView({
             speakers={recording.speakers}
             notes={recording.notes}
             activeLangs={activeLangs}
-            topics={topics}
-            recordingTopics={recording.topics}
             highlightLineKey={focusLineKey}
             scrollToIndex={scrollToIndex}
             onEditLine={onEditLine}
             onEditSpeaker={onEditSpeaker}
             onAddNote={onAddNote}
-            onRememberTerm={onRememberTerm}
+            onEditNote={onEditNote}
+            onRemoveNote={onRemoveNote}
             onLoadedLinesChange={handleLoadedLines}
           />
         </>
@@ -614,6 +614,11 @@ export function ReaderView({
           ) : (
             sortedNotes.map((note) => {
               const isEditing = editingNoteKey === note.key;
+              const anchorLine = note.anchor
+                ? loadedLinesRef.current.find(([k]) => k === note.anchor)?.[1]
+                : undefined;
+              const displayQuote = note.quote || (!note.text ? anchorLine?.text : undefined);
+              const multiCount = note.anchors && note.anchors.length > 1 ? note.anchors.length : 0;
               return (
                 <div key={note.key} className="note-card">
                   <button
@@ -624,58 +629,83 @@ export function ReaderView({
                     {clock(note.at_ms)}
                   </button>
 
-                  {isEditing ? (
-                    <input
-                      className="field"
-                      type="text"
-                      value={editingNoteDraft}
-                      autoFocus
-                      onChange={(e) => setEditingNoteDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          skipNoteBlurRef.current = true;
+                  <div className="note-card-main">
+                    {(displayQuote || multiCount > 0 || !note.text) && (
+                      <div className="note-card-meta">
+                        {!note.text && <Tag>{t('reader.highlight')}</Tag>}
+                        {multiCount > 0 && <Tag>{t('reader.multi_lines', multiCount)}</Tag>}
+                      </div>
+                    )}
+
+                    {displayQuote && (
+                      <blockquote className={`note-quote${note.text ? ' noted' : ''}`}>
+                        {displayQuote}
+                      </blockquote>
+                    )}
+
+                    {isEditing ? (
+                      <input
+                        className="field"
+                        type="text"
+                        aria-label={t('notes.placeholder')}
+                        placeholder={t('notes.placeholder')}
+                        value={editingNoteDraft}
+                        autoFocus
+                        onChange={(e) => setEditingNoteDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            skipNoteBlurRef.current = true;
+                            commitNoteEdit(note);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            skipNoteBlurRef.current = true;
+                            setEditingNoteKey(null);
+                          }
+                        }}
+                        onBlur={() => {
+                          if (skipNoteBlurRef.current) {
+                            skipNoteBlurRef.current = false;
+                            return;
+                          }
                           commitNoteEdit(note);
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault();
-                          skipNoteBlurRef.current = true;
-                          setEditingNoteKey(null);
-                        }
-                      }}
-                      onBlur={() => {
-                        if (skipNoteBlurRef.current) {
-                          skipNoteBlurRef.current = false;
-                          return;
-                        }
-                        commitNoteEdit(note);
-                      }}
-                    />
-                  ) : (
-                    <button
-                      type="button"
-                      className="lrow-main"
-                      onClick={() => {
-                        setEditingNoteKey(note.key);
-                        setEditingNoteDraft(note.text);
-                      }}
-                    >
-                      {note.text ? (
+                        }}
+                      />
+                    ) : note.text ? (
+                      <button
+                        type="button"
+                        className="lrow-main"
+                        onClick={() => {
+                          setEditingNoteKey(note.key);
+                          setEditingNoteDraft(note.text);
+                        }}
+                      >
                         <span className="read" style={{ fontSize: 15 }}>
                           {note.text}
                         </span>
-                      ) : (
-                        <span className="note bare" style={{ margin: 0 }}>
-                          <Icon name="flag" size="s" />
-                          {t('mark')}
-                        </span>
-                      )}
-                    </button>
-                  )}
+                      </button>
+                    ) : (
+                      <div>
+                        <Pill
+                          quiet
+                          onClick={() => {
+                            setEditingNoteKey(note.key);
+                            setEditingNoteDraft('');
+                          }}
+                        >
+                          <Icon name="notes" size="s" />
+                          {t('reader.add_note')}
+                        </Pill>
+                      </div>
+                    )}
+                  </div>
 
-                  <Pill quiet onClick={() => onRemoveNote(note.key)}>
-                    {t('remove')}
-                  </Pill>
+                  <div className="note-card-acts">
+                    <Pill quiet onClick={() => onRemoveNote(note.key)}>
+                      {t('remove')}
+                    </Pill>
+                  </div>
                 </div>
               );
             })
@@ -720,7 +750,6 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
   const progress = useSource(progressSource);
   useSource(langSource);
   const recQuery = useQuery({ view: 'Recording', id });
-  const topicsQuery = useQuery({ view: 'Topics' });
 
   const recording = recQuery.data;
   if (!recording || !recording.row) {
@@ -768,7 +797,6 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
       progressTitle={progress.title}
       exporters={state?.exporters ?? ['markdown', 'srt', 'vtt']}
       isRecordingThis={session?.id === id}
-      topics={Array.isArray(topicsQuery.data) ? topicsQuery.data : []}
       initialTab={tab}
       initialTake={take}
       highlightLineKey={lineKey ?? null}
@@ -781,17 +809,14 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
       onEditSpeaker={(label, name) =>
         void send({ do: 'Change', id, change: { what: 'Speaker', label, name } })
       }
-      onAddNote={(at_ms, text, anchor) =>
-        void send({ do: 'Note', id, op: { op: 'Add', at_ms, text, anchor } })
+      onAddNote={(at_ms, text, anchor, quote, anchors) =>
+        void send({ do: 'Note', id, op: { op: 'Add', at_ms, text, anchor, quote, anchors } })
       }
       onEditNote={(key, text) =>
         void send({ do: 'Note', id, op: { op: 'Edit', key, text } })
       }
       onRemoveNote={(key) =>
         void send({ do: 'Note', id, op: { op: 'Remove', key } })
-      }
-      onRememberTerm={(topic_id, said, written) =>
-        void send({ do: 'RememberTerm', topic_id, said, written })
       }
       onRefine={() => void send({ do: 'Refine', id })}
       onOpenSettings={() => go({ page: 'settings', section: 'quota' })}

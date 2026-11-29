@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use ts_rs::TS;
 use zu::{Error, Held, Pack, Record, record};
 
-/// Record body for `talk/note`. Empty `text` on a timestamped key marks a moment (`DECISIONS.md` #2).
+/// Record body for `talk/note`. Empty `text` on a timestamped key marks a highlight or moment (`DECISIONS.md` #2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NoteBody {
@@ -18,9 +18,13 @@ pub struct NoteBody {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<String>,
 }
 
-/// One resolved note read from a recording's `about.jsonl`.
+/// One resolved note or highlight read from a recording's `about.jsonl`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Note {
@@ -28,6 +32,12 @@ pub struct Note {
     pub at_ms: u32,
     pub text: String,
     pub anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub anchors: Option<Vec<String>>,
 }
 
 /// Builds a lexicographically time-ordered note key `<id>.<at_ms:010>.<rand:08x>`.
@@ -63,6 +73,8 @@ pub(crate) fn from_held(id: &str, held: &Held) -> Result<(String, Vec<Note>), Er
             at_ms: body.at,
             text: body.text,
             anchor: body.anchor,
+            quote: body.quote,
+            anchors: (!body.anchors.is_empty()).then_some(body.anchors),
         });
     }
     notes.sort_by(|a, b| a.at_ms.cmp(&b.at_ms).then_with(|| a.key.cmp(&b.key)));
@@ -86,7 +98,7 @@ pub fn read(shelf: &Shelf, id: &str) -> Result<Vec<Note>, Error> {
     Ok(from_held(id, &held)?.1)
 }
 
-/// Appends a new timestamped note (or bare mark when `text` is empty) to recording `id`.
+/// Appends a new timestamped note (or bare highlight when `text` is empty) to recording `id`.
 pub fn add(
     shelf: &Shelf,
     id: &str,
@@ -96,13 +108,40 @@ pub fn add(
     rand: u32,
     now: i64,
 ) -> Result<Note, Error> {
-    let key = make_key(id, at_ms, rand);
-    let body = NoteBody { at: at_ms, text: text.clone(), anchor: anchor.clone() };
-    shelf.put(id, NOTE, &[(key.clone(), Some(body))], now)?;
-    Ok(Note { key, at_ms, text, anchor })
+    add_with_span(shelf, id, at_ms, text, anchor, None, Vec::new(), rand, now)
 }
 
-/// Replaces the `text` of an existing note `key` on recording `id`, keeping its `at_ms` and `anchor`.
+/// Appends a new timestamped note or highlight with optional selected `quote` and multi-line `anchors`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_with_span(
+    shelf: &Shelf,
+    id: &str,
+    at_ms: u32,
+    text: String,
+    anchor: Option<String>,
+    quote: Option<String>,
+    anchors: Vec<String>,
+    rand: u32,
+    now: i64,
+) -> Result<Note, Error> {
+    let key = make_key(id, at_ms, rand);
+    let clean_quote = quote.and_then(|q| {
+        let trimmed = q.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    let body = NoteBody {
+        at: at_ms,
+        text: text.clone(),
+        anchor: anchor.clone(),
+        quote: clean_quote.clone(),
+        anchors: anchors.clone(),
+    };
+    shelf.put(id, NOTE, &[(key.clone(), Some(body))], now)?;
+    let out_anchors = (!anchors.is_empty()).then_some(anchors);
+    Ok(Note { key, at_ms, text, anchor, quote: clean_quote, anchors: out_anchors })
+}
+
+/// Replaces the `text` of an existing note `key` on recording `id`, keeping its `at_ms`, `anchor`, `quote`, and `anchors`.
 pub fn edit(
     shelf: &Shelf,
     id: &str,
@@ -115,9 +154,22 @@ pub fn edit(
     }
     let notes = read(shelf, id).map_err(|_| "shelf")?;
     let existing = notes.into_iter().find(|n| n.key == key).ok_or("note.gone")?;
-    let body = NoteBody { at: existing.at_ms, text: text.clone(), anchor: existing.anchor.clone() };
+    let body = NoteBody {
+        at: existing.at_ms,
+        text: text.clone(),
+        anchor: existing.anchor.clone(),
+        quote: existing.quote.clone(),
+        anchors: existing.anchors.clone().unwrap_or_default(),
+    };
     shelf.put(id, NOTE, &[(key.to_string(), Some(body))], now).map_err(|_| "shelf")?;
-    Ok(Note { key: key.to_string(), at_ms: existing.at_ms, text, anchor: existing.anchor })
+    Ok(Note {
+        key: key.to_string(),
+        at_ms: existing.at_ms,
+        text,
+        anchor: existing.anchor,
+        quote: existing.quote,
+        anchors: existing.anchors,
+    })
 }
 
 /// Tombstones an existing note `key` on recording `id`.

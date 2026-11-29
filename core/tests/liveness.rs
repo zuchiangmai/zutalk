@@ -308,7 +308,13 @@ async fn nothing_said_or_secret_reaches_the_log() {
     });
     bench.send(Command::Note {
         id: rec_id.clone(),
-        op: NoteOp::Add { at_ms: 1_000, anchor: None, text: secret_note.into() },
+        op: NoteOp::Add {
+            at_ms: 1_000,
+            anchor: None,
+            text: secret_note.into(),
+            quote: None,
+            anchors: None,
+        },
     });
     // Wait until the note lands on disk + SQLite, then edit it with a second secret sentinel.
     let mut note_key = None;
@@ -2807,6 +2813,8 @@ async fn five_minute_recording_with_twenty_commands_measures_hub_turns() {
                         at_ms: i as u32 * 1_000,
                         text: format!("Note {i}"),
                         anchor: None,
+                        quote: None,
+                        anchors: None,
                     },
                 });
             }

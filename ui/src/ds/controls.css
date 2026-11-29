@@ -1218,6 +1218,7 @@
 .doc > * {
   flex: none;
 }
+.doc > .tl-wrap,
 .doc > .tl-vlist,
 .doc > .notes-panel {
   flex: 1 0 320px;
@@ -1895,6 +1896,13 @@
   margin-bottom: 12px;
   position: relative;
 }
+.tl-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
 .tl-vlist {
   margin-top: 12px;
   flex: 1;
@@ -1905,8 +1913,8 @@
 .tl-row {
   list-style: none;
   display: grid;
-  grid-template-columns: 96px minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 16px;
   padding: 10px 12px;
   border-radius: 12px;
   transition: background 0.12s;
@@ -1914,16 +1922,34 @@
 .tl-row:hover {
   background: var(--soft);
 }
+.tl-row.is-whole-hl {
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+.tl-row.is-whole-hl:hover {
+  background: color-mix(in srgb, var(--warn) 13%, transparent);
+}
+.tl-row.drag-picked {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+}
 .tl-row.hit {
   background: color-mix(in srgb, var(--mint) 36%, transparent);
 }
 .who {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-top: 4px;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
   font-size: 12px;
   color: var(--ink3);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.who-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 .who-btn {
   padding: 0;
@@ -1936,6 +1962,54 @@
 }
 .who-btn:hover {
   color: var(--accent);
+}
+.tl-gutter {
+  flex: none;
+  width: 14px;
+  padding: 2px 4px;
+  border: 0;
+  background: none;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  cursor: grab;
+  border-radius: 6px;
+}
+.tl-gutter:active {
+  cursor: grabbing;
+}
+.tl-gutter:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.gutter-rail {
+  width: 3px;
+  min-height: 24px;
+  border-radius: 999px;
+  background: var(--line);
+  opacity: 0.45;
+  transition: background 0.14s, opacity 0.14s, width 0.14s;
+}
+.tl-row:hover .gutter-rail,
+.tl-gutter:hover .gutter-rail {
+  opacity: 1;
+  width: 4px;
+  background: var(--warn);
+}
+.tl-row.is-hl .gutter-rail {
+  opacity: 1;
+  width: 4px;
+  background: var(--warn);
+}
+.tl-row.is-noted .gutter-rail {
+  opacity: 1;
+  width: 4px;
+  background: var(--accent);
+}
+.tl-row.drag-picked .gutter-rail {
+  opacity: 1;
+  width: 5px;
+  background: var(--accent);
 }
 .said {
   margin: 0;
@@ -1972,6 +2046,126 @@ mark.find {
   background: color-mix(in srgb, var(--mint) 70%, transparent);
   color: inherit;
 }
+mark.hl-mark {
+  padding: 1px 2px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warn) 24%, transparent);
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+mark.hl-mark:hover {
+  background: color-mix(in srgb, var(--warn) 36%, transparent);
+}
+mark.hl-noted {
+  padding: 1px 2px;
+  border-radius: 3px 3px 0 0;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-bottom: 2px solid color-mix(in srgb, var(--accent) 68%, transparent);
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+mark.hl-noted:hover {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.sel-pop {
+  position: fixed;
+  z-index: 60;
+  transform: translate(-50%, calc(-100% - 10px));
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--line2);
+  border-radius: 999px;
+  background: var(--raise);
+  box-shadow: var(--shadow);
+}
+.sel-pop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--ink);
+  font: 500 12.5px var(--f-ui);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.sel-pop-btn:hover {
+  background: var(--soft);
+}
+.sel-pop-btn.note-btn {
+  color: var(--accent);
+}
+.sel-pop-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--warn);
+}
+.sel-pop-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--line);
+}
+.multi-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 500 12.5px var(--f-ui);
+}
+.multi-bar-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.multi-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--raise);
+  color: var(--ink);
+  font: 500 12px var(--f-ui);
+  cursor: pointer;
+}
+.multi-bar-btn.ghost {
+  background: transparent;
+  color: var(--on-accent);
+}
+.composer-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.composer-quote {
+  margin: 0;
+  padding: 4px 10px;
+  border-left: 2px solid var(--warn);
+  font: italic 13px/1.5 var(--f-read);
+  color: var(--ink2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
 .note {
   display: flex;
   align-items: baseline;
@@ -1980,15 +2174,52 @@ mark.find {
   font: 500 13.5px/1.55 var(--f-ui);
   color: var(--accent);
 }
+.note-inline-btn {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.note-inline-btn:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .note.bare {
   color: var(--ink3);
   font-weight: 400;
 }
-.row-actions {
+.note-quote {
+  margin: 0;
+  padding: 3px 10px;
+  border-left: 2.5px solid var(--warn);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+  font: italic 14px/1.55 var(--f-read);
+  color: var(--ink2);
+}
+.note-quote.noted {
+  border-left-color: var(--accent);
+  background: var(--soft);
+}
+.note-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.note-card-meta {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 6px;
+  flex-wrap: wrap;
+}
+.note-card-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 .menu hr {
   width: 100%;
@@ -2114,6 +2345,7 @@ mark.find {
     overflow: visible;
     padding: 4px 20px 64px;
   }
+  .doc > .tl-wrap,
   .doc > .tl-vlist {
     flex: none;
     height: 600px;

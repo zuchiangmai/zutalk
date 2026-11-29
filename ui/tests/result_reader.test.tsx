@@ -16,7 +16,11 @@ import { type Bus, noticesSource, resetChannel, startBus } from '../src/bus/chan
 import { ui } from '../src/bus/words';
 import { parseLineIndex, ReaderPage } from '../src/pages/ReaderPage';
 import { REFINE_STEPS, ResultPage, ResultView, refineStepIndex } from '../src/pages/ResultPage';
-import { chunksForRange, TRANSCRIPT_CHUNK_LINES } from '../src/pages/TranscriptList';
+import {
+  chunksForRange,
+  splitHighlightedText,
+  TRANSCRIPT_CHUNK_LINES,
+} from '../src/pages/TranscriptList';
 import { installDomMocks } from './dom';
 
 let restoreDom: () => void = () => {};
@@ -150,6 +154,19 @@ describe('pure helpers: chunksForRange and refineStepIndex', () => {
       expect(refineStepIndex(step)).toBe(idx);
     });
     expect(refineStepIndex('offline')).toBe(-1);
+  });
+
+  it('splits text into non-overlapping highlight segments', () => {
+    const segs = splitHighlightedText('Answers are cheap now, questions are scarce.', [
+      { noteKey: 'n1', quote: 'Answers are cheap', noted: false },
+      { noteKey: 'n2', quote: 'questions are scarce', noted: true },
+    ]);
+    expect(segs).toEqual([
+      { text: 'Answers are cheap', noteKey: 'n1', noted: false },
+      { text: ' now, ', noteKey: null, noted: false },
+      { text: 'questions are scarce', noteKey: 'n2', noted: true },
+      { text: '.', noteKey: null, noted: false },
+    ]);
   });
 
   it('parses line indices from kN and <id>.<take>.<n> keys while rejecting non-line keys', () => {
@@ -296,28 +313,103 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     });
   });
 
-  it('adds anchored row notes and edits/removes notes in the Notes tab', async () => {
-    const rec = makeRecording();
+  it('highlights via left gutter, combines multiple lines via drag, annotates via selection popover, and shows all items in Notes tab', async () => {
+    const rec = makeRecording({
+      notes: [
+        {
+          key: 'n1',
+          at_ms: 5_600,
+          text: 'Keep for final chapter',
+          anchor: 'k1',
+          quote: 'Line number 1',
+        },
+        {
+          key: 'n2',
+          at_ms: 11_200,
+          text: '',
+          anchor: 'k2',
+          quote: 'spoken text.',
+        },
+      ],
+    });
     const harness = createTestBus({ recording: rec, totalLines: 4 });
     stopBus = startBus(harness.bus);
 
-    render(<ReaderPage id="rec-1" />);
+    const { container } = render(<ReaderPage id="rec-1" />);
     await waitFor(() => expect(screen.getByText('Line number 0 spoken text.')).toBeTruthy());
 
-    // Add anchored note on row 0
-    fireEvent.click(screen.getAllByRole('button', { name: 'Add note' })[0]);
-    const rowNoteInput = screen.getByRole('textbox', { name: 'Jot a note' });
-    fireEvent.change(rowNoteInput, { target: { value: 'Pin this point' } });
-    fireEvent.submit(rowNoteInput.closest('form')!);
+    expect(screen.queryByRole('button', { name: 'Add note' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Add to knowledge base' })).toBeNull();
+    expect(container.querySelector('.row-actions')).toBeNull();
+    expect(container.querySelector('mark.hl-noted')?.textContent).toBe('Line number 1');
+    expect(container.querySelector('mark.hl-mark')?.textContent).toBe('spoken text.');
+
+    const gutters = screen.getAllByRole('button', { name: 'Highlight' });
+    fireEvent.mouseDown(gutters[0]);
+    fireEvent.mouseUp(document);
     expect(harness.sent).toContainEqual({
       do: 'Note',
       id: 'rec-1',
-      op: { op: 'Add', at_ms: 0, text: 'Pin this point', anchor: 'k0' },
+      op: { op: 'Add', at_ms: 0, text: '', anchor: 'k0', quote: undefined, anchors: undefined },
     });
 
-    // Switch to Notes tab, edit existing note, then remove it
+    harness.sent.length = 0;
+    const row0 = container.querySelector('li[data-line-key="k0"]')!;
+    const row1 = container.querySelector('li[data-line-key="k1"]')!;
+    fireEvent.mouseDown(gutters[0]);
+    fireEvent.mouseEnter(row1);
+    fireEvent.mouseUp(document);
+    expect(screen.getByText('2 lines selected')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add note' }));
+    const multiNoteInput = screen.getByRole('textbox', { name: 'Jot a note' });
+    fireEvent.change(multiNoteInput, { target: { value: 'Combined insight' } });
+    fireEvent.submit(multiNoteInput.closest('form')!);
+    expect(harness.sent).toContainEqual({
+      do: 'Note',
+      id: 'rec-1',
+      op: {
+        op: 'Add',
+        at_ms: 0,
+        text: 'Combined insight',
+        anchor: 'k0',
+        quote: 'Line number 0 spoken text.\nLine number 1 spoken text.',
+        anchors: ['k0', 'k1'],
+      },
+    });
+
+    harness.sent.length = 0;
+    const textNode = row0.querySelector('.said span')?.firstChild;
+    const range = document.createRange();
+    range.setStart(textNode!, 0);
+    range.setEnd(textNode!, 11);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(document);
+
+    const toolbar = screen.getByRole('toolbar', { name: 'Notes' });
+    expect(toolbar.textContent).toContain('Highlight');
+    expect(toolbar.textContent).toContain('Add note');
+    expect(toolbar.textContent).not.toContain('knowledge');
+    fireEvent.click(toolbar.querySelector('button')!);
+    expect(harness.sent).toContainEqual({
+      do: 'Note',
+      id: 'rec-1',
+      op: {
+        op: 'Add',
+        at_ms: 0,
+        text: '',
+        anchor: 'k0',
+        quote: 'Line number',
+        anchors: undefined,
+      },
+    });
+
     fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
     await waitFor(() => expect(screen.getByText('Keep for final chapter')).toBeTruthy());
+    expect(screen.getByText('Line number 1')).toBeTruthy();
+    expect(screen.getByText('spoken text.')).toBeTruthy();
 
     fireEvent.click(screen.getByText('Keep for final chapter'));
     const editNoteInput = screen.getByDisplayValue('Keep for final chapter');
@@ -329,7 +421,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
       op: { op: 'Edit', key: 'n1', text: 'Edited note text' },
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[0]);
     expect(harness.sent).toContainEqual({
       do: 'Note',
       id: 'rec-1',

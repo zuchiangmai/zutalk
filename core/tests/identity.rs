@@ -817,7 +817,13 @@ async fn identity_secrets_dids_and_handles_never_reach_logs_or_diagnose() {
         &scope,
         Command::Note {
             id: rec_id.clone(),
-            op: NoteOp::Add { at_ms: 100, anchor: None, text: note_sentinel.into() },
+            op: NoteOp::Add {
+                at_ms: 100,
+                anchor: None,
+                text: note_sentinel.into(),
+                quote: None,
+                anchors: None,
+            },
         },
     );
     app.send(&scope, Command::Term { said: term_sentinel.into(), written: Some(BTreeMap::new()) });
