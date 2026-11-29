@@ -276,6 +276,7 @@ export function LibraryView({
             searchHits && searchHits.length > 0 ? (
               <VList
                 className="lib-vlist"
+                style={{ height: undefined }}
                 data={searchHits}
                 itemSize={LIBRARY_ROW_ESTIMATE_PX}
               >
@@ -336,6 +337,7 @@ export function LibraryView({
               <VList
                 ref={vlistRef}
                 className="lib-vlist"
+                style={{ height: undefined }}
                 data={rows}
                 itemSize={LIBRARY_ROW_ESTIMATE_PX}
                 onScroll={handleScroll}

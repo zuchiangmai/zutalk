@@ -331,6 +331,7 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
 
   return (
     <ResultView
+      key={recording.row.id}
       recording={recording}
       progressRefine={progress.refine}
       progressTitle={progress.title}

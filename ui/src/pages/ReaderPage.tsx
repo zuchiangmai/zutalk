@@ -762,6 +762,7 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
 
   return (
     <ReaderView
+      key={recording.row.id}
       recording={recording}
       progressRefine={progress.refine}
       progressTitle={progress.title}

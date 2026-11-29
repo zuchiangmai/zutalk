@@ -92,12 +92,24 @@ export function TranscriptList({
   onRememberTerm,
   onLoadedLinesChange,
 }: TranscriptListProps) {
+  const scopeKey = `${id}:${take}`;
   const vlistRef = useRef<VListHandle | null>(null);
-  const [visibleRange, setVisibleRange] = useState<{ start: number; end: number }>({
+  const [rangeState, setRangeState] = useState<{
+    scope: string;
+    start: number;
+    end: number;
+    totalChunks: number;
+  }>({
+    scope: scopeKey,
     start: 0,
     end: INITIAL_VISIBLE_ROWS,
+    totalChunks: 1,
   });
-  const [totalChunksKnown, setTotalChunksKnown] = useState<number>(1);
+  const visibleRange =
+    rangeState.scope === scopeKey
+      ? { start: rangeState.start, end: rangeState.end }
+      : { start: 0, end: INITIAL_VISIBLE_ROWS };
+  const totalChunksKnown = rangeState.scope === scopeKey ? rangeState.totalChunks : 1;
   const [editingLine, setEditingLine] = useState<LineEditTarget | null>(null);
   const [editingSpeaker, setEditingSpeaker] = useState<SpeakerEditTarget | null>(null);
   const [addingNoteKey, setAddingNoteKey] = useState<string | null>(null);
@@ -146,10 +158,12 @@ export function TranscriptList({
     setRememberWritten('');
   };
 
-  // Reset range and edit targets when switching recording or take.
   useEffect(() => {
-    setVisibleRange({ start: 0, end: INITIAL_VISIBLE_ROWS });
-    setTotalChunksKnown(1);
+    setRangeState((prev) =>
+      prev.scope === scopeKey
+        ? prev
+        : { scope: scopeKey, start: 0, end: INITIAL_VISIBLE_ROWS, totalChunks: 1 },
+    );
     setEditingLine(null);
     setEditingSpeaker(null);
     setAddingNoteKey(null);
@@ -158,7 +172,7 @@ export function TranscriptList({
     setRememberSaid('');
     setRememberLang('');
     setRememberWritten('');
-  }, [id, take]);
+  }, [scopeKey]);
 
   const neededChunks = useMemo(() => {
     const chunks = chunksForRange(visibleRange.start, visibleRange.end, totalChunksKnown);
@@ -198,9 +212,13 @@ export function TranscriptList({
 
   useEffect(() => {
     if (actualTotalChunks > 0 && actualTotalChunks !== totalChunksKnown) {
-      setTotalChunksKnown(actualTotalChunks);
+      setRangeState((prev) =>
+        prev.scope === scopeKey
+          ? { ...prev, totalChunks: actualTotalChunks }
+          : { scope: scopeKey, start: 0, end: INITIAL_VISIBLE_ROWS, totalChunks: actualTotalChunks },
+      );
     }
-  }, [actualTotalChunks, totalChunksKnown]);
+  }, [actualTotalChunks, totalChunksKnown, scopeKey]);
 
   const totalLines = chunk0Transcript?.total_lines ?? 0;
 
@@ -216,18 +234,23 @@ export function TranscriptList({
     onLoadedLinesChange(loaded);
   }, [transcriptMap, onLoadedLinesChange]);
 
-  // Scroll to target row when requested (e.g., jumping from a timestamped note).
   useEffect(() => {
     if (scrollToIndex === null || scrollToIndex < 0 || totalLines === 0) return;
     const target = Math.min(totalLines - 1, scrollToIndex);
     vlistRef.current?.scrollToIndex(target, { align: 'center' });
-    setVisibleRange({
+    setRangeState((prev) => ({
+      scope: scopeKey,
       start: Math.max(0, target - INITIAL_VISIBLE_ROWS),
       end: Math.min(totalLines - 1, target + INITIAL_VISIBLE_ROWS),
-    });
-  }, [scrollToIndex, totalLines]);
+      totalChunks:
+        actualTotalChunks > 0
+          ? actualTotalChunks
+          : prev.scope === scopeKey
+            ? prev.totalChunks
+            : 1,
+    }));
+  }, [scrollToIndex, totalLines, scopeKey, actualTotalChunks]);
 
-  // Index notes by anchored line key for O(1) lookup per mounted row.
   const notesByAnchor = useMemo(() => {
     const map = new Map<string, Note[]>();
     for (const note of notes) {
@@ -246,8 +269,24 @@ export function TranscriptList({
     const viewport = handle.viewportSize || DEFAULT_VIEWPORT_FALLBACK_PX;
     const start = Math.max(0, handle.findItemIndex(offset));
     const end = Math.min(totalLines - 1, Math.max(start, handle.findItemIndex(offset + viewport)));
-    setVisibleRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
-  }, [totalLines]);
+    setRangeState((prev) => {
+      const nextTotal =
+        actualTotalChunks > 0
+          ? actualTotalChunks
+          : prev.scope === scopeKey
+            ? prev.totalChunks
+            : 1;
+      if (
+        prev.scope === scopeKey &&
+        prev.start === start &&
+        prev.end === end &&
+        prev.totalChunks === nextTotal
+      ) {
+        return prev;
+      }
+      return { scope: scopeKey, start, end, totalChunks: nextTotal };
+    });
+  }, [totalLines, scopeKey, actualTotalChunks]);
 
   const indexData = useMemo<ArrayLike<undefined>>(() => ({ length: totalLines }), [totalLines]);
 
@@ -296,8 +335,10 @@ export function TranscriptList({
 
   return (
     <VList
+      key={scopeKey}
       ref={vlistRef}
       className="tl-vlist"
+      style={{ height: undefined }}
       data={indexData}
       itemSize={TRANSCRIPT_ROW_ESTIMATE_PX}
       onScroll={syncVisibleRange}

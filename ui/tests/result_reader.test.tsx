@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Command } from '$proto/Command';
@@ -482,5 +485,97 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
       take: 1,
       languages: ['en', 'zh'],
     });
+  });
+
+  it('resets transcript scroll and chunk scope immediately when switching from a deep-scrolled long recording to a cached shorter recording', async () => {
+    const counts: Record<string, number> = { short: 93, long: 579 };
+    const queried: { id: string; chunk: number }[] = [];
+    const bus: Bus = {
+      async send() {},
+      async query(q: Query): Promise<QueryReply> {
+        if (q.view === 'Recording') {
+          const total = counts[q.id] ?? 0;
+          return {
+            version: 1,
+            value: {
+              view: 'Recording',
+              data: makeRecording({
+                row: { ...makeRecording().row, id: q.id, title: `Rec ${q.id}` },
+                take: 0,
+                takes: [{ take: 0, lines: total, is_live: true, is_current: true, written_at: null }],
+              }),
+            },
+          };
+        }
+        if (q.view === 'Transcript') {
+          queried.push({ id: q.id, chunk: q.chunk });
+          const total = counts[q.id] ?? 0;
+          const totalChunks = Math.ceil(total / TRANSCRIPT_CHUNK_LINES);
+          const start = q.chunk * TRANSCRIPT_CHUNK_LINES;
+          const end = Math.min(total, start + TRANSCRIPT_CHUNK_LINES);
+          const lines: [string, Said][] = [];
+          for (let i = start; i < end; i++) {
+            const [, said] = makeLine(i);
+            lines.push([`${q.id}.0.${i}`, said]);
+          }
+          return {
+            version: 1,
+            value: {
+              view: 'Transcript',
+              data: { id: q.id, take: 0, chunk: q.chunk, total_lines: total, total_chunks: totalChunks, lines },
+            },
+          };
+        }
+        return { version: 1, value: { view: 'Topics', data: [] } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: EMPTY });
+        return () => {};
+      },
+    };
+
+    stopBus = startBus(bus);
+    const { container, rerender } = render(<ReaderPage id="short" />);
+    await waitFor(() => expect(container.querySelector('li[data-line-key="short.0.0"]')).toBeTruthy());
+
+    const vlistInitial = container.querySelector('.tl-vlist') as HTMLElement | null;
+    expect(vlistInitial?.style.height).toBe('');
+
+    rerender(<ReaderPage id="long" lineKey="long.0.520" />);
+    await waitFor(() => expect(container.querySelector('li[data-line-key="long.0.520"]')).toBeTruthy());
+
+    queried.length = 0;
+    rerender(<ReaderPage id="short" />);
+    await waitFor(() => expect(container.querySelector('li[data-line-key="short.0.0"]')).toBeTruthy());
+
+    const outOfRange = queried.filter((entry) => entry.id === 'short' && entry.chunk >= 2);
+    expect(outOfRange).toEqual([]);
+  });
+
+  it('keeps narrow-window, tall-header, and caption-canvas scroll CSS rules intact', () => {
+    const cssPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/ds/controls.css');
+    const css = readFileSync(cssPath, 'utf8');
+
+    const narrowShellBlock = css.slice(
+      css.indexOf('@media (max-width: 860px)'),
+      css.indexOf('.side-top {'),
+    );
+    expect(narrowShellBlock).toMatch(/flex:\s*1\s+1\s+100%/);
+    expect(narrowShellBlock).toMatch(/\.main[\s\S]*?flex:\s*1\s+1\s+100%/);
+
+    const docStart = css.indexOf('\n.doc {');
+    const docRule = css.slice(docStart, css.indexOf('\n.page {', docStart));
+    expect(docRule).toMatch(/overflow-y:\s*auto/);
+    expect(docRule).toMatch(/\.doc\s*>\s*\.tl-vlist[\s\S]*?min-height:\s*[1-9]\d*px/);
+
+    const narrowDocBlock = css.slice(css.lastIndexOf('@media (max-width: 860px)'), css.indexOf('.lrow {'));
+    expect(narrowDocBlock).toMatch(/\.doc\s*>\s*\.tl-vlist/);
+    expect(narrowDocBlock).toMatch(/\.days\s*\{[\s\S]*?flex:\s*1\s+1\s+100%/);
+    expect(narrowDocBlock).toMatch(/\.days\s*>\s*\.lib-vlist/);
+
+    const capCanvasRule = css.slice(css.indexOf('.cap-canvas {'), css.indexOf('.cap-win .caps {'));
+    expect(capCanvasRule).not.toMatch(/justify-content:\s*flex-end/);
+    const capWinCapsRule = css.slice(css.indexOf('.cap-win .caps {'), css.indexOf('.cap-win.rows .caps {'));
+    expect(capWinCapsRule).toMatch(/margin-top:\s*auto/);
   });
 });
