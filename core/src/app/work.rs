@@ -274,11 +274,17 @@ pub(super) enum SyncKind {
 /// single-writer SQLite index through `desk` and wait until both index and invalidations commit.
 #[derive(Clone)]
 pub(crate) struct IndexSync {
+    tree: Tree,
     desk: Desk<Job>,
     views: Arc<ViewEngine>,
+    opening: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
 impl IndexSync {
+    fn new(tree: Tree, desk: Desk<Job>, views: Arc<ViewEngine>) -> Self {
+        Self { tree, desk, views, opening: Arc::new(Mutex::new(None)) }
+    }
+
     async fn run(&self, kind: SyncKind) {
         let (tx, rx) = oneshot::channel();
         if self.desk.send(Job::IndexSync { kind, done: tx }).await.is_ok() {
@@ -290,9 +296,22 @@ impl IndexSync {
         self.views.invalidate(ViewKind::Transcript, Some(id.to_owned()));
     }
 
-    pub(crate) async fn recording_opened(&self, id: String) {
+    pub(crate) fn begin_recording_opened(&self, id: String) {
         self.views.set_active_recording(Some(id.clone()));
-        self.run(SyncKind::RecordingOpened { id }).await;
+        let (queued_tx, queued_rx) = oneshot::channel();
+        *self.opening.lock().unwrap_or_else(PoisonError::into_inner) = Some(queued_rx);
+        let sync = self.clone();
+        self.tree.spawn("index.opened", async move {
+            let (done_tx, done_rx) = oneshot::channel();
+            let sent = sync
+                .desk
+                .send(Job::IndexSync { kind: SyncKind::RecordingOpened { id }, done: done_tx })
+                .await;
+            let _ = queued_tx.send(()); // dropped: no seal waiting on enqueue order
+            if sent.is_ok() {
+                let _ = done_rx.await; // dropped: desk ended on shutdown
+            }
+        });
     }
 
     pub(crate) async fn recording_sealed(
@@ -300,6 +319,10 @@ impl IndexSync {
         id: String,
         started_by: String,
     ) -> Option<SealTarget> {
+        let pending_open = self.opening.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(rx) = pending_open {
+            let _ = rx.await; // dropped: index.opened task cancelled on shutdown
+        }
         let _ = self.views.clear_active_recording_if(&id); // dropped: returns false if a newer recording already took over
         let (tx, rx) = oneshot::channel();
         let kind = SyncKind::RecordingSealed { id, started_by };
@@ -371,6 +394,8 @@ pub(crate) struct Work {
     host_busy: Register<bool>,
     host_ops: Arc<AtomicUsize>,
     devices_busy: Arc<AtomicBool>,
+    warm_target: Arc<AtomicUsize>,
+    warm_busy: Arc<AtomicBool>,
     jobs_done: Counter,
     jobs_failed: Counter,
 }
@@ -514,7 +539,7 @@ impl Work {
                                         config.data.clone(),
                                         adopt_task,
                                         progress_reg.clone(),
-                                        IndexSync { desk, views },
+                                        IndexSync::new(tree.clone(), desk, views),
                                         results.clone(),
                                     );
                                 }
@@ -611,7 +636,7 @@ impl Work {
                                         config.data.clone(),
                                         adopt_task,
                                         progress_reg.clone(),
-                                        IndexSync { desk, views },
+                                        IndexSync::new(tree.clone(), desk, views),
                                         results.clone(),
                                     );
                                 }
@@ -745,6 +770,8 @@ impl Work {
             host_busy,
             host_ops,
             devices_busy: Arc::new(AtomicBool::new(false)),
+            warm_target: Arc::new(AtomicUsize::new(0)),
+            warm_busy: Arc::new(AtomicBool::new(false)),
             jobs_done,
             jobs_failed,
         }
@@ -755,7 +782,7 @@ impl Work {
     }
 
     fn index_sync(&self) -> IndexSync {
-        IndexSync { desk: self.desk.clone(), views: self.views.clone() }
+        IndexSync::new(self.tree.clone(), self.desk.clone(), self.views.clone())
     }
 
     fn alloc_seq(&self) -> u64 {
@@ -824,6 +851,31 @@ impl Work {
 
     pub(crate) fn save_setup(&self, setup: Setup) -> Result<(), &'static str> {
         self.desk.offer(Job::Settings { setup }).map(|_| ())
+    }
+
+    pub(crate) fn warm_live_keys(&self, lanes: usize) {
+        self.warm_target.store(lanes, Ordering::Release);
+        if self.warm_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let identity = self.identity.clone();
+        let target_ref = self.warm_target.clone();
+        let busy = self.warm_busy.clone();
+        self.tree.spawn("net.warm_live", async move {
+            loop {
+                let target = target_ref.swap(0, Ordering::AcqRel);
+                if target == 0 {
+                    busy.store(false, Ordering::Release);
+                    let raced = target_ref.load(Ordering::Acquire);
+                    if raced == 0 || busy.swap(true, Ordering::AcqRel) {
+                        break;
+                    }
+                    continue;
+                }
+                let keys = snapshot(&identity).keys;
+                let _ = keys.warm_live(target).await; // dropped: best-effort idle warm; Start retries on demand
+            }
+        });
     }
 
     /// Starts a sign-in relay wait on `net.signin` and returns `(url, expires_at)`.

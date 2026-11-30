@@ -472,3 +472,439 @@ async fn pol_host_imported_audio_file_transcribes_and_translates_automatically()
     assert!(snap.translates >= 1);
     assert!(snap.titles >= 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pol_host_three_language_concurrent_lanes_single_flight_under_tight_daily_quota() {
+    let _store = STORE.lock().await;
+    store(true);
+    let server = MockServer::start().await;
+    let origin = server.uri();
+    let free_micros = Arc::new(Mutex::new(720_000i64));
+    let live_calls = Arc::new(Mutex::new(Vec::<(Option<String>, i64, i64)>::new()));
+    let settled_calls = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+
+    {
+        let origin = origin.clone();
+        let free = free_micros.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/quota"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let left = *free.lock().expect("lock");
+                drisl_reply(Value::Map(quota_fields(left))).set_delay(Duration::from_millis(150))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        let free = free_micros.clone();
+        let live_calls = live_calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/live"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let Value::Map(args) = Value::decode(&req.body).expect("DRISL live args") else {
+                    panic!("expected map");
+                };
+                let session = match args.get("session") {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                let lanes = match args.get("lanes") {
+                    Some(Value::Int(n)) => *n,
+                    _ => 1,
+                };
+                let count = match args.get("count") {
+                    Some(Value::Int(n)) => *n,
+                    _ => 1,
+                };
+                live_calls.lock().expect("lock").push((session.clone(), lanes, count));
+                let mut rem = free.lock().expect("lock");
+                if session.is_none() {
+                    let free_s = *rem / 50;
+                    let wanted_s = 10_800 * lanes;
+                    let mut reserved_s = wanted_s.min(free_s);
+                    reserved_s -= reserved_s % lanes;
+                    if reserved_s < lanes {
+                        let body = Value::Map(BTreeMap::from([
+                            ("err".into(), Value::Str("quota".into())),
+                            ("text".into(), Value::Str("out of quota".into())),
+                        ]));
+                        return ResponseTemplate::new(402)
+                            .insert_header("content-type", DRISL_CT)
+                            .set_body_bytes(body.encode())
+                            .set_delay(Duration::from_millis(40));
+                    }
+                    *rem -= reserved_s * 50;
+                }
+                let keys: Vec<Value> =
+                    (0..count).map(|i| Value::Str(format!("temp:tri-{}", i + 1))).collect();
+                let mut out = quota_fields(*rem);
+                out.insert("session".into(), Value::Str("sess-tri-1".into()));
+                out.insert("keys".into(), Value::List(keys));
+                out.insert("sessionCapS".into(), Value::Int(4_800));
+                drisl_reply(Value::Map(out)).set_delay(Duration::from_millis(40))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        let free = free_micros.clone();
+        let settled_calls = settled_calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/settle"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let Value::Map(args) = Value::decode(&req.body).expect("DRISL settle args") else {
+                    panic!("expected map");
+                };
+                let Some(Value::Str(sess)) = args.get("session") else { panic!("missing session") };
+                let Some(Value::Int(used)) = args.get("usedSeconds") else {
+                    panic!("missing usedSeconds");
+                };
+                settled_calls.lock().expect("lock").push((sess.clone(), *used));
+                let mut rem = free.lock().expect("lock");
+                *rem = (720_000 - used * 50).max(0);
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("left".into(), Value::Int(*rem)),
+                    ("alreadyClosed".into(), Value::Bool(false)),
+                ])))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let soniox = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ws port");
+    let realtime = format!("ws://{}", soniox.local_addr().expect("ws addr"));
+    let ws_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = soniox.accept().await {
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.expect("ws handshake");
+                let Some(Ok(Message::Text(cfg))) = ws.next().await else { return };
+                assert!(cfg.contains("temp:tri-"), "expected temp key, got {cfg}");
+                let target = if cfg.contains("\"target_language\":\"en\"") {
+                    ("en", "Hello everyone.")
+                } else if cfg.contains("\"target_language\":\"zh\"") {
+                    ("zh", "大家好。")
+                } else {
+                    ("th", "สวัสดีทุกคน")
+                };
+                let tokens = if target.0 == "th" {
+                    json!([
+                        {"text": "สวัสดีทุกคน", "start_ms": 100, "end_ms": 700,
+                         "is_final": true, "language": "th", "speaker": "1"},
+                        {"text": "<end>", "is_final": true}
+                    ])
+                } else {
+                    json!([
+                        {"text": "สวัสดีทุกคน", "start_ms": 100, "end_ms": 700,
+                         "is_final": true, "language": "th", "speaker": "1"},
+                        {"text": target.1, "is_final": true, "language": target.0,
+                         "source_language": "th", "speaker": "1",
+                         "translation_status": "translation"},
+                        {"text": "<end>", "is_final": true}
+                    ])
+                };
+                let _ = ws
+                    .send(Message::text(
+                        json!({ "tokens": tokens, "total_audio_proc_ms": 700 }).to_string(),
+                    ))
+                    .await;
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(&msg, Message::Text(t) if t.is_empty()) {
+                        let _ = ws
+                            .send(Message::text(
+                                json!({"tokens": [], "finished": true}).to_string(),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let cfg = Config { realtime, ..config_on(dir.path(), &server.uri()) };
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.is_some()).await;
+
+    app.send(Command::Setup {
+        setup: Setup {
+            spoken: vec!["th".into(), "zh".into(), "en".into()],
+            shown: vec!["en".into(), "zh".into(), "th".into()],
+            ..Setup::default()
+        },
+    });
+    app.send(Command::Start);
+    let _rec_id = app.session(|s| s.is_some()).await.expect("session").id;
+    let frame =
+        app.frame(|f| f.columns.len() == 3 && f.columns.iter().all(|c| !c.lines.is_empty())).await;
+    assert_eq!(frame.columns[0].lines[0].text, "Hello everyone.");
+    assert_eq!(frame.columns[1].lines[0].text, "大家好。");
+    assert_eq!(frame.columns[2].lines[0].text, "สวัสดีทุกคน");
+
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let live_snap = live_calls.lock().expect("lock").clone();
+    assert_eq!(live_snap, vec![(None, 3, 3)]);
+    let settled_snap = settled_calls.lock().expect("lock").clone();
+    assert_eq!(settled_snap.len(), 1);
+    assert_eq!(settled_snap[0].0, "sess-tri-1");
+    ws_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pol_host_unsettled_session_persists_across_failed_stop_and_recovers_on_next_boot() {
+    let _store = STORE.lock().await;
+    store(true);
+    let server = MockServer::start().await;
+    let origin = server.uri();
+    let reserved = Arc::new(Mutex::new(false));
+    let fail_settle = Arc::new(Mutex::new(true));
+    let settled_calls = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+
+    {
+        let origin = origin.clone();
+        let reserved = reserved.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/quota"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let left = if *reserved.lock().expect("lock") { 0 } else { 720_000 };
+                drisl_reply(Value::Map(quota_fields(left)))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        let reserved = reserved.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/live"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let mut res_guard = reserved.lock().expect("lock");
+                if *res_guard {
+                    let body = Value::Map(BTreeMap::from([
+                        ("err".into(), Value::Str("quota".into())),
+                        ("text".into(), Value::Str("out of quota".into())),
+                    ]));
+                    return ResponseTemplate::new(402)
+                        .insert_header("content-type", DRISL_CT)
+                        .set_body_bytes(body.encode());
+                }
+                *res_guard = true;
+                let mut out = quota_fields(0);
+                out.insert("session".into(), Value::Str("sess-recover-1".into()));
+                out.insert("keys".into(), Value::List(vec![Value::Str("temp:rec-1".into())]));
+                out.insert("sessionCapS".into(), Value::Int(10_800));
+                drisl_reply(Value::Map(out))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        let reserved = reserved.clone();
+        let fail_settle = fail_settle.clone();
+        let settled_calls = settled_calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/settle"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                if *fail_settle.lock().expect("lock") {
+                    return ResponseTemplate::new(503);
+                }
+                let Value::Map(args) = Value::decode(&req.body).expect("DRISL settle args") else {
+                    panic!("expected map");
+                };
+                let Some(Value::Str(sess)) = args.get("session") else { panic!("missing session") };
+                let Some(Value::Int(used)) = args.get("usedSeconds") else {
+                    panic!("missing usedSeconds");
+                };
+                *reserved.lock().expect("lock") = false;
+                settled_calls.lock().expect("lock").push((sess.clone(), *used));
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("left".into(), Value::Int(719_900)),
+                    ("alreadyClosed".into(), Value::Bool(false)),
+                ])))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let soniox = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ws port");
+    let realtime = format!("ws://{}", soniox.local_addr().expect("ws addr"));
+    let ws_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = soniox.accept().await {
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.expect("ws handshake");
+                let Some(Ok(Message::Text(_))) = ws.next().await else { return };
+                let tokens = json!([
+                    {"text": "Hello.", "start_ms": 100, "end_ms": 500,
+                     "is_final": true, "language": "en", "speaker": "1"},
+                    {"text": "<end>", "is_final": true}
+                ]);
+                let _ = ws
+                    .send(Message::text(
+                        json!({ "tokens": tokens, "total_audio_proc_ms": 500 }).to_string(),
+                    ))
+                    .await;
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(&msg, Message::Text(t) if t.is_empty()) {
+                        let _ = ws
+                            .send(Message::text(
+                                json!({"tokens": [], "finished": true}).to_string(),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let mut app1 =
+        App::with(Config { realtime: realtime.clone(), ..config_on(dir.path(), &server.uri()) });
+    app1.until(|s| s.left == Some(720_000)).await;
+    app1.send(Command::Setup {
+        setup: Setup { spoken: vec!["en".into()], shown: vec!["en".into()], ..Setup::default() },
+    });
+    app1.send(Command::Start);
+    app1.frame(|f| f.columns.first().is_some_and(|c| !c.lines.is_empty())).await;
+    app1.send(Command::Stop);
+    app1.session(|s| s.is_none()).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(settled_calls.lock().expect("lock").is_empty());
+    drop(app1);
+
+    *fail_settle.lock().expect("lock") = false;
+    let mut app2 = App::with(Config { realtime, ..config_on(dir.path(), &server.uri()) });
+    app2.until(|s| s.left == Some(719_900) || s.left == Some(720_000)).await;
+    app2.send(Command::Start);
+    app2.frame(|f| f.columns.first().is_some_and(|c| !c.lines.is_empty())).await;
+    app2.send(Command::Stop);
+    app2.session(|s| s.is_none()).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let settled = settled_calls.lock().expect("lock").clone();
+    assert!(
+        settled.iter().any(|(id, _)| id == "sess-recover-1"),
+        "expected persisted recovery settle for sess-recover-1, got {settled:?}"
+    );
+    ws_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pol_host_idle_prewarm_caches_keys_for_zero_wait_start() {
+    let _store = STORE.lock().await;
+    store(true);
+    let server = MockServer::start().await;
+    let origin = server.uri();
+    let live_calls = Arc::new(Mutex::new(0usize));
+
+    {
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/quota"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                drisl_reply(Value::Map(quota_fields(720_000)))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        let live_calls = live_calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/live"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                *live_calls.lock().expect("lock") += 1;
+                let mut out = quota_fields(540_000);
+                out.insert("session".into(), Value::Str("sess-warm-1".into()));
+                out.insert("keys".into(), Value::List(vec![Value::Str("temp:warm-1".into())]));
+                out.insert("sessionCapS".into(), Value::Int(4_800));
+                drisl_reply(Value::Map(out)).set_delay(Duration::from_millis(120))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/settle"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("left".into(), Value::Int(719_900)),
+                    ("alreadyClosed".into(), Value::Bool(false)),
+                ])))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let soniox = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ws port");
+    let realtime = format!("ws://{}", soniox.local_addr().expect("ws addr"));
+    let ws_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = soniox.accept().await {
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.expect("ws handshake");
+                let Some(Ok(Message::Text(cfg))) = ws.next().await else { return };
+                assert!(cfg.contains("temp:warm-1"), "expected prewarmed key, got {cfg}");
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(&msg, Message::Text(t) if t.is_empty()) {
+                        let _ = ws
+                            .send(Message::text(
+                                json!({"tokens": [], "finished": true}).to_string(),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let mut app = App::with(Config { realtime, ..config_on(dir.path(), &server.uri()) });
+    app.until(|s| s.left == Some(720_000)).await;
+
+    let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while *live_calls.lock().expect("lock") == 0 {
+        assert!(tokio::time::Instant::now() < warm_deadline, "idle warm_live did not fire");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    app.send(Command::Start);
+    app.session(|s| s.as_ref().is_some_and(|sess| sess.status.code() == "Recording")).await;
+
+    let opens = app.seen.of("lane.open");
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].text("code"), Some("ok"));
+    assert!(
+        opens[0].u64("keys_ms").unwrap_or(999) < 20,
+        "expected cached key lease in <20ms despite 120ms server delay, got {:?}",
+        opens[0]
+    );
+    assert_eq!(*live_calls.lock().expect("lock"), 1);
+
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    ws_task.abort();
+}

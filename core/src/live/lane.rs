@@ -518,6 +518,11 @@ async fn open<K: Keys>(mut lane: OwnedMutexGuard<Lane<K>>) -> Result<Conn<K>, En
             _ = stop_mode.wait_for(|m| *m == Mode::Stopped) => return Err(End::Done),
             sent = conn.send(Message::text(hello)) => sent?,
         }
+        if conn.lane.why == "start" {
+            conn.lane.why = "";
+            conn.lane.gauges.sent.because("");
+            conn.lane.say(Link::Live).await;
+        }
         Ok(conn)
     }
     .await;

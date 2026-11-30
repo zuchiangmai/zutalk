@@ -131,7 +131,13 @@ pub fn status(paused: bool, columns: &[Health], links: &[Link], quiet: &str) -> 
             .unwrap_or(quiet);
         return Status::AudioOnly { why: why.into() };
     }
-    if links.contains(&Link::Connecting) {
+    let lane_offset = columns.len().saturating_sub(links.len());
+    let waiting_connect =
+        columns.iter().enumerate().any(|(j, h)| {
+            !matches!(h, Health::Stalled { .. } | Health::Dead { .. })
+                && links.get(j.saturating_sub(lane_offset)) == Some(&Link::Connecting)
+        }) || links.get(columns.len()..).is_some_and(|extra| extra.contains(&Link::Connecting));
+    if waiting_connect {
         return Status::Connecting;
     }
     if columns.iter().any(|h| matches!(h, Health::Slow)) {
@@ -168,14 +174,19 @@ impl ColState {
     }
 
     fn take_lines(&mut self, lines: &[Line]) {
-        let start = lines.len().saturating_sub(KEEP_LINES);
-        for line in &lines[start..] {
-            let text = match line.translations.get(&self.language) {
-                Some(translated) => translated.clone(),
-                None => line.text.clone(),
-            };
-            self.said.push(Caption { speaker: line.speaker.clone(), text, units: Vec::new() });
-        }
+        let visible: Vec<Caption> = lines
+            .iter()
+            .filter_map(|line| {
+                let text = match line.translations.get(&self.language) {
+                    Some(translated) => translated.clone(),
+                    None if self.own || line.language == self.language => line.text.clone(),
+                    None => return None,
+                };
+                Some(Caption { speaker: line.speaker.clone(), text, units: Vec::new() })
+            })
+            .collect();
+        let start = visible.len().saturating_sub(KEEP_LINES);
+        self.said.extend(visible.into_iter().skip(start));
         if self.said.len() > KEEP_LINES {
             self.said.drain(..self.said.len() - KEEP_LINES);
         }

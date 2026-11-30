@@ -879,7 +879,14 @@ async fn a_refused_key_is_reported_to_the_keys_and_ends_the_lane() {
         let keys = lane.keys.clone();
         let (end, events) = lane.ended().await;
         assert_eq!(end, End::Fatal("key"));
-        assert_eq!(events, [link_event(Link::Connecting), link_event(Link::Stopped("key"))]);
+        assert_eq!(
+            events,
+            [
+                link_event(Link::Connecting),
+                link_event(Link::Live),
+                link_event(Link::Stopped("key"))
+            ]
+        );
         assert_eq!((keys.leased.load(SeqCst), keys.refused.load(SeqCst)), (1, 1));
     }
 }
@@ -962,7 +969,25 @@ async fn a_connection_that_never_carried_audio_ends_without_waiting() {
     assert_eq!(sent(&mut ws).await, Sent::Gone, "no end of stream is sent on it");
     let (end, events) = lane.ended().await;
     assert_eq!(end, End::Done);
-    assert_eq!(events, [link_event(Link::Connecting), link_event(Link::Stopped("done"))]);
+    assert_eq!(
+        events,
+        [link_event(Link::Connecting), link_event(Link::Live), link_event(Link::Stopped("done"))]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_open_emits_live_immediately_after_hello_before_first_audio_block() {
+    let stats = Stats::new();
+    let (dial, mut conns) = duplex_dial();
+    let mut lane =
+        start_with("ws://duplex.local", Stream::Transcribe, TestKeys::default(), dial, stats);
+    let (_ws, config) = duplex_accept(&mut conns).await;
+    assert_eq!(config["api_key"], "key-0");
+    assert_eq!(lane.event().await, link_event(Link::Connecting));
+    assert_eq!(lane.event().await, link_event(Link::Live));
+    lane.mode.send(Mode::Stopped).unwrap();
+    let (end, _) = lane.ended().await;
+    assert_eq!(end, End::Done);
 }
 
 #[tokio::test]

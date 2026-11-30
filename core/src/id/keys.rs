@@ -13,7 +13,7 @@ use reqwest::{
     Client, StatusCode,
     header::{AUTHORIZATION, CONTENT_TYPE},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -640,6 +640,9 @@ impl Ours {
             .is_some_and(|ct| ct.contains("drisl"));
         let bytes = reply.bytes().await.map_err(|_| ZuSvcErr::End(End::Retry("offline")))?;
         if status == StatusCode::NOT_FOUND && !is_drisl {
+            if backend.load(Relaxed) == BACKEND_ZU_SVC {
+                return Err(ZuSvcErr::End(End::Retry("server")));
+            }
             backend.store(BACKEND_LEGACY, Relaxed);
             return Ok(None);
         }
@@ -749,15 +752,53 @@ impl From {
     }
 }
 
+/// Store key holding an unsettled `zu-svc` live reservation across network blips or exits.
+const PENDING_LIVE_SETTLE: &str = "live.pending_settle";
+/// Freshness window in ms for pre-warmed or queued Soniox single-use keys (`expires_in_seconds` is
+/// 300 s on `@pol/svc-zutalk`; 240 s leaves a 60 s handshake margin).
+pub const LIVE_KEY_FRESH_MS: u64 = 240_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingLiveSettle {
+    did: String,
+    server: String,
+    session_id: String,
+    used_seconds: u64,
+}
+
+fn load_pending_settle(ours: &Ours) -> Option<PendingLiveSettle> {
+    let raw = get(PENDING_LIVE_SETTLE).ok().flatten()?;
+    let entry: PendingLiveSettle = serde_json::from_slice(&raw).ok()?;
+    (entry.did == ours.me.did && entry.server == ours.server).then_some(entry)
+}
+
+fn save_pending_settle(entry: Option<&PendingLiveSettle>) {
+    let bytes = entry.and_then(|item| serde_json::to_vec(item).ok());
+    let _ = set(PENDING_LIVE_SETTLE, bytes.as_deref()); // dropped: best-effort local settle recovery journal
+}
+
+struct QueuedLease {
+    lease: Lease,
+    minted_at: std::time::Instant,
+}
+
+impl QueuedLease {
+    fn is_fresh(&self) -> bool {
+        self.minted_at.elapsed() < Duration::from_millis(LIVE_KEY_FRESH_MS)
+    }
+}
+
 struct LiveSession {
     lanes: usize,
+    in_use: bool,
     session_id: Option<String>,
-    queued: Vec<Lease>,
+    queued: Vec<QueuedLease>,
+    retired: Vec<(String, u64)>,
 }
 
 impl Default for LiveSession {
     fn default() -> Self {
-        Self { lanes: 1, session_id: None, queued: Vec::new() }
+        Self { lanes: 1, in_use: false, session_id: None, queued: Vec::new(), retired: Vec::new() }
     }
 }
 
@@ -767,8 +808,9 @@ pub struct Chain {
     refused: Mutex<Vec<Service>>,
     issuer: Option<Ours>,
     backend: Arc<AtomicU8>,
+    live_gate: tokio::sync::Mutex<()>,
     live: Mutex<LiveSession>,
-    left: AtomicU64, // µ$ of granted quota, as the issuer last said; `MAX`: not heard yet
+    left: AtomicU64,
     quota: Mutex<Option<Quota>>,
 }
 
@@ -778,6 +820,7 @@ impl Chain {
             refused: Mutex::default(),
             issuer,
             backend: Arc::new(AtomicU8::new(BACKEND_UNKNOWN)),
+            live_gate: tokio::sync::Mutex::new(()),
             live: Mutex::new(LiveSession::default()),
             left: AtomicU64::new(u64::MAX),
             quota: Mutex::new(None),
@@ -793,38 +836,171 @@ impl Chain {
         self.backend.load(Relaxed) == BACKEND_ZU_SVC
     }
 
-    /// Prepares a fresh live-caption session with `lanes` concurrent WebSocket streams so the
-    /// first lease call mints all initial single-use keys in one batch.
+    /// Prepares a live-caption session with `lanes` concurrent WebSocket streams, reusing any
+    /// fresh pre-warmed session of matching lane count or retiring stale pre-warmed sessions.
     pub fn begin_live(&self, lanes: usize) {
+        let target = lanes.clamp(1, MAX_LIVE_LANES);
         let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.lanes = lanes.clamp(1, MAX_LIVE_LANES);
-        guard.session_id = None;
+        guard.queued.retain(QueuedLease::is_fresh);
+        if !guard.in_use
+            && guard.session_id.is_some()
+            && guard.lanes == target
+            && !guard.queued.is_empty()
+        {
+            guard.in_use = true;
+            return;
+        }
+        if let Some(old_id) = guard.session_id.take() {
+            guard.retired.push((old_id, 0));
+        }
+        guard.lanes = target;
+        guard.in_use = true;
         guard.queued.clear();
     }
 
-    /// Settles the active `zu-svc` live-caption session at `used_lane_seconds`, refunding unused
-    /// reserved time back to the resident's balance.
-    pub async fn settle_live(&self, used_lane_seconds: u64) {
-        let session_id = {
+    async fn settle_one(&self, issuer: &Ours, session_id: &str, used_lane_seconds: u64) -> bool {
+        let mut args = BTreeMap::new();
+        args.insert("session".into(), Value::Str(session_id.to_owned()));
+        args.insert("usedSeconds".into(), Value::Int(used_lane_seconds as i64));
+        match issuer.call_zu_svc_raw("settle", Value::Map(args), &self.backend).await {
+            Ok(Some(Value::Map(map))) => {
+                if let Some(left) = val_u64(&map, "left") {
+                    self.left.store(left, Relaxed);
+                }
+                true
+            }
+            Ok(_) | Err(ZuSvcErr::Gone) | Err(ZuSvcErr::End(End::Done | End::Fatal(_))) => true,
+            Err(ZuSvcErr::End(End::Retry(_))) => false,
+        }
+    }
+
+    async fn flush_pending_locked(&self, issuer: &Ours) {
+        let (retired, active_id) = {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            (std::mem::take(&mut guard.retired), guard.session_id.clone())
+        };
+        let mut unretired = Vec::new();
+        for (old_id, used) in retired {
+            if !self.settle_one(issuer, &old_id, used).await {
+                unretired.push((old_id, used));
+            }
+        }
+        if !unretired.is_empty() {
+            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.retired.extend(unretired);
+        }
+        if let Some(pending) = load_pending_settle(issuer)
+            && active_id.as_deref() != Some(pending.session_id.as_str())
+            && self.settle_one(issuer, &pending.session_id, pending.used_seconds).await
+        {
+            save_pending_settle(None);
+        }
+    }
+
+    /// Retries any persisted unsettled `zu-svc` live session from an earlier stop failure or exit.
+    pub async fn flush_pending_settle(&self) {
+        let Some(issuer) = self.issuer.as_ref() else {
+            return;
+        };
+        if self.backend.load(Relaxed) == BACKEND_LEGACY {
+            return;
+        }
+        let _gate = self.live_gate.lock().await;
+        self.flush_pending_locked(issuer).await;
+    }
+
+    /// Pre-fetches single-use Soniox keys for `lanes` streams while idle on a `zu-svc` city host
+    /// so clicking Record starts WebSocket handshakes with zero key-lease round-trip.
+    pub async fn warm_live(&self, lanes: usize) -> Result<(), End> {
+        if self.has_own(Service::Soniox) || !self.is_zu_svc() {
+            return Ok(());
+        }
+        let Some(issuer) = self.issuer.as_ref() else {
+            return Ok(());
+        };
+        let _gate = self.live_gate.lock().await;
+        self.flush_pending_locked(issuer).await;
+        let target = lanes.clamp(1, MAX_LIVE_LANES);
+        let stale = {
+            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.in_use {
+                return Ok(());
+            }
+            guard.queued.retain(QueuedLease::is_fresh);
+            if guard.session_id.is_some() && guard.lanes == target && guard.queued.len() >= target {
+                return Ok(());
+            }
             guard.queued.clear();
+            guard.lanes = target;
             guard.session_id.take()
         };
-        let (Some(id), Some(issuer)) = (session_id, self.issuer.as_ref()) else {
+        if let Some(old_id) = stale
+            && self.settle_one(issuer, &old_id, 0).await
+        {
+            save_pending_settle(None);
+        }
+        let mut args = BTreeMap::new();
+        args.insert("lanes".into(), Value::Int(target as i64));
+        args.insert("count".into(), Value::Int(target as i64));
+        let Some(val) = issuer.call_zu_svc("live", Value::Map(args), &self.backend).await? else {
+            return Ok(());
+        };
+        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, 0)?;
+        let discard = {
+            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.in_use && (guard.session_id.is_some() || guard.lanes != target) {
+                true
+            } else {
+                guard.lanes = target;
+                guard.session_id = Some(session_id.clone());
+                leases.reverse();
+                guard.queued = leases;
+                false
+            }
+        };
+        if discard && self.settle_one(issuer, &session_id, 0).await {
+            let has_active =
+                self.live.lock().unwrap_or_else(PoisonError::into_inner).session_id.is_some();
+            if !has_active {
+                save_pending_settle(None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles the active `zu-svc` live-caption session at `used_lane_seconds`, refunding unused
+    /// reserved time back to the resident's balance and persisting any retryable failure.
+    pub async fn settle_live(&self, used_lane_seconds: u64) {
+        let Some(issuer) = self.issuer.as_ref() else {
             return;
+        };
+        let _gate = self.live_gate.lock().await;
+        let session_id = {
+            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.in_use {
+                None
+            } else {
+                guard.in_use = false;
+                guard.queued.clear();
+                guard.session_id.take()
+            }
         };
         if self.backend.load(Relaxed) != BACKEND_ZU_SVC {
             return;
         }
-        let mut args = BTreeMap::new();
-        args.insert("session".into(), Value::Str(id));
-        args.insert("usedSeconds".into(), Value::Int(used_lane_seconds as i64));
-        if let Ok(Some(Value::Map(map))) =
-            issuer.call_zu_svc("settle", Value::Map(args), &self.backend).await
-            && let Some(left) = val_u64(&map, "left")
-        {
-            self.left.store(left, Relaxed);
+        if let Some(id) = session_id {
+            let pending = PendingLiveSettle {
+                did: issuer.me.did.clone(),
+                server: issuer.server.clone(),
+                session_id: id.clone(),
+                used_seconds: used_lane_seconds,
+            };
+            save_pending_settle(Some(&pending));
+            if self.settle_one(issuer, &id, used_lane_seconds).await {
+                save_pending_settle(None);
+            }
         }
+        self.flush_pending_locked(issuer).await;
     }
 
     /// The person set or cleared their own key: whatever was refused before is forgotten.
@@ -881,15 +1057,63 @@ impl Chain {
         Ok(())
     }
 
-    async fn lease_live_zu_svc(&self, issuer: &Ours) -> Result<Option<Lease>, End> {
-        {
-            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(next) = guard.queued.pop() {
-                return Ok(Some(next));
-            }
+    fn decode_live_reply(
+        &self,
+        issuer: &Ours,
+        val: &Value,
+        used_seconds: u64,
+    ) -> Result<(String, Vec<QueuedLease>), End> {
+        let Value::Map(map) = val else {
+            return Err(End::Retry("server"));
+        };
+        let session_id = val_str(map, "session").ok_or(End::Retry("server"))?.to_owned();
+        let cap_s = val_u64(map, "sessionCapS");
+        let session_cap = cap_s.map(|s| {
+            let cap_ms = s.saturating_mul(MS_PER_S);
+            Duration::from_millis(cap_ms)
+        });
+        let Some(Value::List(raw_keys)) = map.get("keys") else {
+            return Err(End::Retry("server"));
+        };
+        let minted_at = std::time::Instant::now();
+        let leases: Vec<QueuedLease> = raw_keys
+            .iter()
+            .filter_map(|item| match item {
+                Value::Str(k) if !k.is_empty() => Some(QueuedLease {
+                    lease: Lease { key: Secret::new(k.clone()), session_cap },
+                    minted_at,
+                }),
+                _ => None,
+            })
+            .collect();
+        if leases.is_empty() {
+            return Err(End::Retry("server"));
         }
+        if let Some((left, q)) = quota::parse_zu_svc(val) {
+            self.set_quota(left, q);
+        } else if let Some(left) = val_u64(map, "left") {
+            self.left.store(left, Relaxed);
+        }
+        let pending = PendingLiveSettle {
+            did: issuer.me.did.clone(),
+            server: issuer.server.clone(),
+            session_id: session_id.clone(),
+            used_seconds,
+        };
+        save_pending_settle(Some(&pending));
+        Ok((session_id, leases))
+    }
+
+    async fn lease_live_zu_svc(&self, issuer: &Ours) -> Result<Option<Lease>, End> {
+        let _gate = self.live_gate.lock().await;
+        self.flush_pending_locked(issuer).await;
         let (existing_session, lanes) = {
-            let guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.queued.retain(QueuedLease::is_fresh);
+            if let Some(next) = guard.queued.pop() {
+                guard.in_use = true;
+                return Ok(Some(next.lease));
+            }
             (guard.session_id.clone(), guard.lanes.max(1))
         };
         let mut args = BTreeMap::new();
@@ -918,38 +1142,11 @@ impl Chain {
         let Some(val) = reply else {
             return Ok(None);
         };
-        let Value::Map(ref map) = val else {
-            return Err(End::Retry("server"));
-        };
-        let session_id = val_str(map, "session").ok_or(End::Retry("server"))?.to_owned();
-        let cap_s = val_u64(map, "sessionCapS");
-        let session_cap = cap_s.map(|s| {
-            let cap_ms = s.saturating_mul(MS_PER_S);
-            Duration::from_millis(cap_ms)
-        });
-        let Some(Value::List(raw_keys)) = map.get("keys") else {
-            return Err(End::Retry("server"));
-        };
-        let mut leases: Vec<Lease> = raw_keys
-            .iter()
-            .filter_map(|item| match item {
-                Value::Str(k) if !k.is_empty() => {
-                    Some(Lease { key: Secret::new(k.clone()), session_cap })
-                }
-                _ => None,
-            })
-            .collect();
-        if leases.is_empty() {
-            return Err(End::Retry("server"));
-        }
-        if let Some((left, q)) = quota::parse_zu_svc(&val) {
-            self.set_quota(left, q);
-        } else if let Some(left) = val_u64(map, "left") {
-            self.left.store(left, Relaxed);
-        }
-        let first = leases.remove(0);
+        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, 0)?;
+        let first = leases.remove(0).lease;
         {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.in_use = true;
             guard.session_id = Some(session_id);
             leases.reverse();
             guard.queued.extend(leases);

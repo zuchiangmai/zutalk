@@ -78,13 +78,19 @@ fn a_line_shows_in_a_column_once_it_is_in_that_columns_language() {
     c.take(Event::Tail { stream: 0, tail: Vec::new() });
     let (frame, _) = c.frame().expect("frame after untranslated finished line");
     assert_eq!(frame.columns[0].lines.last().unwrap().text, "Untranslated");
-    assert_eq!(frame.columns[1].lines.last().unwrap().text, "Untranslated");
+    assert_eq!(frame.columns[1].lines.len(), 1);
+    assert_eq!(frame.columns[1].lines[0].text, "早上好");
 
     let single = strings(&["zh"]);
     let mut transcribe = Composer::new(&single, vec![Stream::Transcribe]);
     transcribe.take(Event::Tail { stream: 0, tail: vec![line("en", "Direct words", 500, &[])] });
     let (frame, _) = transcribe.frame().expect("transcribe frame");
     assert_eq!(frame.columns[0].tail.as_ref().map(|t| t.text.as_str()), Some("Direct words"));
+    transcribe.take(Event::Lines { stream: 0, lines: vec![line("en", "Direct words", 500, &[])] });
+    transcribe.take(Event::Tail { stream: 0, tail: Vec::new() });
+    let (frame, _) = transcribe.frame().expect("transcribe finished frame");
+    assert_eq!(frame.columns[0].lines.len(), 1);
+    assert_eq!(frame.columns[0].lines[0].text, "Direct words");
 }
 
 #[test]
@@ -339,9 +345,17 @@ fn the_status_line_says_what_most_needs_saying() {
         only("keys")
     );
 
-    // 4. Not all columns stalled/dead, and some lane is still Connecting -> Connecting.
     assert_eq!(status(false, &[HLive, Slow], &[LLive, Connecting], ""), Status::Connecting);
     assert_eq!(status(false, &[HLive], &[Connecting], ""), Status::Connecting);
+    assert_eq!(
+        status(false, &[HLive, stalled("connect")], &[LLive, Connecting], ""),
+        Status::Recording
+    );
+    assert_eq!(
+        status(false, &[HLive, HLive, stalled("connect"), HLive], &[LLive, Connecting, LLive], ""),
+        Status::Recording
+    );
+    assert_eq!(status(false, &[Slow, stalled("keys")], &[LLive, Connecting], ""), Status::Behind);
 
     // 5. No lane Connecting, and at least one column is Slow -> Behind.
     assert_eq!(status(false, &[Slow, HLive], &[LLive, LLive], ""), Status::Behind);

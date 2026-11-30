@@ -110,6 +110,7 @@ pub(super) fn spawn_quota_net(
     tree.spawn("net.quota", async move {
         info!("job.start", kind = "quota", job = seq, waited_ms = 0u64);
         let started = std::time::Instant::now();
+        chain.flush_pending_settle().await;
         let outcome = quota::fetch_with(&ours, chain.backend()).await;
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
@@ -662,7 +663,9 @@ impl WriteCtx {
     ) {
         match sealed {
             Ok(Some(about)) if about.length_ms == 0 => {
-                self.keys.settle_live(0).await;
+                if !on_write_task {
+                    self.keys.settle_live(0).await;
+                }
                 let tape_dir = self.tape();
                 let destroyed =
                     self.work_tree.blocking("tape.destroy", move || tape::destroy(&tape_dir)).await;
@@ -676,13 +679,24 @@ impl WriteCtx {
                 let _ = target; // dropped: zero-length recording is not refined
             }
             Ok(Some(about)) => {
-                let lanes = lane::plan(&about.shown).len().max(1) as u64;
-                let used_s = u64::from(about.length_ms).div_ceil(1_000).saturating_mul(lanes);
-                self.keys.settle_live(used_s).await;
+                if !on_write_task {
+                    let lanes = lane::plan(&about.shown).len().max(1) as u64;
+                    let used_s = u64::from(about.length_ms).div_ceil(1_000).saturating_mul(lanes);
+                    self.keys.settle_live(used_s).await;
+                }
                 let tape_dir = self.tape();
                 let audio = self
                     .work_tree
                     .blocking("tape.kept", move || tape::kept(&tape_dir))
+                    .await
+                    .unwrap_or(false);
+                let initial_shelf = self.shelf.clone();
+                let initial_id = self.id.clone();
+                let mut has_draft_lines = self
+                    .work_tree
+                    .blocking("takes.draft", move || {
+                        takes::read(&initial_shelf, &initial_id, 0).is_ok_and(|v| !v.is_empty())
+                    })
                     .await
                     .unwrap_or(false);
                 let sealed_target = self
@@ -693,16 +707,16 @@ impl WriteCtx {
                     self.started_by = target.shelf.by().to_owned();
                     self.shelf = target.shelf;
                     self.keys = target.keys;
+                    let adopted_shelf = self.shelf.clone();
+                    let adopted_id = self.id.clone();
+                    has_draft_lines = self
+                        .work_tree
+                        .blocking("takes.draft", move || {
+                            takes::read(&adopted_shelf, &adopted_id, 0).is_ok_and(|v| !v.is_empty())
+                        })
+                        .await
+                        .unwrap_or(has_draft_lines);
                 }
-                let read_shelf = self.shelf.clone();
-                let read_id = self.id.clone();
-                let has_draft_lines = self
-                    .work_tree
-                    .blocking("takes.draft", move || {
-                        takes::read(&read_shelf, &read_id, 0).is_ok_and(|v| !v.is_empty())
-                    })
-                    .await
-                    .unwrap_or(false);
                 let soniox_from = self.keys.from(Service::Soniox);
                 match write::owed_for(
                     about.take == 0,
@@ -734,7 +748,9 @@ impl WriteCtx {
                 }
             }
             Ok(None) => {
-                self.keys.settle_live(0).await;
+                if !on_write_task {
+                    self.keys.settle_live(0).await;
+                }
                 let target = self
                     .index_sync
                     .recording_sealed(self.id.clone(), self.started_by.clone())
@@ -742,7 +758,9 @@ impl WriteCtx {
                 let _ = target; // dropped: recording removed before seal
             }
             Err(_) => {
-                self.keys.settle_live(0).await;
+                if !on_write_task {
+                    self.keys.settle_live(0).await;
+                }
                 let target = self
                     .index_sync
                     .recording_sealed(self.id.clone(), self.started_by.clone())

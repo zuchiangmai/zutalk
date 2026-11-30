@@ -501,6 +501,7 @@ impl Part for FramePart {
                         Ok(()) => {
                             let mode = *self.mode.borrow_and_update();
                             self.composer.pause(mode == Mode::Paused);
+                            self.emit_frame().await;
                         }
                         Err(_) => mode_open = false,
                     }
@@ -510,6 +511,7 @@ impl Part for FramePart {
                         Ok(()) => {
                             let judged = self.health.borrow_and_update().clone();
                             self.composer.judged(judged);
+                            self.emit_frame().await;
                         }
                         Err(_) => health_open = false,
                     }
@@ -520,9 +522,13 @@ impl Part for FramePart {
                         return End::Done;
                     }
                     Some(event) => {
+                        let link_changed = matches!(event, lane::Event::Link { .. });
                         self.note_lag(&event).await;
                         self.forward_draft(&event).await;
                         self.composer.take(event);
+                        if link_changed {
+                            self.emit_frame().await;
+                        }
                     }
                 },
                 _ = frame_tick.tick(), if self.composer.dirty() => {
@@ -670,19 +676,41 @@ fn start_frame(tree: &Tree, shared: Arc<FrameShared>) -> Kept {
 
 /// Derives each caption column's health from `verdicts` using [`crate::live::frame::column_stream`],
 /// taking the worse of its lane's `Sent` and `Heard` verdicts (`P1-17`).
-fn column_health(streams: &[Stream], columns: usize, verdicts: &[Verdict]) -> Vec<Health> {
+fn column_health(
+    streams: &[Stream],
+    columns: usize,
+    verdicts: &[Verdict],
+    lanes: &[lane::Gauges],
+    paused: bool,
+) -> Vec<Health> {
     (0..columns)
         .map(|j| {
-            let lane = crate::live::frame::column_stream(streams, j).map_or(0, |(s, _)| s) as u8;
-            let sent = verdicts
+            let lane_idx = crate::live::frame::column_stream(streams, j).map_or(0, |(s, _)| s);
+            let lane = lane_idx as u8;
+            let judged_sent = verdicts
                 .iter()
                 .find(|v| v.stage == Stage::Sent(lane))
                 .map_or(&Health::Live, |v| &v.health);
+            let backoff_sent = (!paused)
+                .then(|| {
+                    lanes.get(lane_idx).and_then(|g| {
+                        let (_, why, ended) = g.sent.read();
+                        (ended.is_none()
+                            && !why.is_empty()
+                            && !matches!(why, "start" | "cap" | "reconnect" | "behind"))
+                        .then(|| Health::Stalled { why: why.to_owned() })
+                    })
+                })
+                .flatten();
+            let sent = match backoff_sent.as_ref() {
+                Some(stalled) => Health::worst(judged_sent, stalled),
+                None => judged_sent.clone(),
+            };
             let heard = verdicts
                 .iter()
                 .find(|v| v.stage == Stage::Heard(lane))
                 .map_or(&Health::Live, |v| &v.health);
-            Health::worst(sent, heard)
+            Health::worst(&sent, heard)
         })
         .collect()
 }
@@ -893,7 +921,13 @@ async fn watch_task(mut args: WatchArgs) {
                     args.water_reg.set(next.clone());
                 }
 
-                let cols = column_health(&args.streams, args.columns, &verdicts);
+                let cols = column_health(
+                    &args.streams,
+                    args.columns,
+                    &verdicts,
+                    &args.gauges.lanes,
+                    paused,
+                );
                 args.health_tx.send_if_modified(|current| {
                     if *current != cols {
                         *current = cols;
@@ -1014,7 +1048,6 @@ pub(crate) async fn run(mut start: Start) -> Done {
     let mut draft_done: Option<Kept> = None;
     let mut sealed: Result<Option<About>, &'static str> = Ok(None);
 
-    // Phase::Opening — write the recording's initial About record first on a blocking thread.
     let open_about = {
         let (shelf, id, about, started) =
             (start.shelf.clone(), start.id.clone(), start.about.clone(), start.about.started);
@@ -1032,7 +1065,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
         Err(code) => Err(code),
         Ok(()) => {
             about_written = true;
-            start.index_sync.recording_opened(start.id.clone()).await;
+            start.index_sync.begin_recording_opened(start.id.clone());
             (|| {
                 let key = keys::derive("tape", &start.id).map_err(end_code)?;
                 let (tape_tx, tape_rx) =

@@ -496,6 +496,37 @@ fn a_translation_is_set_for_its_reader() {
 }
 
 #[test]
+fn script_overridden_line_still_matches_translations_tagged_with_raw_provider_language() {
+    let mut lines = pair();
+    lines.push(
+        &[
+            said("大家好，今日倾下计。", "yue", "1", 100, 1_200),
+            Token {
+                is_final: false,
+                ..translated("Hello everyone, let's chat today.", "en", "yue", "1")
+            },
+        ],
+        Boundary::None,
+    );
+    let tail = only(lines.tail());
+    assert_eq!(tail.language, "zh");
+    assert_eq!(
+        tail.translations.get("en").map(String::as_str),
+        Some("Hello everyone, let's chat today.")
+    );
+
+    let settled = only(lines.push(
+        &[translated("Hello everyone, let's chat today.", "en", "yue", "1")],
+        Boundary::Provider,
+    ));
+    assert_eq!(settled.language, "zh");
+    assert_eq!(
+        settled.translations.get("en").map(String::as_str),
+        Some("Hello everyone, let's chat today.")
+    );
+}
+
+#[test]
 fn a_translation_with_no_line_to_belong_to_is_dropped() {
     let mut lines = pair();
     assert!(lines.push(&[translated("你好", "zh", "en", "")], Boundary::Provider).is_empty());

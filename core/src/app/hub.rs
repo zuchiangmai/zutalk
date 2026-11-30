@@ -465,6 +465,21 @@ impl Hub {
         self.migrate();
     }
 
+    fn maybe_warm_live(&self) {
+        if self.boot != Boot::Ready
+            || self.recording.is_some()
+            || self.state.me.is_none()
+            || self.state.left == Some(0)
+        {
+            return;
+        }
+        if let Ok(streams) =
+            lane::captions(false, &self.state.setup.shown, self.has_key(Service::Soniox))
+        {
+            self.work.warm_live_keys(streams.len());
+        }
+    }
+
     fn take(&mut self, msg: Msg) -> Result<(), &'static str> {
         match msg {
             Msg::Do(command) => self.command(command)?,
@@ -474,6 +489,7 @@ impl Hub {
                 self.state.setup = setup;
                 self.apply_signed(signed);
                 self.set_boot(BootEvent::Ready, "boot");
+                self.maybe_warm_live();
             }
             Msg::Devices(devices) => self.state.devices = devices,
             Msg::Ended(id) if self.under_way(&id) => {
@@ -526,6 +542,7 @@ impl Hub {
                     if notify {
                         self.said.say("quota.refreshed");
                     }
+                    self.maybe_warm_live();
                 }
             }
             Msg::QuotaFailed(c) => return Err(c),
@@ -675,6 +692,7 @@ impl Hub {
                     if let Some(survey) = out.survey {
                         self.apply_survey(survey);
                     }
+                    self.maybe_warm_live();
                 }
                 Err(c) => {
                     self.mark_dirty();
@@ -710,9 +728,9 @@ impl Hub {
                 }
                 setup.caption = setup.caption.normalized();
                 setup.topics = topic::normalize_selected_topics(setup.topics);
-                // Apply immediately in memory so the next Start uses it; desk persists it.
                 self.state.setup = setup.clone();
                 self.work.save_setup(setup)?;
+                self.maybe_warm_live();
             }
             // A line is corrected on the record, not on a draft about to be replaced.
             Command::Change { id, change: Change::Line { .. } } if self.busy(&id) => {
@@ -758,12 +776,16 @@ impl Hub {
                     let host_gen = self.bump_host_gen();
                     self.work.host_make(host_gen)?;
                     self.set_host(HostStepEvent::Arm { event, captions: true }, "arm");
+                    self.maybe_warm_live();
                 } else if had_room && !captions {
                     let stop_gen = self.bump_host_gen();
                     let _ = self.work.host_stop_room(stop_gen); // dropped: room teardown runs asynchronously while staying armed without captions
                     self.set_host(HostStepEvent::Arm { event, captions: false }, "captions.off");
                 } else {
                     self.set_host(HostStepEvent::Arm { event, captions }, "arm");
+                    if captions {
+                        self.maybe_warm_live();
+                    }
                 }
             }
             Command::HostCancel => {

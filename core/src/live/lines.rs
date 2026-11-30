@@ -48,11 +48,17 @@ pub struct Line {
 }
 
 #[derive(Debug, Clone, Default)]
+struct OpenLine {
+    line: Line,
+    raw_language: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Assembler {
     spoken: Vec<String>,
-    lines: Vec<Line>,    // since the last boundary, spelled as the service sent them
-    guesses: Vec<Token>, // of the latest response
-    cursor: usize,       // the line translations have reached: they come in line order
+    lines: Vec<OpenLine>,
+    guesses: Vec<Token>,
+    cursor: usize,
     /// The Latin words the last line took in since its own script last spoke: the byte
     /// they start at, when they started, and when the line ended before them.
     run: Option<(usize, u32, u32)>,
@@ -94,93 +100,92 @@ impl Assembler {
         let kept = |t: &&Token| at == Boundary::Seam || t.into.is_some();
         std::mem::take(&mut self.guesses).iter().filter(kept).for_each(|t| self.take(t));
         (self.cursor, self.run) = (0, None);
-        let lines = std::mem::take(&mut self.lines).into_iter().map(|mut line| {
+        let lines = std::mem::take(&mut self.lines).into_iter().map(|open| {
+            let mut line = open.line;
             if line.language.is_empty() {
                 line.language = "und".into();
             }
-            // Set after joining: a letter split across two tokens can then compose.
             let said = profile(&line.language);
             line.text = said.normalize(&line.text).trim().to_string();
-            // A line that turned into the language of its translation has none in it.
             line.translations.retain(|into, text| {
                 *text = profile(into).polish(text, said).trim().to_string();
                 *into != line.language && !text.is_empty()
             });
             line
         });
-        // The word separator is a token of its own: alone, it is not a line.
         lines.filter(|line| !line.text.is_empty()).collect()
     }
 
     fn take(&mut self, t: &Token) {
         let Some(into) = &t.into else { return self.speak(t) };
-        // A translation carries no times, but translations come in the order of their
-        // lines: it goes to the first line it can belong to, from the last one served on.
-        let fits = |l: &Line| {
-            l.language != *into && same(&l.speaker, &t.speaker) && same(&l.language, &t.language)
+        let fits = |open: &OpenLine| {
+            let l = &open.line;
+            l.language != *into
+                && same(&l.speaker, &t.speaker)
+                && (same(&l.language, &t.language)
+                    || (!open.raw_language.is_empty() && same(&open.raw_language, &t.language)))
         };
         let n = self.lines.len();
         if let Some(i) = (self.cursor..n).chain(0..self.cursor).find(|&i| fits(&self.lines[i])) {
             self.cursor = i;
-            *self.lines[i].translations.entry(into.clone()).or_default() += &t.text;
+            *self.lines[i].line.translations.entry(into.clone()).or_default() += &t.text;
         }
     }
 
     /// A word joins the last line, or opens the next when the voice or the language changed.
     fn speak(&mut self, t: &Token) {
-        // Letters only one spoken language is written in name it, whatever the label. A
-        // token with no letters (a number, punctuation) names none and takes its line's.
         let unique = lang::written_in(&t.text, &self.spoken);
         let lettered = t.text.chars().any(char::is_alphabetic);
         let mut language = unique.unwrap_or(if lettered { &t.language } else { "" });
+        let mut raw_candidate = lettered && !t.language.is_empty();
+        let mut replace_raw = false;
         let mut next = Line { t0: t.start_ms, t1: t.start_ms, ..Line::default() };
         let mut turn = true;
-        if let Some(line) = self.lines.last_mut() {
+        if let Some(open) = self.lines.last_mut() {
+            let line = &mut open.line;
             let pause = t.start_ms.saturating_sub(line.t1);
             let (voice, paused) = (!same(&line.speaker, &t.speaker), pause >= TURN_PAUSE_MS);
-            // No space after a Latin letter: the rest of that word ("Hotsp" + "ot"). It is
-            // not a word more, and names no language whatever its label.
             let word = latin(t.text.chars().next()) && latin(line.text.chars().next_back());
             let word = word && !(voice && paused);
-            language = if word { "" } else { language };
-            // Another language in the same voice with no real pause may not be a turn.
+            if word {
+                language = "";
+                raw_candidate = false;
+            }
             let tongue = !same(&line.language, language);
             let soon = tongue && !voice && pause < EMBED_PAUSE_MS;
             let words = |text: &str| text.split_whitespace().count();
-            // A Latin word or two inside a sentence in another script is part of it.
             let embedded = soon
                 && latin(t.text.chars())
                 && !profile(&line.language).scripts.contains(&Script::Latin)
                 && self.run.is_none_or(|(at, ..)| words(&line.text[at..]) < EMBED_MAX);
-            // A sentence in another script may open with a Latin word or two. "Of course."
-            // and a pause was a sentence; a misheard "Shots." that ran straight on was not.
             let head = line.text.trim_end();
             let opens = soon
                 && unique.is_some()
                 && latin(head.chars())
                 && words(head) <= EMBED_MAX
                 && !(paused && head.ends_with(['.', '?', '!']));
+            replace_raw = opens;
             turn = if tongue { !embedded && !opens } else { voice && paused };
             if turn
                 && soon
                 && latin(t.text.chars())
                 && let Some((at, start, end)) = self.run
             {
-                // One Latin word more: the language changed, and the words before it began
-                // the new sentence ("…4 ทุ่ม If you" / "are joining…").
                 (next.text, next.t0, line.t1) = (line.text.split_off(at), start, end);
             } else if embedded {
                 self.run.get_or_insert((line.text.len(), t.start_ms, line.t1));
-                language = ""; // it takes the line's language, not its own
+                language = "";
+                raw_candidate = false;
             } else if !tongue && !word {
                 self.run = None;
             }
         }
         if turn {
-            self.lines.push(next);
+            self.lines.push(OpenLine { line: next, raw_language: String::new() });
             self.run = None;
         }
-        let Some(line) = self.lines.last_mut() else { return };
+        let Some(open) = self.lines.last_mut() else { return };
+        let line = &mut open.line;
         line.text += &t.text;
         (line.t0, line.t1) = (line.t0.min(t.start_ms), line.t1.max(t.end_ms));
         line.incomplete |= !t.is_final;
@@ -189,6 +194,9 @@ impl Assembler {
         }
         if !language.is_empty() {
             line.language = language.to_string();
+        }
+        if raw_candidate && (open.raw_language.is_empty() || replace_raw) {
+            open.raw_language.clone_from(&t.language);
         }
     }
 }
