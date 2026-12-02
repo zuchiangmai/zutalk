@@ -342,7 +342,12 @@ export function CaptionsWindowView({
   const handleRootMouseDown = (e: MouseEvent<HTMLDivElement>) => {
     if (isPresentation || style.click_through || e.button !== 0) return;
     const target = e.target;
-    if (target instanceof Element && target.closest(DRAG_EXCLUDE_SELECTOR)) return;
+    if (
+      target instanceof Element &&
+      (target.hasAttribute('data-tauri-drag-region') || target.closest(DRAG_EXCLUDE_SELECTOR))
+    ) {
+      return;
+    }
     onStartDrag?.();
   };
 

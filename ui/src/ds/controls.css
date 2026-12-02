@@ -1475,7 +1475,7 @@
   animation: zt-rise 0.42s var(--e-spring) backwards;
 }
 .dialog.wide {
-  max-width: 520px;
+  max-width: 548px;
 }
 .dialog-t {
   margin: 0;

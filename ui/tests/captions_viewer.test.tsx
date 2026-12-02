@@ -609,6 +609,9 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     fireEvent.mouseDown(container.querySelector('.caps')!, { button: 0 });
     expect(onStartDrag).toHaveBeenCalledTimes(2);
 
+    fireEvent.mouseDown(container.querySelector('.cap-canvas')!, { button: 0 });
+    expect(onStartDrag).toHaveBeenCalledTimes(2);
+
     fireEvent.mouseDown(screen.getByRole('button', { name: 'Pause' }), { button: 0 });
     expect(onStartDrag).toHaveBeenCalledTimes(2);
 

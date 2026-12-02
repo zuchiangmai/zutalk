@@ -69,7 +69,11 @@ wrong change; stop and ask the owner.
 - **Audio never leaves the device** except through `tape::Pass`. Do not add another way to read it.
 - **Privacy.** No person's name, handle or email in code, comments, test data, docs or commits.
   Secrets never appear in `Debug`, logs or any file but the one secrets file.
-- Comments in English, short, about why. Docs under `docs/` in Simplified Chinese.
+- **Zero implementation comments.** Inline `//` and `/* */` comments are forbidden in new code
+  (`scripts/build/comments-exempt.json` ratchets legacy files monotonically downward). Express
+  intent in types and names; use English `///` / `//!` item/module doc-comments in Rust and
+  exported `/** */` JSDoc in TypeScript for public contracts (plus `// dropped: <why>` or
+  `// before the log: <why>` where mandated). Docs under `docs/` in Simplified Chinese.
 - Format with the repository's `rustfmt.toml`; `cargo clippy --all-targets -- -D warnings` is clean.
 - **No unbounded queue.** Every channel has a capacity and says what happens when it is full
   (drop, coalesce, or end with a code). `unbounded_channel` is not used.

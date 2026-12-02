@@ -152,6 +152,26 @@ pub enum MacCollectionMode {
     AllSpacesPinned,
 }
 
+#[cfg(target_os = "macos")]
+impl MacCollectionMode {
+    /// Complete `NSWindowCollectionBehavior` mask written atomically to `NSWindow`, never bitwise-ORed
+    /// onto prior state so `CanJoinAllSpaces` and `MoveToActiveSpace` cannot coexist.
+    pub fn collection_behavior(self) -> objc2_app_kit::NSWindowCollectionBehavior {
+        use objc2_app_kit::NSWindowCollectionBehavior;
+        match self {
+            Self::ActiveSpaceAuxiliary => {
+                NSWindowCollectionBehavior::MoveToActiveSpace
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+            }
+            Self::AllSpacesPinned => {
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle
+            }
+        }
+    }
+}
+
 /// Pure macOS AppKit window policy (`CLAUDE.md` Principle 4: rules are values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacCaptionPolicy {
@@ -418,7 +438,6 @@ fn apply_macos_caption_policy_on_main(
 ) {
     use objc2_app_kit::{
         NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSStatusWindowLevel, NSWindow,
-        NSWindowCollectionBehavior,
     };
 
     let Ok(raw) = window.ns_window() else {
@@ -438,19 +457,8 @@ fn apply_macos_caption_policy_on_main(
         MacWindowLevel::Floating => NSFloatingWindowLevel,
         MacWindowLevel::Status => NSStatusWindowLevel,
     };
-    let collection = match policy.collection {
-        MacCollectionMode::ActiveSpaceAuxiliary => {
-            NSWindowCollectionBehavior::MoveToActiveSpace
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-        }
-        MacCollectionMode::AllSpacesPinned => {
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::IgnoresCycle
-        }
-    };
     ns_win.setLevel(level);
-    ns_win.setCollectionBehavior(collection);
+    ns_win.setCollectionBehavior(policy.collection.collection_behavior());
     if policy.maximize_to_visible_frame
         && let Some(screen) = ns_win.screen().or_else(|| {
             // SAFETY: called strictly on the macOS main thread.
@@ -578,11 +586,17 @@ pub fn apply_captions(app: &AppHandle, ops: &[CaptionWindowOp]) -> CaptionWindow
                     win.set_position(tauri::PhysicalPosition::new(x, y))
                 }
                 CaptionWindowOp::SetAlwaysOnTop(top) => {
-                    let top_res = win.set_always_on_top(top);
-                    let _ = win.set_visible_on_all_workspaces(top); // dropped: best-effort cross-space pin alongside AppKit policy
                     #[cfg(target_os = "macos")]
-                    apply_macos_caption_policy_on_main(&win, top, false);
-                    top_res
+                    {
+                        apply_macos_caption_policy_on_main(&win, top, false);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let top_res = win.set_always_on_top(top);
+                        let _ = win.set_visible_on_all_workspaces(top); // dropped: best-effort cross-space pin on non-macOS window managers
+                        top_res
+                    }
                 }
                 CaptionWindowOp::SetIgnoreCursorEvents(pass) => win.set_ignore_cursor_events(pass),
                 CaptionWindowOp::Show => {

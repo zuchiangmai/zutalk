@@ -1,15 +1,15 @@
 {
   "id": "zuzalu",
   "name": "Zuzalu",
-  "domain": "Zuzalu, Pop-up Cities, Vitalik Buterin & Ethereum Ecosystem / 快闪城市、以太坊与去中心化社区",
+  "domain": "Zuzalu, Pop-up Cities, Vitalik Buterin & Ethereum Ecosystem / 快闪城市、以太坊与公共物品治理",
   "facts": [
     {
       "key": "origin",
-      "value": "Zuzalu 始于 2023 年黑山 Luštica Bay 由 Vitalik Buterin 发起的 200 人两个月共居实验，衍生出全球快闪城市与常驻社区网络"
+      "value": "Zuzalu 始于 2023 年黑山 Luštica Bay 由 Vitalik Buterin 发起的为期两个月跨学科共居实验，推动了全球快闪城市（Pop-up Cities）与去中心化公共基础设施实践"
     },
     {
-      "key": "hubs_and_events",
-      "value": "Zuzalu, ZuConnect, Zuzalu Chiangmai, 4Seas (四海社区), ETHChiangmai, Edge City, Edge Lanna, Edge Esmeralda, Vitalia, ShanHaiWoo (山海坞), Zuitzerland, Devcon, Devconnect"
+      "key": "events",
+      "value": "Zuzalu, ZuConnect, Edge City, Edge Esmeralda, Vitalia, Zuitzerland, ZuVillage, Devcon, Devconnect, ETHGlobal"
     },
     {
       "key": "vitalik_themes",
@@ -17,22 +17,18 @@
     },
     {
       "key": "ethereum_roadmap",
-      "value": "Proof of Stake, The Merge, Surge/Scourge/Verge/Purge/Splurge, Layer 2 Rollups, EIP-4844 Blobs & Danksharding, ERC-4337 & EIP-7702 Account Abstraction, Social Recovery, Single-Slot Finality"
+      "value": "Proof of Stake, The Merge, Surge/Scourge/Verge/Purge/Splurge, Layer 2 Rollups, EIP-4844 Blobs & Danksharding, PeerDAS, ERC-4337 & EIP-7702 Account Abstraction, Verkle Trees, Single-Slot Finality"
     },
     {
       "key": "zk_and_privacy",
-      "value": "Zero-Knowledge Proofs (zk-SNARK, zk-STARK), Zupass, Proof-Carrying Data (PCD), Semaphore, MACI, ZuPoll, TLSNotary, zkEmail, Anon Aadhaar, FHE, MPC, TEE, 0xPARC, PSE"
-    },
-    {
-      "key": "local_stack",
-      "value": "Zu 签名记录协议, did:zu 去中心化身份, Pol 城邦平台 (zuchiangmai.com), ZuTalk 实时多语字幕与加密录音, Ink (zuzalu.ink), Social Layer, Local-First 本地优先架构"
+      "value": "Zero-Knowledge Proofs (zk-SNARK, zk-STARK, zkEVM), Zupass, Proof-Carrying Data (PCD), Semaphore, MACI, ZuPoll, TLSNotary, zkEmail, Anon Aadhaar, FHE, MPC, TEE, 0xPARC, PSE"
     },
     {
       "key": "instructions",
-      "value": "Keep proper nouns exact: Zuzalu (never Suzalu), Vitalik Buterin, Ethereum, Devcon (never Depcon), Zupass, ZuConnect, d/acc, 4Seas, ETHChiangmai, RetroPGF, MACI"
+      "value": "Keep proper nouns exact: Zuzalu (never Suzalu), Vitalik Buterin, Ethereum, Devcon (never Depcon), Zupass, ZuConnect, d/acc, RetroPGF, MACI, EIP-4844, ERC-4337, EIP-7702"
     }
   ],
-  "background": "本知识库围绕 Zuzalu 运动、快闪城市与常驻社区生态、Vitalik Buterin 的技术与社会治理思想，以及 Ethereum（以太坊）协议、零知识密码学与本地优先（Local-First）公共基础设施展开。\n\n1. Zuzalu 与快闪城市（Pop-up Cities）网络：2023 年春由 Vitalik Buterin 与社区协作者在黑山（Montenegro）Luštica Bay 发起首届为期两个月的共居共创实验，汇聚以太坊研究者、零知识密码学团队（0xPARC、PSE）、长寿生物科技学者、公共物品治理与 AI 安全研究者，随后在伊斯坦布尔举办 ZuConnect，并生长出清迈常驻节点 4Seas / Zuzalu Chiangmai、ETHChiangmai、Edge City（Edge Lanna、Edge Esmeralda）、Vitalia、ShanHaiWoo（山海坞）、Zuitzerland、ZuVillage 等跨地域社区，探索网络国家（Network State）、世界在地主义与高信任线下共居。\n2. Vitalik Buterin 的核心理念与公共物品治理：强调密码朋克（Cypherpunk）精神回归、可信中立（Credible Neutrality）、去信任化与走开测试（Walkaway Test）、庇护所技术（Sanctuary Tech）；提出 d/acc（Defensive / Decentralized / Democratic Differential Acceleration，防御性与去中心化差异化加速主义，区别于盲目的 e/acc），倡导信息防务、生物安全、物理韧性与开放协作技术；治理与经济机制涵盖与 Glen Weyl、Audrey Tang（唐凤）共同推动的多元性（Plurality）、二次方投票（Quadratic Voting）与二次方资助（Quadratic Funding / Gitcoin）、追溯性公共物品资助（RetroPGF）、Deep Funding、哈伯格税（Harberger Tax）、预测市场治理（Futarchy）、去中心化社会（DeSoc）与灵魂绑定代币（SBT），以及克服摩洛克（Moloch）协调失灵。\n3. 以太坊技术路线与隐私密码学栈：涵盖以太坊基金会（EF）、Devcon / Devconnect、权益证明（PoS）与合并（The Merge），以及 The Surge（Layer 2 Rollup 扩容、EIP-4844 Blobs 与 Danksharding）、The Scourge（MEV 与提议者-构建者分离 PBS）、The Verge（Verkle Trees 与无状态验证）、The Purge、The Splurge；账户抽象（ERC-4337 / EIP-7702）、通行密钥（Passkeys）与社交恢复钱包；隐私与可验证凭证涵盖零知识证明（ZKP：zk-SNARK / zk-STARK）、Zupass、携带证明的数据（PCD）、Semaphore、抗合谋投票 MACI / ZuPoll、TLSNotary、zkEmail、人格证明（Proof of Personhood）、全同态加密（FHE）与多方安全计算（MPC），以及清迈城邦实践的 Zu 协议、did:zu 身份、Pol、ZuTalk 与 Ink 本地优先体系。",
+  "background": "本知识库围绕 Zuzalu 快闪城市生态、Vitalik Buterin 公开发表的技术与治理理念，以及 Ethereum（以太坊）核心协议路线图、零知识密码学与本地优先（Local-First）公共基础设施展开。\n\n1. Zuzalu 与快闪城市（Pop-up Cities）：2023 年春由 Vitalik Buterin 在黑山（Montenegro）Luštica Bay 发起首届为期两个月的跨学科共居实验，汇聚以太坊协议与零知识密码学研究者（0xPARC、PSE）、长寿生物科技、公共物品治理与 AI 安全讨论；同年秋于伊斯坦布尔举办 ZuConnect，并启发 Edge City、Vitalia、Zuitzerland、ZuVillage 等全球快闪城市与常驻社区实验。\n2. Vitalik Buterin 的公开理念与公共物品治理：倡导回归密码朋克（Cypherpunk）原则、可信中立（Credible Neutrality）、去信任化、走开测试（Walkaway Test）与庇护所技术（Sanctuary Tech）；提出 d/acc（Defensive / Decentralized / Democratic Differential Acceleration，防御性与去中心化差异化加速主义，区别于 e/acc），聚焦信息防务、生物安全、物理韧性与开放协作工具；治理机制涵盖多元性（Plurality）、二次方投票（Quadratic Voting）、二次方资助（Quadratic Funding / Gitcoin）、追溯性公共物品资助（RetroPGF）、Deep Funding、哈伯格税（Harberger Tax）、预测市场治理（Futarchy）、去中心化社会（DeSoc）与灵魂绑定代币（SBT），以应对摩洛克（Moloch）协调失灵。\n3. 以太坊协议路线图与隐私密码学栈：涵盖以太坊基金会（Ethereum Foundation）、Devcon / Devconnect / ETHGlobal、信标链权益证明（PoS）与合并（The Merge），以及 Surge（Layer 2 Rollup 扩容、EIP-4844 Blobs、PeerDAS 与 Danksharding）、Scourge（MEV 与提议者-构建者分离 PBS、包含列表）、Verge（Verkle Trees、无状态验证与轻客户端）、Purge、Splurge 与单槽最终性（Single-Slot Finality）；账户抽象（ERC-4337 / EIP-7702）、通行密钥（Passkeys）与社交恢复（Social Recovery）；隐私与可验证凭证涵盖零知识证明（zk-SNARK / zk-STARK / zkEVM / zkVM）、Zupass、携带证明的数据（PCD / POD）、Semaphore、抗合谋投票 MACI / ZuPoll、TLSNotary、zkEmail、人格证明（Proof of Personhood）、全同态加密（FHE）、多方安全计算（MPC）与可信执行环境（TEE）。",
   "terms": [
     {
       "said": "Zuzalu",
@@ -40,26 +36,6 @@
     },
     {
       "said": "ZuConnect",
-      "written": {}
-    },
-    {
-      "said": "Zuzalu Chiangmai",
-      "written": {
-        "zh": "Zuzalu清迈"
-      }
-    },
-    {
-      "said": "4Seas",
-      "written": {
-        "zh": "四海社区"
-      }
-    },
-    {
-      "said": "4Seas Nimman",
-      "written": {}
-    },
-    {
-      "said": "ETHChiangmai",
       "written": {}
     },
     {
@@ -101,10 +77,6 @@
       "written": {}
     },
     {
-      "said": "Edge Lanna",
-      "written": {}
-    },
-    {
       "said": "Edge Esmeralda",
       "written": {}
     },
@@ -121,91 +93,11 @@
       "written": {}
     },
     {
-      "said": "ShanHaiWoo",
-      "written": {
-        "zh": "山海坞"
-      }
-    },
-    {
-      "said": "ZuGarden",
-      "written": {}
-    },
-    {
-      "said": "ZuBerlin",
-      "written": {}
-    },
-    {
-      "said": "ZuAfrique",
-      "written": {}
-    },
-    {
-      "said": "Aleph",
-      "written": {}
-    },
-    {
-      "said": "Cabin",
-      "written": {}
-    },
-    {
-      "said": "Urbe",
-      "written": {}
-    },
-    {
-      "said": "Questions That Matter",
-      "written": {}
-    },
-    {
-      "said": "Social Layer",
-      "written": {}
-    },
-    {
       "said": "Vitalik Buterin",
       "written": {}
     },
     {
       "said": "Vitalik",
-      "written": {}
-    },
-    {
-      "said": "Balaji Srinivasan",
-      "written": {}
-    },
-    {
-      "said": "Glen Weyl",
-      "written": {}
-    },
-    {
-      "said": "Audrey Tang",
-      "written": {
-        "zh": "唐凤"
-      }
-    },
-    {
-      "said": "Juan Benet",
-      "written": {}
-    },
-    {
-      "said": "Aya Miyaguchi",
-      "written": {}
-    },
-    {
-      "said": "Danny Ryan",
-      "written": {}
-    },
-    {
-      "said": "Justin Drake",
-      "written": {}
-    },
-    {
-      "said": "Dankrad Feist",
-      "written": {}
-    },
-    {
-      "said": "Barry Whitehat",
-      "written": {}
-    },
-    {
-      "said": "Gubsheep",
       "written": {}
     },
     {
@@ -364,7 +256,9 @@
     },
     {
       "said": "Walkaway test",
-      "written": {}
+      "written": {
+        "zh": "走开测试"
+      }
     },
     {
       "said": "Cypherpunk",
@@ -386,6 +280,16 @@
     },
     {
       "said": "ETH",
+      "written": {}
+    },
+    {
+      "said": "Ether",
+      "written": {
+        "zh": "以太币"
+      }
+    },
+    {
+      "said": "Gwei",
       "written": {}
     },
     {
@@ -417,6 +321,10 @@
       "written": {}
     },
     {
+      "said": "Vyper",
+      "written": {}
+    },
+    {
       "said": "EIP",
       "written": {}
     },
@@ -428,6 +336,24 @@
       "said": "Smart contract",
       "written": {
         "zh": "智能合约"
+      }
+    },
+    {
+      "said": "Beacon Chain",
+      "written": {
+        "zh": "信标链"
+      }
+    },
+    {
+      "said": "Validator",
+      "written": {
+        "zh": "验证者"
+      }
+    },
+    {
+      "said": "Slashing",
+      "written": {
+        "zh": "罚没"
       }
     },
     {
@@ -467,6 +393,14 @@
       "written": {}
     },
     {
+      "said": "Pectra",
+      "written": {}
+    },
+    {
+      "said": "Dencun",
+      "written": {}
+    },
+    {
       "said": "Layer 2",
       "written": {
         "zh": "二层网络"
@@ -478,13 +412,27 @@
     },
     {
       "said": "Optimistic Rollup",
-      "written": {}
+      "written": {
+        "zh": "乐观汇总"
+      }
     },
     {
       "said": "ZK-Rollup",
       "written": {
         "zh": "零知识汇总"
       }
+    },
+    {
+      "said": "Based Rollup",
+      "written": {}
+    },
+    {
+      "said": "Stage 1 Rollup",
+      "written": {}
+    },
+    {
+      "said": "Stage 2 Rollup",
+      "written": {}
     },
     {
       "said": "Arbitrum",
@@ -533,6 +481,20 @@
       "written": {}
     },
     {
+      "said": "PeerDAS",
+      "written": {}
+    },
+    {
+      "said": "Data Availability",
+      "written": {
+        "zh": "数据可用性"
+      }
+    },
+    {
+      "said": "EIP-1559",
+      "written": {}
+    },
+    {
       "said": "EIP-4844",
       "written": {}
     },
@@ -553,16 +515,34 @@
       }
     },
     {
+      "said": "Light client",
+      "written": {
+        "zh": "轻客户端"
+      }
+    },
+    {
       "said": "Single-slot finality",
       "written": {
         "zh": "单槽最终性"
       }
     },
     {
+      "said": "Rainbow staking",
+      "written": {}
+    },
+    {
       "said": "Account Abstraction",
       "written": {
         "zh": "账户抽象"
       }
+    },
+    {
+      "said": "ERC-20",
+      "written": {}
+    },
+    {
+      "said": "ERC-721",
+      "written": {}
     },
     {
       "said": "ERC-4337",
@@ -600,7 +580,9 @@
     },
     {
       "said": "Ethereum Name Service",
-      "written": {}
+      "written": {
+        "zh": "以太坊域名服务"
+      }
     },
     {
       "said": "MEV",
@@ -615,6 +597,12 @@
       }
     },
     {
+      "said": "Inclusion list",
+      "written": {
+        "zh": "包含列表"
+      }
+    },
+    {
       "said": "Restaking",
       "written": {
         "zh": "再质押"
@@ -623,6 +611,18 @@
     {
       "said": "EigenLayer",
       "written": {}
+    },
+    {
+      "said": "Cross-chain interoperability",
+      "written": {
+        "zh": "跨链互操作性"
+      }
+    },
+    {
+      "said": "Intents",
+      "written": {
+        "zh": "意图架构"
+      }
     },
     {
       "said": "Zero-knowledge proof",
@@ -645,6 +645,14 @@
       "written": {}
     },
     {
+      "said": "zkEVM",
+      "written": {}
+    },
+    {
+      "said": "zkVM",
+      "written": {}
+    },
+    {
       "said": "Circom",
       "written": {}
     },
@@ -657,7 +665,7 @@
       "written": {}
     },
     {
-      "said": "zkVM",
+      "said": "Plonky3",
       "written": {}
     },
     {
@@ -697,10 +705,6 @@
       "written": {}
     },
     {
-      "said": "FrogCrypto",
-      "written": {}
-    },
-    {
       "said": "TLSNotary",
       "written": {}
     },
@@ -717,10 +721,6 @@
       "written": {}
     },
     {
-      "said": "World ID",
-      "written": {}
-    },
-    {
       "said": "Proof of Personhood",
       "written": {
         "zh": "人格证明"
@@ -730,6 +730,12 @@
       "said": "Sybil resistance",
       "written": {
         "zh": "抗女巫攻击"
+      }
+    },
+    {
+      "said": "Stealth address",
+      "written": {
+        "zh": "隐身地址"
       }
     },
     {
@@ -781,12 +787,10 @@
       }
     },
     {
-      "said": "did:zu",
-      "written": {}
-    },
-    {
-      "said": "did:key",
-      "written": {}
+      "said": "Verifiable Credentials",
+      "written": {
+        "zh": "可验证凭证"
+      }
     },
     {
       "said": "Ed25519",
@@ -807,25 +811,7 @@
       "written": {}
     },
     {
-      "said": "Zu protocol",
-      "written": {
-        "zh": "Zu协议"
-      }
-    },
-    {
-      "said": "Pol",
-      "written": {}
-    },
-    {
       "said": "ZuTalk",
-      "written": {}
-    },
-    {
-      "said": "zuzalu.ink",
-      "written": {}
-    },
-    {
-      "said": "zuchiangmai.com",
       "written": {}
     }
   ],
@@ -849,10 +835,6 @@
     {
       "source": "Zoo connect",
       "target": "ZuConnect"
-    },
-    {
-      "source": "Four Seas",
-      "target": "4Seas"
     },
     {
       "source": "pop-up city",
@@ -927,6 +909,10 @@
       "target": "智能合约"
     },
     {
+      "source": "Beacon Chain",
+      "target": "信标链"
+    },
+    {
       "source": "Proof of Stake",
       "target": "权益证明 (PoS)"
     },
@@ -939,12 +925,24 @@
       "target": "二层网络 (L2)"
     },
     {
+      "source": "data availability",
+      "target": "数据可用性"
+    },
+    {
       "source": "Account Abstraction",
       "target": "账户抽象"
     },
     {
       "source": "social recovery",
       "target": "社交恢复"
+    },
+    {
+      "source": "light client",
+      "target": "轻客户端"
+    },
+    {
+      "source": "single-slot finality",
+      "target": "单槽最终性"
     },
     {
       "source": "zero-knowledge proof",
@@ -994,5 +992,5 @@
   "source_file": null,
   "suggested_terms": [],
   "pinned": false,
-  "updated_at": 1795931117363
+  "updated_at": 1795951898974
 }

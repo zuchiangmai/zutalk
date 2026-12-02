@@ -443,3 +443,122 @@ fn tracker_leaving_fullscreen_always_restores_always_on_top_even_when_unpinned_a
     // idempotent `[SetFullscreen(false), Hide]` even if `State.captions` was already `false`.
     assert_eq!(FORCE_HIDE_OPS, [CaptionWindowOp::SetFullscreen(false), CaptionWindowOp::Hide]);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_collection_behavior_never_combines_can_join_all_spaces_and_move_to_active_space() {
+    use objc2_app_kit::NSWindowCollectionBehavior;
+
+    fn assert_valid_space_bits(bits: NSWindowCollectionBehavior) {
+        let both = bits.contains(NSWindowCollectionBehavior::CanJoinAllSpaces)
+            && bits.contains(NSWindowCollectionBehavior::MoveToActiveSpace);
+        assert!(!both, "conflicting AppKit collectionBehavior bits: {bits:?}");
+    }
+
+    fn apply_mac_ops(
+        shown: &mut bool,
+        behavior: &mut NSWindowCollectionBehavior,
+        ops: &[CaptionWindowOp],
+    ) {
+        for op in ops {
+            match *op {
+                CaptionWindowOp::SetFullscreen(full) => {
+                    let policy = macos_caption_policy(*shown, false, full);
+                    *behavior = policy.collection.collection_behavior();
+                    if policy.order_front {
+                        *shown = true;
+                    }
+                }
+                CaptionWindowOp::SetAlwaysOnTop(top) => {
+                    let policy = macos_caption_policy(*shown, top, false);
+                    *behavior = policy.collection.collection_behavior();
+                    if policy.order_front {
+                        *shown = true;
+                    }
+                }
+                CaptionWindowOp::Show => *shown = true,
+                CaptionWindowOp::Hide => *shown = false,
+                CaptionWindowOp::PlaceDefault { .. }
+                | CaptionWindowOp::SetSize { .. }
+                | CaptionWindowOp::SetPosition { .. }
+                | CaptionWindowOp::SetIgnoreCursorEvents(_) => {}
+            }
+            assert_valid_space_bits(*behavior);
+        }
+    }
+
+    let mut tracker = CaptionWindowTracker::new();
+    let mut shown = false;
+    let mut behavior = NSWindowCollectionBehavior::empty();
+
+    apply_mac_ops(&mut shown, &mut behavior, FORCE_HIDE_OPS);
+    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+
+    let pinned_self = CaptionWindowSpec {
+        shown: true,
+        scene: CaptionScene::SelfView,
+        top: false,
+        always_on_top: true,
+        click_through: false,
+        fullscreen: false,
+        geometry: None,
+    };
+    let ops = tracker.diff(pinned_self.clone());
+    apply_mac_ops(&mut shown, &mut behavior, &ops);
+    assert_eq!(
+        behavior,
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle
+    );
+
+    let hidden_self = CaptionWindowSpec { shown: false, ..pinned_self };
+    let ops = tracker.diff(hidden_self);
+    apply_mac_ops(&mut shown, &mut behavior, &ops);
+    apply_mac_ops(&mut shown, &mut behavior, FORCE_HIDE_OPS);
+    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+
+    let pinned_band = CaptionWindowSpec {
+        shown: true,
+        scene: CaptionScene::Band,
+        top: true,
+        always_on_top: true,
+        click_through: false,
+        fullscreen: false,
+        geometry: None,
+    };
+    let ops = tracker.diff(pinned_band.clone());
+    apply_mac_ops(&mut shown, &mut behavior, &ops);
+    assert_eq!(
+        behavior,
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle
+    );
+
+    let stage_full = CaptionWindowSpec {
+        shown: true,
+        scene: CaptionScene::Stage,
+        top: false,
+        always_on_top: false,
+        click_through: false,
+        fullscreen: true,
+        geometry: None,
+    };
+    let ops = tracker.diff(stage_full);
+    apply_mac_ops(&mut shown, &mut behavior, &ops);
+    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+
+    let ops = tracker.diff(pinned_band.clone());
+    apply_mac_ops(&mut shown, &mut behavior, &ops);
+    assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+
+    let unpinned_band = CaptionWindowSpec { always_on_top: false, ..pinned_band.clone() };
+    let ops = tracker.diff(unpinned_band);
+    apply_mac_ops(&mut shown, &mut behavior, &ops);
+    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+
+    let ops = tracker.diff(pinned_band);
+    apply_mac_ops(&mut shown, &mut behavior, &ops);
+    assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+}

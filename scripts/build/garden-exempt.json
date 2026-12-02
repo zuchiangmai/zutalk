@@ -1,0 +1,278 @@
+[
+  {
+    "file": "ui/src/bus/index.ts",
+    "rule": "unused-export",
+    "symbols": [
+      "Key",
+      "pickLang",
+      "setLang",
+      "system",
+      "text",
+      "ui"
+    ]
+  },
+  {
+    "file": "ui/src/captions/CaptionsWindow.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "CaptionsWindowViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/captions/style.ts",
+    "rule": "unused-export",
+    "symbols": [
+      "AUDIENCE_COLUMN_SPACING",
+      "BANNER_DEFAULT_HEIGHT_FRACTION",
+      "BANNER_MAX_HEIGHT_FRACTION",
+      "BANNER_MIN_HEIGHT_CSS",
+      "CANVAS_HORIZONTAL_PADDING",
+      "CAPTION_LINES_MAX",
+      "CAPTION_LINES_MIN",
+      "CONVERSATION_LANE_DIVIDER",
+      "LIVE_EDGE_DISTANCE_PX",
+      "MAX_AUDIENCE_ROWS",
+      "MAX_CONVERSATION_ROWS",
+      "MIN_CONVERSATION_ROWS",
+      "minColumnWidth",
+      "sceneKey"
+    ]
+  },
+  {
+    "file": "ui/src/ds/QrCode.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "QrCodeProps"
+    ]
+  },
+  {
+    "file": "ui/src/ds/icons.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "IconProps"
+    ]
+  },
+  {
+    "file": "ui/src/ds/primitives.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "ButtonProps",
+      "CardProps",
+      "ConfirmEvent",
+      "ConfirmState",
+      "ConfirmTransition",
+      "InlineConfirmProps",
+      "PillProps",
+      "SegProps",
+      "TagProps",
+      "TagTone"
+    ]
+  },
+  {
+    "file": "ui/src/ds/stateView.ts",
+    "rule": "unused-export",
+    "symbols": [
+      "HealthPresentation",
+      "KeyFromPresentation",
+      "RefinePresentation",
+      "SessionStatusPresentation"
+    ]
+  },
+  {
+    "file": "ui/src/pages/AudioInputMenu.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "AudioInputChoice",
+      "AudioInputMenuProps",
+      "applyAudioInputChoice",
+      "buildAudioInputChoices",
+      "resolveAudioInputTrigger",
+      "resolveConnectedDevice"
+    ]
+  },
+  {
+    "file": "ui/src/pages/CaptionScenesPanel.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "CaptionScenesViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/CityEventPicker.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "CityEventPickerProps",
+      "PartitionedEvents"
+    ]
+  },
+  {
+    "file": "ui/src/pages/FileArchiveCard.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "FileArchiveCardProps",
+      "FileArchiveViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/HomePage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "HomeViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/HostPage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "HostViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/IdentitySheet.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "IdentitySheetView",
+      "IdentitySheetViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/KnowledgePage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "ALWAYS_TOPIC_ID",
+      "KnowledgeDraftAction",
+      "KnowledgeViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/LibraryPage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "HeatmapCell",
+      "LIBRARY_PAGE_ROWS",
+      "LIBRARY_ROW_ESTIMATE_PX",
+      "LIBRARY_SEARCH_DEBOUNCE_MS",
+      "LOAD_MORE_THRESHOLD_ROWS",
+      "LibraryViewProps",
+      "SEARCH_PAGE_MAX_HITS",
+      "localTzOffsetMin"
+    ]
+  },
+  {
+    "file": "ui/src/pages/LiveCaptions.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "CaptionLayout",
+      "KEEP_LINES_BY_LAYOUT",
+      "LiveCaptionsProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/LivePage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "CLOCK_TICK_MS",
+      "LiveAnchor",
+      "LiveViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/OutboundPage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "OutboundViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/ReaderPage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "ReaderPageProps",
+      "ReaderViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/ResultPage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "ResultViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/SettingsPage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "KEEP_OPTIONS",
+      "SettingsView",
+      "SettingsViewProps"
+    ]
+  },
+  {
+    "file": "ui/src/pages/TranscriptList.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "DEFAULT_VIEWPORT_FALLBACK_PX",
+      "HighlightSpan",
+      "TRANSCRIPT_PREFETCH_CHUNKS",
+      "TRANSCRIPT_ROW_ESTIMATE_PX",
+      "TextSegment",
+      "TranscriptListProps"
+    ]
+  },
+  {
+    "file": "ui/src/shell/CommandPalette.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "CommandPaletteProps",
+      "CommandPaletteView",
+      "CommandPaletteViewProps",
+      "SEARCH_PALETTE_MAX_HITS"
+    ]
+  },
+  {
+    "file": "ui/src/shell/HealthOverlay.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "HealthOverlayProps",
+      "formatStage"
+    ]
+  },
+  {
+    "file": "ui/src/shell/NoticeToast.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "NoticeToastProps"
+    ]
+  },
+  {
+    "file": "ui/src/shell/SettingsSidebar.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "SettingsSidebar",
+      "SettingsSidebarProps"
+    ]
+  },
+  {
+    "file": "ui/src/shell/Sidebar.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "RecentGroup",
+      "RecentGroupKey",
+      "SidebarProps"
+    ]
+  },
+  {
+    "file": "ui/src/shell/TopBar.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "TopBarProps"
+    ]
+  },
+  {
+    "file": "ui/src/viewer/ViewerPage.tsx",
+    "rule": "unused-export",
+    "symbols": [
+      "ViewerViewProps"
+    ]
+  }
+]

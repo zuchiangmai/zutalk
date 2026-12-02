@@ -407,4 +407,36 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     expect(sent).toContainEqual({ do: 'CancelSignIn' });
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('login_qr_uses_iso_quiet_zone_and_integer_module_scale_for_long_relay_urls', () => {
+    const relayUrl =
+      'https://zuchiangmai.com/.well-known/zu-relay/0123456789abcdef0123456789abcdef#uBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const baseState: State = {
+      ...EMPTY,
+      me: null,
+      auth: {
+        is: 'Scanning',
+        url: relayUrl,
+        expires_at: Date.now() + 240_000,
+      },
+    };
+    const { bus } = makeTestBus(baseState);
+    stopBus = startBus(bus);
+
+    const { container } = render(<Shell />);
+    act(() => {
+      openIdentitySheet('login');
+    });
+
+    const qrSvg = container.querySelector('.qr svg');
+    expect(qrSvg).toBeTruthy();
+    const viewBox = (qrSvg?.getAttribute('viewBox') ?? '').split(' ').map(Number);
+    const matrixSize = viewBox[2] ?? 0;
+    const width = Number(qrSvg?.getAttribute('width') ?? 0);
+    const height = Number(qrSvg?.getAttribute('height') ?? 0);
+    expect(matrixSize).toBeGreaterThanOrEqual(57);
+    expect(width).toBeGreaterThanOrEqual(220);
+    expect(width).toBe(height);
+    expect(width % matrixSize).toBe(0);
+  });
 });

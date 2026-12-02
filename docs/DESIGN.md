@@ -183,7 +183,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 
 负责人定：ZuTalk 是 Zu 协议的应用，不是城（pol）的应用，两边靠 Zu 记录互通；一条录音交到城的档案馆时带多语文字，音频默认一起交，只有这一条路能带音频；不交笔记（旧版的标记）；音频已经销毁的录音只交文字。
 
-**城今天收什么。** 城的新代码 pol V0.3.0（本机 `~/pol`，`d5cfe35`，2026-11-16）已经是 Zu 主机：`POST /.well-known/zu-recs` 收记录、`GET` 答查询，照 Zu v0.3.8 的 record.md、query.md。它还没有：上传文件（blob.md 的 `PUT /.well-known/zu-blob/<cid>`）、`/.well-known/zu-did`、`ev/event` 正文的定义、把交来的记录排成档案馆的页面。线上的城仍是 V0.2，签名格式和身份都不是 Zu 的，要交到那里得另开一套登录，违背「身份只用 Zu」，所以不接；pol 按自己的计划一次换成 V0.3 之后，这里不用改。
+**城今天收什么。** 线上的城（`zuchiangmai.com`）已于 2026-11-22 整体切换为 pol V0.3（Zu 主机），完整支持 `POST/GET /.well-known/zu-recs`、`PUT /.well-known/zu-blob/<cid>`、`GET /.well-known/zu-did`、`ev/event` 活动日历，以及将 `to` 指向本城的 `tape/take` 与 `arc/item` 记录投影到活动页与档案馆。
 
 **做法。** 城就是一台 Zu 主机，按规范交：
 

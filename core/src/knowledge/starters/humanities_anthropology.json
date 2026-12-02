@@ -4,35 +4,31 @@
   "domain": "Social Anthropology, Community Studies & Public Humanities / 社会人类学、附近与社区研究",
   "facts": [
     {
-      "key": "origin",
-      "value": "整合自社会人类学「真实赞米亚 REAL ZOMIA」高地田野与「未来与附近」公共人文及社区讨论"
+      "key": "subfields",
+      "value": "Social Anthropology, Cultural Anthropology, Urban & Community Studies, Sociology of Everyday Life, Public Humanities"
     },
     {
       "key": "scholars",
-      "value": "项飙 (Xiang Biao), 费孝通, James C. Scott (詹姆斯·斯科特), Hartmut Rosa (哈特穆特·罗萨), Edmund Leach, Willem van Schendel, Clifford Geertz, David Graeber, Venkatesh Rao"
+      "value": "项飙 (Xiang Biao), 费孝通 (Fei Xiaotong), Bronislaw Malinowski, Clifford Geertz, Marcel Mauss, Karl Polanyi, Victor Turner, Benedict Anderson, James C. Scott, Elinor Ostrom, Jane Jacobs, Hartmut Rosa"
     },
     {
       "key": "xiang_biao",
-      "value": "牛津大学社会人类学博士、德国马克斯·普朗克社会人类学研究所所长；代表作《跨越边界的社区》《全球猎身》《把自己作为方法》《你好，陌生人》"
+      "value": "牛津大学社会人类学博士、德国马克斯·普朗克社会人类学研究所所长；公开著作《跨越边界的社区》《全球猎身》《把自己作为方法》《你好，陌生人》"
     },
     {
       "key": "core_concepts",
-      "value": "附近 (the nearby), 附近的消失, 重建附近, 最初500米, 悬浮 (suspension), 协议化的附近 (protocolized nearby), 能动性 (agency), 赞米亚 (Zomia), 差序格局, 共鸣, 内卷, 辅助性原则"
+      "value": "附近 (the nearby), 附近的消失, 重建附近, 最初500米, 悬浮 (suspension), 差序格局, 深描 (thick description), 嵌入性 (embeddedness), 阈限与交融, 礼物经济, 道义经济, 社会资本, 公地治理, 共鸣"
     },
     {
-      "key": "field_sites",
-      "value": "泰国清迈 (Chiang Mai), 泰北高地, 兰纳 (Lanna), 美斯乐 (Mae Salong), 湄宏顺 (Mae Hong Son), 素贴山, 尼曼 (Nimman), 清迈大学社会科学院, 4Seas"
+      "key": "methods",
+      "value": "民族志 (ethnography), 多点民族志, 田野调查 (fieldwork), 参与观察 (participant observation), 口述史 (oral history), 主位/客位 (emic/etic), 反思性 (reflexivity)"
     },
     {
-      "key": "community_themes",
-      "value": "社区营造、公民社会、参与式行动研究、小微大学与通识教育、在家上学/不上学、数字游民与跨国家庭、世界在地主义 (Cosmolocalism)"
-    },
-    {
-      "key": "languages",
-      "value": "中文、英文、泰语混用；保留讲者中英夹杂概念词原样，人名统一写作「项飙」与「Xiang Biao」（切勿误写为项飚）"
+      "key": "instructions",
+      "value": "人名统一写作「项飙」与「Xiang Biao」（切勿误写为项飚或向飙）；准确区分「差序格局」「深描」「阈限」「嵌入性」「公地治理」等学术概念译名"
     }
   ],
-  "background": "本人文知识库聚焦社会人类学、项飙的「附近」理论、高地与边缘共同体研究、社区营造及数字协议时代的人类处境。\n\n1. 项飙与「附近」的方法论：项飙（Xiang Biao，马克斯·普朗克社会人类学研究所所长）代表作包括《跨越边界的社区：北京“浙江村”的生活史》、《全球“猎身”》（Global Body Shopping）、与吴琦对谈的《把自己作为方法》及《你好，陌生人》。核心概念涵盖「附近」（the nearby）、「附近的消失」、「重建附近」、「最初 500 米」、「悬浮」（suspension，以蜂鸟悬停比喻当下服务于遥远目标而抽空当下生活的状态）、共同关切、时间的暴政、认命不认输与非英雄主义，并常与费孝通《乡土中国》「差序格局」、哈特穆特·罗萨（Hartmut Rosa）「社会加速」与「共鸣」（resonance），以及内卷（involution）、躺平、精神内耗、空心病、县中教育与小镇做题家等议题展开对话。\n2. 赞米亚（Zomia）与泰北在地田野：赞米亚由威廉·冯·申德尔提出，经詹姆斯·斯科特（James C. Scott）《逃避统治的艺术：东南亚高地的无政府主义历史》（与《国家的视角》《弱者的武器》《作茧自缚》并列）及埃德蒙·利奇《缅甸高地诸政治体系》（贡萨 gumsa / 贡劳 gumlao）阐发，探讨边缘与离散群体如何通过迁移、低度组织、道义经济、日常抵抗与关系性协作在制度缝隙中保持生活弹性。泰北与清迈田野涉及清迈大学社会科学院、4Seas、Alt_Chiangmai、Makhampom 油柑子剧团、美斯乐华人村、湄宏顺及克伦族、苗族、阿卡族、拉祜族、傈僳族、掸族等山地民族、轮垦游耕与无国籍议题。\n3. 社区营造、教育实验与「协议化的附近」：涵盖数字游民、跨国家庭、世界在地主义（Cosmolocalism）、小微大学、在家上学（homeschooling）与不上学（unschooling）；并延伸至 Venkatesh Rao（Protocol Institute / Summer of Protocols）对项飙「地理的附近」的合题回应——以感知、思考、行动反馈回路定义能动性（agency），提出「协议化的附近」（protocolized nearby）、悬浮的成年（suspended adulthood）、皮层小人（cortical homunculus）、观察协议（protocol watching）、切身利害（skin in the game）与政治治理中的辅助性原则（subsidiarity）。",
+  "background": "本人文知识库覆盖社会与文化人类学、项飙公开发表的「附近」与流动性研究、经典社会理论以及城市与社区研究通用学术概念。\n\n1. 项飙的公共人类学与「附近」研究：项飙（Xiang Biao，德国马克斯·普朗克社会人类学研究所所长）公开代表作包括《跨越边界的社区：北京“浙江村”的生活史》、《全球“猎身”》（Global Body Shopping）、《把自己作为方法》（Self as Method）与《你好，陌生人》。核心概念涵盖「附近」（the nearby）、「附近的消失」、「重建附近」、「最初 500 米」、「悬浮」（suspension，指当下生活被遥远目标悬置而失去具体抓手的状态）、「共同关切」（common concerns）、「移民基础设施」（migration infrastructure）与「超级流动」（hyper-mobility），常与当代社会内卷（involution）、原子化（atomization）及青年处境等公共议题相连。\n2. 人类学经典理论与田野方法：方法论以马林诺夫斯基确立的田野调查（fieldwork）、参与观察（participant observation）与民族志（ethnography）为基础，延伸至格尔茨的「深描」（thick description）与「地方性知识」（local knowledge）、主位与客位（emic / etic）、多点民族志及研究者反思性（reflexivity）。经典脉络涵盖费孝通《乡土中国》与《江村经济》中的「差序格局」、「熟人社会」与「文化自觉」；莫斯《礼物》的「互惠」与「礼物经济」；波兰尼《大转型》的「嵌入性」（embeddedness）与「双向运动」；特纳的「过渡仪式」、「阈限」（liminality）与「交融」（communitas）；安德森《想象的共同体》；以及詹姆斯·斯科特《国家的视角》《弱者的武器》《逃避统治的艺术》中的「道义经济」、「日常抵抗」、「可读性」（legibility）与「赞米亚」（Zomia）。\n3. 共同体、公共空间与日常生活社会学：围绕滕尼斯「共同体与社会」、涂尔干「有机团结」与「集体欢腾」、布迪厄「习性」（habitus）与「社会/文化资本」、帕特南《独自打保龄》的粘合型与桥接型社会资本、格兰诺维特「弱连接的力量」、哈贝马斯「公共领域」与「生活世界」、简·雅各布斯《美国大城市的死与生》的「街道眼」、奥尔登堡「第三空间」（third place）、奥斯特罗姆「公共池塘资源」与「多中心公地治理」，以及罗萨「社会加速」与「共鸣」（resonance）、韩炳哲《倦怠社会》、鲍曼「流动的现代性」、列斐伏尔与德·塞托的日常生活与空间实践，支撑社区营造（community building）、互助（mutual aid）与公共人文讨论。",
   "terms": [
     {
       "said": "项飙",
@@ -53,39 +49,21 @@
       }
     },
     {
-      "said": "詹姆斯·斯科特",
+      "said": "Fei Xiaotong",
       "written": {
-        "en": "James C. Scott"
+        "zh": "费孝通"
       }
     },
     {
-      "said": "James C. Scott",
+      "said": "马林诺夫斯基",
       "written": {
-        "zh": "詹姆斯·斯科特"
+        "en": "Bronislaw Malinowski"
       }
     },
     {
-      "said": "哈特穆特·罗萨",
+      "said": "弗朗茨·博厄斯",
       "written": {
-        "en": "Hartmut Rosa"
-      }
-    },
-    {
-      "said": "Hartmut Rosa",
-      "written": {
-        "zh": "哈特穆特·罗萨"
-      }
-    },
-    {
-      "said": "威廉·冯·申德尔",
-      "written": {
-        "en": "Willem van Schendel"
-      }
-    },
-    {
-      "said": "埃德蒙·利奇",
-      "written": {
-        "en": "Edmund Leach"
+        "en": "Franz Boas"
       }
     },
     {
@@ -95,15 +73,39 @@
       }
     },
     {
-      "said": "大卫·格雷伯",
+      "said": "Clifford Geertz",
       "written": {
-        "en": "David Graeber"
+        "zh": "克利福德·格尔茨"
       }
     },
     {
       "said": "马塞尔·莫斯",
       "written": {
         "en": "Marcel Mauss"
+      }
+    },
+    {
+      "said": "克劳德·列维-斯特劳斯",
+      "written": {
+        "en": "Claude Lévi-Strauss"
+      }
+    },
+    {
+      "said": "维克多·特纳",
+      "written": {
+        "en": "Victor Turner"
+      }
+    },
+    {
+      "said": "玛丽·道格拉斯",
+      "written": {
+        "en": "Mary Douglas"
+      }
+    },
+    {
+      "said": "埃德蒙·利奇",
+      "written": {
+        "en": "Edmund Leach"
       }
     },
     {
@@ -119,22 +121,142 @@
       }
     },
     {
+      "said": "詹姆斯·斯科特",
+      "written": {
+        "en": "James C. Scott"
+      }
+    },
+    {
+      "said": "James C. Scott",
+      "written": {
+        "zh": "詹姆斯·斯科特"
+      }
+    },
+    {
+      "said": "大卫·格雷伯",
+      "written": {
+        "en": "David Graeber"
+      }
+    },
+    {
+      "said": "阿君·阿帕杜莱",
+      "written": {
+        "en": "Arjun Appadurai"
+      }
+    },
+    {
+      "said": "安娜·清华",
+      "written": {
+        "en": "Anna Tsing"
+      }
+    },
+    {
+      "said": "斐迪南·滕尼斯",
+      "written": {
+        "en": "Ferdinand Tönnies"
+      }
+    },
+    {
+      "said": "埃米尔·涂尔干",
+      "written": {
+        "en": "Émile Durkheim"
+      }
+    },
+    {
+      "said": "马克斯·韦伯",
+      "written": {
+        "en": "Max Weber"
+      }
+    },
+    {
+      "said": "格奥尔格·齐美尔",
+      "written": {
+        "en": "Georg Simmel"
+      }
+    },
+    {
+      "said": "尤尔根·哈贝马斯",
+      "written": {
+        "en": "Jürgen Habermas"
+      }
+    },
+    {
+      "said": "皮埃尔·布迪厄",
+      "written": {
+        "en": "Pierre Bourdieu"
+      }
+    },
+    {
+      "said": "罗伯特·帕特南",
+      "written": {
+        "en": "Robert Putnam"
+      }
+    },
+    {
+      "said": "马克·格兰诺维特",
+      "written": {
+        "en": "Mark Granovetter"
+      }
+    },
+    {
+      "said": "简·雅各布斯",
+      "written": {
+        "en": "Jane Jacobs"
+      }
+    },
+    {
+      "said": "埃莉诺·奥斯特罗姆",
+      "written": {
+        "en": "Elinor Ostrom"
+      }
+    },
+    {
+      "said": "雷·奥尔登堡",
+      "written": {
+        "en": "Ray Oldenburg"
+      }
+    },
+    {
+      "said": "哈特穆特·罗萨",
+      "written": {
+        "en": "Hartmut Rosa"
+      }
+    },
+    {
+      "said": "Hartmut Rosa",
+      "written": {
+        "zh": "哈特穆特·罗萨"
+      }
+    },
+    {
+      "said": "韩炳哲",
+      "written": {
+        "en": "Byung-Chul Han"
+      }
+    },
+    {
+      "said": "齐格蒙特·鲍曼",
+      "written": {
+        "en": "Zygmunt Bauman"
+      }
+    },
+    {
+      "said": "亨利·列斐伏尔",
+      "written": {
+        "en": "Henri Lefebvre"
+      }
+    },
+    {
+      "said": "米歇尔·德·塞托",
+      "written": {
+        "en": "Michel de Certeau"
+      }
+    },
+    {
       "said": "伊万·伊利奇",
       "written": {
         "en": "Ivan Illich"
       }
-    },
-    {
-      "said": "Venkatesh Rao",
-      "written": {}
-    },
-    {
-      "said": "吴琦",
-      "written": {}
-    },
-    {
-      "said": "许知远",
-      "written": {}
     },
     {
       "said": "附近",
@@ -173,20 +295,10 @@
       }
     },
     {
-      "said": "悬浮的成年",
-      "written": {
-        "en": "suspended adulthood"
-      }
-    },
-    {
       "said": "把自己作为方法",
       "written": {
         "en": "Self as Method"
       }
-    },
-    {
-      "said": "把痛点作为方法",
-      "written": {}
     },
     {
       "said": "你好，陌生人",
@@ -194,7 +306,9 @@
     },
     {
       "said": "跨越边界的社区",
-      "written": {}
+      "written": {
+        "en": "Transcending Boundaries"
+      }
     },
     {
       "said": "浙江村",
@@ -215,34 +329,22 @@
       }
     },
     {
-      "said": "十三邀",
-      "written": {}
-    },
-    {
       "said": "共同关切",
       "written": {
         "en": "common concerns"
       }
     },
     {
-      "said": "社会智能",
-      "written": {}
+      "said": "移民基础设施",
+      "written": {
+        "en": "migration infrastructure"
+      }
     },
     {
-      "said": "社会大脑",
-      "written": {}
-    },
-    {
-      "said": "时间的暴政",
-      "written": {}
-    },
-    {
-      "said": "生态性",
-      "written": {}
-    },
-    {
-      "said": "空心病",
-      "written": {}
+      "said": "超级流动",
+      "written": {
+        "en": "hyper-mobility"
+      }
     },
     {
       "said": "认命不认输",
@@ -253,23 +355,7 @@
       "written": {}
     },
     {
-      "said": "小镇做题家",
-      "written": {}
-    },
-    {
-      "said": "精神内耗",
-      "written": {}
-    },
-    {
-      "said": "剧场效应",
-      "written": {}
-    },
-    {
-      "said": "县中",
-      "written": {}
-    },
-    {
-      "said": "教育内卷",
+      "said": "时间的暴政",
       "written": {}
     },
     {
@@ -279,23 +365,27 @@
       }
     },
     {
-      "said": "躺平",
+      "said": "精神内耗",
       "written": {}
     },
     {
-      "said": "润学",
+      "said": "空心病",
       "written": {}
     },
     {
-      "said": "安静离职",
+      "said": "剧场效应",
+      "written": {}
+    },
+    {
+      "said": "原子化",
       "written": {
-        "en": "quiet quitting"
+        "en": "atomization"
       }
     },
     {
-      "said": "蛰居族",
+      "said": "个体化",
       "written": {
-        "en": "hikikomori"
+        "en": "individualization"
       }
     },
     {
@@ -317,13 +407,39 @@
       }
     },
     {
-      "said": "生活的人类学",
-      "written": {}
+      "said": "都市人类学",
+      "written": {
+        "en": "urban anthropology"
+      }
+    },
+    {
+      "said": "经济人类学",
+      "written": {
+        "en": "economic anthropology"
+      }
+    },
+    {
+      "said": "历史人类学",
+      "written": {
+        "en": "historical anthropology"
+      }
+    },
+    {
+      "said": "公共人文",
+      "written": {
+        "en": "public humanities"
+      }
     },
     {
       "said": "民族志",
       "written": {
         "en": "ethnography"
+      }
+    },
+    {
+      "said": "多点民族志",
+      "written": {
+        "en": "multi-sited ethnography"
       }
     },
     {
@@ -345,15 +461,15 @@
       }
     },
     {
-      "said": "深描",
+      "said": "口述史",
       "written": {
-        "en": "thick description"
+        "en": "oral history"
       }
     },
     {
-      "said": "反思性",
+      "said": "深描",
       "written": {
-        "en": "reflexivity"
+        "en": "thick description"
       }
     },
     {
@@ -363,9 +479,39 @@
       }
     },
     {
-      "said": "差序格局",
+      "said": "主位",
       "written": {
-        "en": "differential mode of association"
+        "en": "emic"
+      }
+    },
+    {
+      "said": "客位",
+      "written": {
+        "en": "etic"
+      }
+    },
+    {
+      "said": "反思性",
+      "written": {
+        "en": "reflexivity"
+      }
+    },
+    {
+      "said": "文化相对主义",
+      "written": {
+        "en": "cultural relativism"
+      }
+    },
+    {
+      "said": "他者",
+      "written": {
+        "en": "the Other"
+      }
+    },
+    {
+      "said": "民族中心主义",
+      "written": {
+        "en": "ethnocentrism"
       }
     },
     {
@@ -375,33 +521,49 @@
       }
     },
     {
-      "said": "想象的共同体",
+      "said": "江村经济",
       "written": {
-        "en": "Imagined Communities"
+        "en": "Peasant Life in China"
       }
     },
     {
-      "said": "共同体",
+      "said": "差序格局",
       "written": {
-        "en": "community"
+        "en": "differential mode of association"
       }
     },
     {
-      "said": "社区营造",
+      "said": "团体格局",
       "written": {
-        "en": "community building"
+        "en": "organizational mode of association"
       }
     },
     {
-      "said": "公共空间",
+      "said": "礼治秩序",
+      "written": {}
+    },
+    {
+      "said": "熟人社会",
       "written": {
-        "en": "public sphere"
+        "en": "acquaintance society"
       }
     },
     {
-      "said": "公民社会",
+      "said": "生人社会",
       "written": {
-        "en": "civil society"
+        "en": "stranger society"
+      }
+    },
+    {
+      "said": "文化自觉",
+      "written": {
+        "en": "cultural self-awareness"
+      }
+    },
+    {
+      "said": "礼物",
+      "written": {
+        "en": "The Gift"
       }
     },
     {
@@ -411,99 +573,75 @@
       }
     },
     {
-      "said": "道义经济",
+      "said": "互惠",
       "written": {
-        "en": "moral economy"
+        "en": "reciprocity"
       }
     },
     {
-      "said": "互助",
+      "said": "库拉圈",
       "written": {
-        "en": "mutual aid"
+        "en": "Kula ring"
       }
     },
     {
-      "said": "社会资本",
+      "said": "总体社会事实",
       "written": {
-        "en": "social capital"
+        "en": "total social fact"
       }
     },
     {
-      "said": "弱连接",
+      "said": "大转型",
       "written": {
-        "en": "weak ties"
+        "en": "The Great Transformation"
       }
     },
     {
-      "said": "强连接",
+      "said": "嵌入性",
       "written": {
-        "en": "strong ties"
+        "en": "embeddedness"
       }
     },
     {
-      "said": "能动性",
+      "said": "脱嵌",
       "written": {
-        "en": "agency"
+        "en": "disembedding"
       }
     },
     {
-      "said": "共鸣",
+      "said": "双向运动",
       "written": {
-        "en": "resonance"
+        "en": "double movement"
       }
     },
     {
-      "said": "社会加速",
+      "said": "过渡仪式",
       "written": {
-        "en": "social acceleration"
+        "en": "rites of passage"
       }
     },
     {
-      "said": "压缩现代性",
+      "said": "阈限",
       "written": {
-        "en": "compressed modernity"
+        "en": "liminality"
       }
     },
     {
-      "said": "移民基础设施",
+      "said": "交融",
       "written": {
-        "en": "migration infrastructure"
+        "en": "communitas"
       }
     },
     {
-      "said": "流动性治理",
-      "written": {}
-    },
-    {
-      "said": "超级流动",
+      "said": "结构与反结构",
       "written": {
-        "en": "hyper-mobility"
+        "en": "structure and anti-structure"
       }
     },
     {
-      "said": "赞米亚",
+      "said": "想象的共同体",
       "written": {
-        "en": "Zomia"
-      }
-    },
-    {
-      "said": "Zomia",
-      "written": {
-        "zh": "赞米亚"
-      }
-    },
-    {
-      "said": "真实赞米亚",
-      "written": {}
-    },
-    {
-      "said": "REAL ZOMIA",
-      "written": {}
-    },
-    {
-      "said": "逃避统治的艺术",
-      "written": {
-        "en": "The Art of Not Being Governed"
+        "en": "Imagined Communities"
       }
     },
     {
@@ -519,31 +657,21 @@
       }
     },
     {
-      "said": "作茧自缚",
+      "said": "逃避统治的艺术",
       "written": {
-        "en": "Against the Grain"
+        "en": "The Art of Not Being Governed"
       }
     },
     {
-      "said": "六论自发性",
-      "written": {}
-    },
-    {
-      "said": "缅甸高地诸政治体系",
+      "said": "赞米亚",
       "written": {
-        "en": "Political Systems of Highland Burma"
+        "en": "Zomia"
       }
     },
     {
-      "said": "贡萨",
+      "said": "道义经济",
       "written": {
-        "en": "gumsa"
-      }
-    },
-    {
-      "said": "贡劳",
-      "written": {
-        "en": "gumlao"
+        "en": "moral economy"
       }
     },
     {
@@ -559,61 +687,213 @@
       }
     },
     {
-      "said": "无国家空间",
+      "said": "可读性",
       "written": {
-        "en": "non-state spaces"
+        "en": "legibility"
       }
     },
     {
-      "said": "逃避农业",
+      "said": "米提斯",
       "written": {
-        "en": "escape agriculture"
+        "en": "mētis"
       }
     },
     {
-      "said": "地形摩擦",
+      "said": "缅甸高地诸政治体系",
       "written": {
-        "en": "friction of terrain"
+        "en": "Political Systems of Highland Burma"
       }
     },
     {
-      "said": "刀耕火种",
+      "said": "债：第一个5000年",
       "written": {
-        "en": "swidden"
+        "en": "Debt: The First 5,000 Years"
       }
     },
     {
-      "said": "游耕",
-      "written": {}
-    },
-    {
-      "said": "未来与附近",
-      "written": {}
-    },
-    {
-      "said": "加速时代的人类处境",
-      "written": {}
-    },
-    {
-      "said": "家庭、流动和附近",
-      "written": {}
-    },
-    {
-      "said": "超地方",
+      "said": "末日松茸",
       "written": {
-        "en": "hyperlocal"
+        "en": "The Mushroom at the End of the World"
       }
     },
     {
-      "said": "地理的附近",
+      "said": "共同体与社会",
       "written": {
-        "en": "geographic nearby"
+        "en": "Gemeinschaft and Gesellschaft"
       }
     },
     {
-      "said": "协议化的附近",
+      "said": "共同体",
       "written": {
-        "en": "protocolized nearby"
+        "en": "community"
+      }
+    },
+    {
+      "said": "机械团结",
+      "written": {
+        "en": "mechanical solidarity"
+      }
+    },
+    {
+      "said": "有机团结",
+      "written": {
+        "en": "organic solidarity"
+      }
+    },
+    {
+      "said": "集体欢腾",
+      "written": {
+        "en": "collective effervescence"
+      }
+    },
+    {
+      "said": "失范",
+      "written": {
+        "en": "anomie"
+      }
+    },
+    {
+      "said": "科层制",
+      "written": {
+        "en": "bureaucracy"
+      }
+    },
+    {
+      "said": "祛魅",
+      "written": {
+        "en": "disenchantment"
+      }
+    },
+    {
+      "said": "铁笼",
+      "written": {
+        "en": "iron cage"
+      }
+    },
+    {
+      "said": "习性",
+      "written": {
+        "en": "habitus"
+      }
+    },
+    {
+      "said": "场域",
+      "written": {
+        "en": "field"
+      }
+    },
+    {
+      "said": "文化资本",
+      "written": {
+        "en": "cultural capital"
+      }
+    },
+    {
+      "said": "社会资本",
+      "written": {
+        "en": "social capital"
+      }
+    },
+    {
+      "said": "粘合型社会资本",
+      "written": {
+        "en": "bonding social capital"
+      }
+    },
+    {
+      "said": "桥接型社会资本",
+      "written": {
+        "en": "bridging social capital"
+      }
+    },
+    {
+      "said": "独自打保龄",
+      "written": {
+        "en": "Bowling Alone"
+      }
+    },
+    {
+      "said": "弱连接",
+      "written": {
+        "en": "weak ties"
+      }
+    },
+    {
+      "said": "强连接",
+      "written": {
+        "en": "strong ties"
+      }
+    },
+    {
+      "said": "结构洞",
+      "written": {
+        "en": "structural holes"
+      }
+    },
+    {
+      "said": "公共领域",
+      "written": {
+        "en": "public sphere"
+      }
+    },
+    {
+      "said": "公共空间",
+      "written": {
+        "en": "public space"
+      }
+    },
+    {
+      "said": "交往理性",
+      "written": {
+        "en": "communicative rationality"
+      }
+    },
+    {
+      "said": "生活世界",
+      "written": {
+        "en": "lifeworld"
+      }
+    },
+    {
+      "said": "美国大城市的死与生",
+      "written": {
+        "en": "The Death and Life of Great American Cities"
+      }
+    },
+    {
+      "said": "街道眼",
+      "written": {
+        "en": "eyes on the street"
+      }
+    },
+    {
+      "said": "第三空间",
+      "written": {
+        "en": "third place"
+      }
+    },
+    {
+      "said": "公共池塘资源",
+      "written": {
+        "en": "common-pool resources"
+      }
+    },
+    {
+      "said": "公地治理",
+      "written": {
+        "en": "governing the commons"
+      }
+    },
+    {
+      "said": "公地悲剧",
+      "written": {
+        "en": "tragedy of the commons"
+      }
+    },
+    {
+      "said": "多中心治理",
+      "written": {
+        "en": "polycentric governance"
       }
     },
     {
@@ -623,79 +903,39 @@
       }
     },
     {
-      "said": "皮层小人",
+      "said": "社区营造",
       "written": {
-        "en": "cortical homunculus"
+        "en": "community building"
       }
     },
     {
-      "said": "切身利害",
+      "said": "公民社会",
       "written": {
-        "en": "skin in the game"
+        "en": "civil society"
       }
     },
     {
-      "said": "牵涉痛",
+      "said": "互助",
       "written": {
-        "en": "referred pain"
+        "en": "mutual aid"
       }
     },
     {
-      "said": "观察协议",
+      "said": "合作社",
       "written": {
-        "en": "protocol watching"
+        "en": "cooperative"
       }
     },
     {
-      "said": "协议田野手册",
+      "said": "街坊邻里",
       "written": {
-        "en": "Protocol Field Manual"
+        "en": "neighborhood"
       }
     },
     {
-      "said": "Protocol Institute",
+      "said": "在地性",
       "written": {
-        "zh": "协议研究所"
-      }
-    },
-    {
-      "said": "Summer of Protocols",
-      "written": {
-        "zh": "协议之夏"
-      }
-    },
-    {
-      "said": "小微大学",
-      "written": {}
-    },
-    {
-      "said": "文理学院",
-      "written": {
-        "en": "liberal arts college"
-      }
-    },
-    {
-      "said": "通识教育",
-      "written": {}
-    },
-    {
-      "said": "自立立人",
-      "written": {}
-    },
-    {
-      "said": "体制外教育",
-      "written": {}
-    },
-    {
-      "said": "在家上学",
-      "written": {
-        "en": "homeschooling"
-      }
-    },
-    {
-      "said": "不上学",
-      "written": {
-        "en": "unschooling"
+        "en": "locality"
       }
     },
     {
@@ -705,276 +945,81 @@
       }
     },
     {
-      "said": "Cosmolocal",
+      "said": "能动性",
       "written": {
-        "zh": "世界在地主义"
+        "en": "agency"
       }
     },
     {
-      "said": "数字游民",
+      "said": "社会加速",
       "written": {
-        "en": "digital nomad"
+        "en": "social acceleration"
       }
     },
     {
-      "said": "共居",
+      "said": "共鸣",
       "written": {
-        "en": "co-living"
+        "en": "resonance"
       }
     },
     {
-      "said": "共享办公",
+      "said": "异化",
       "written": {
-        "en": "co-working"
+        "en": "alienation"
       }
     },
     {
-      "said": "跨国家庭",
-      "written": {}
+      "said": "倦怠社会",
+      "written": {
+        "en": "The Burnout Society"
+      }
     },
     {
-      "said": "教育移民",
-      "written": {}
+      "said": "功绩社会",
+      "written": {
+        "en": "achievement society"
+      }
     },
     {
-      "said": "陪读签",
-      "written": {}
+      "said": "流动的现代性",
+      "written": {
+        "en": "liquid modernity"
+      }
     },
     {
-      "said": "DTV",
-      "written": {}
+      "said": "压缩现代性",
+      "written": {
+        "en": "compressed modernity"
+      }
+    },
+    {
+      "said": "日常生活批判",
+      "written": {
+        "en": "critique of everyday life"
+      }
+    },
+    {
+      "said": "空间的生产",
+      "written": {
+        "en": "the production of space"
+      }
+    },
+    {
+      "said": "城市权利",
+      "written": {
+        "en": "right to the city"
+      }
+    },
+    {
+      "said": "日常生活实践",
+      "written": {
+        "en": "the practice of everyday life"
+      }
     },
     {
       "said": "马克斯·普朗克社会人类学研究所",
       "written": {
         "en": "Max Planck Institute for Social Anthropology"
-      }
-    },
-    {
-      "said": "清迈大学社会科学院",
-      "written": {
-        "en": "Faculty of Social Sciences, Chiang Mai University"
-      }
-    },
-    {
-      "said": "4Seas",
-      "written": {}
-    },
-    {
-      "said": "Alt_Chiangmai",
-      "written": {}
-    },
-    {
-      "said": "CMI Community",
-      "written": {}
-    },
-    {
-      "said": "Makhampom",
-      "written": {
-        "zh": "油柑子剧团"
-      }
-    },
-    {
-      "said": "Golden Land Collective",
-      "written": {}
-    },
-    {
-      "said": "海惠基金会",
-      "written": {}
-    },
-    {
-      "said": "无国界友谊基金会",
-      "written": {}
-    },
-    {
-      "said": "社区剧场",
-      "written": {}
-    },
-    {
-      "said": "民众剧场",
-      "written": {}
-    },
-    {
-      "said": "应用戏剧",
-      "written": {}
-    },
-    {
-      "said": "兰纳",
-      "written": {
-        "en": "Lanna",
-        "th": "ล้านนา"
-      }
-    },
-    {
-      "said": "美斯乐",
-      "written": {
-        "en": "Mae Salong",
-        "th": "แม่สลอง"
-      }
-    },
-    {
-      "said": "湄宏顺",
-      "written": {
-        "en": "Mae Hong Son",
-        "th": "แม่ฮ่องสอน"
-      }
-    },
-    {
-      "said": "素贴山",
-      "written": {
-        "en": "Doi Suthep",
-        "th": "ดอยสุเทพ"
-      }
-    },
-    {
-      "said": "尼曼",
-      "written": {
-        "en": "Nimman",
-        "th": "นิมมานเหมินท์"
-      }
-    },
-    {
-      "said": "萨尔温江",
-      "written": {
-        "en": "Salween River"
-      }
-    },
-    {
-      "said": "上座部佛教",
-      "written": {
-        "en": "Theravada Buddhism"
-      }
-    },
-    {
-      "said": "克伦族",
-      "written": {
-        "en": "Karen",
-        "th": "กะเหรี่ยง"
-      }
-    },
-    {
-      "said": "苗族",
-      "written": {
-        "en": "Hmong",
-        "th": "ม้ง"
-      }
-    },
-    {
-      "said": "阿卡族",
-      "written": {
-        "en": "Akha",
-        "th": "อาข่า"
-      }
-    },
-    {
-      "said": "拉祜族",
-      "written": {
-        "en": "Lahu",
-        "th": "ลาหู่"
-      }
-    },
-    {
-      "said": "傈僳族",
-      "written": {
-        "en": "Lisu",
-        "th": "ลีซู"
-      }
-    },
-    {
-      "said": "掸族",
-      "written": {
-        "en": "Shan",
-        "th": "ไทใหญ่"
-      }
-    },
-    {
-      "said": "瑶族",
-      "written": {
-        "en": "Mien",
-        "th": "เมี่ยน"
-      }
-    },
-    {
-      "said": "佤族",
-      "written": {
-        "en": "Wa"
-      }
-    },
-    {
-      "said": "景颇族",
-      "written": {
-        "en": "Kachin"
-      }
-    },
-    {
-      "said": "无国籍",
-      "written": {
-        "en": "stateless",
-        "th": "ไร้สัญชาติ"
-      }
-    },
-    {
-      "said": "替代种植",
-      "written": {}
-    },
-    {
-      "said": "皇家计划",
-      "written": {}
-    },
-    {
-      "said": "มหาวิทยาลัยเชียงใหม่",
-      "written": {
-        "zh": "清迈大学",
-        "en": "Chiang Mai University"
-      }
-    },
-    {
-      "said": "คณะสังคมศาสตร์",
-      "written": {
-        "zh": "社会科学院",
-        "en": "Faculty of Social Sciences"
-      }
-    },
-    {
-      "said": "มานุษยวิทยา",
-      "written": {
-        "zh": "人类学",
-        "en": "Anthropology"
-      }
-    },
-    {
-      "said": "ชาวเขา",
-      "written": {
-        "zh": "山地民族",
-        "en": "Hill tribes"
-      }
-    },
-    {
-      "said": "ไร่หมุนเวียน",
-      "written": {
-        "zh": "轮垦游耕",
-        "en": "Rotational farming"
-      }
-    },
-    {
-      "said": "แรงงานข้ามชาติ",
-      "written": {
-        "zh": "跨国劳工",
-        "en": "Migrant workers"
-      }
-    },
-    {
-      "said": "ผู้ลี้ภัย",
-      "written": {
-        "zh": "难民",
-        "en": "Refugees"
-      }
-    },
-    {
-      "said": "ลงพื้นที่",
-      "written": {
-        "zh": "下田野",
-        "en": "Fieldwork"
       }
     }
   ],
@@ -1012,10 +1057,6 @@
       "target": "悬浮"
     },
     {
-      "source": "suspended adulthood",
-      "target": "悬浮的成年"
-    },
-    {
       "source": "Self as Method",
       "target": "把自己作为方法"
     },
@@ -1024,80 +1065,24 @@
       "target": "全球猎身"
     },
     {
-      "source": "protocolized nearby",
-      "target": "协议化的附近"
-    },
-    {
-      "source": "geographic nearby",
-      "target": "地理的附近"
-    },
-    {
-      "source": "hyperlocal",
-      "target": "超地方"
-    },
-    {
-      "source": "agency",
-      "target": "能动性"
+      "source": "migration infrastructure",
+      "target": "移民基础设施"
     },
     {
       "source": "involution",
       "target": "内卷"
     },
     {
-      "source": "subsidiarity",
-      "target": "辅助性原则"
-    },
-    {
-      "source": "cortical homunculus",
-      "target": "皮层小人"
-    },
-    {
-      "source": "skin in the game",
-      "target": "切身利害"
-    },
-    {
-      "source": "referred pain",
-      "target": "牵涉痛"
-    },
-    {
-      "source": "protocol watching",
-      "target": "观察协议"
-    },
-    {
-      "source": "The Art of Not Being Governed",
-      "target": "逃避统治的艺术"
-    },
-    {
-      "source": "Seeing Like a State",
-      "target": "国家的视角"
-    },
-    {
-      "source": "Weapons of the Weak",
-      "target": "弱者的武器"
-    },
-    {
-      "source": "Political Systems of Highland Burma",
-      "target": "缅甸高地诸政治体系"
-    },
-    {
-      "source": "differential mode of association",
-      "target": "差序格局"
-    },
-    {
-      "source": "From the Soil",
-      "target": "乡土中国"
-    },
-    {
-      "source": "Imagined Communities",
-      "target": "想象的共同体"
-    },
-    {
-      "source": "thick description",
-      "target": "深描"
-    },
-    {
       "source": "ethnography",
       "target": "民族志"
+    },
+    {
+      "source": "multi-sited ethnography",
+      "target": "多点民族志"
+    },
+    {
+      "source": "fieldwork",
+      "target": "田野调查"
     },
     {
       "source": "participant observation",
@@ -1108,12 +1093,96 @@
       "target": "参与式行动研究"
     },
     {
-      "source": "moral economy",
-      "target": "道义经济"
+      "source": "thick description",
+      "target": "深描"
+    },
+    {
+      "source": "local knowledge",
+      "target": "地方性知识"
+    },
+    {
+      "source": "reflexivity",
+      "target": "反思性"
+    },
+    {
+      "source": "cultural relativism",
+      "target": "文化相对主义"
+    },
+    {
+      "source": "From the Soil",
+      "target": "乡土中国"
+    },
+    {
+      "source": "differential mode of association",
+      "target": "差序格局"
+    },
+    {
+      "source": "acquaintance society",
+      "target": "熟人社会"
     },
     {
       "source": "gift economy",
       "target": "礼物经济"
+    },
+    {
+      "source": "reciprocity",
+      "target": "互惠"
+    },
+    {
+      "source": "embeddedness",
+      "target": "嵌入性"
+    },
+    {
+      "source": "liminality",
+      "target": "阈限"
+    },
+    {
+      "source": "communitas",
+      "target": "交融"
+    },
+    {
+      "source": "Imagined Communities",
+      "target": "想象的共同体"
+    },
+    {
+      "source": "Seeing Like a State",
+      "target": "国家的视角"
+    },
+    {
+      "source": "Weapons of the Weak",
+      "target": "弱者的武器"
+    },
+    {
+      "source": "The Art of Not Being Governed",
+      "target": "逃避统治的艺术"
+    },
+    {
+      "source": "moral economy",
+      "target": "道义经济"
+    },
+    {
+      "source": "everyday resistance",
+      "target": "日常抵抗"
+    },
+    {
+      "source": "social capital",
+      "target": "社会资本"
+    },
+    {
+      "source": "weak ties",
+      "target": "弱连接"
+    },
+    {
+      "source": "public sphere",
+      "target": "公共领域"
+    },
+    {
+      "source": "third place",
+      "target": "第三空间"
+    },
+    {
+      "source": "governing the commons",
+      "target": "公地治理"
     },
     {
       "source": "community building",
@@ -1124,24 +1193,16 @@
       "target": "社会加速"
     },
     {
-      "source": "migration infrastructure",
-      "target": "移民基础设施"
+      "source": "resonance",
+      "target": "共鸣"
     },
     {
-      "source": "cosmolocalism",
-      "target": "世界在地主义"
-    },
-    {
-      "source": "homeschooling",
-      "target": "在家上学"
-    },
-    {
-      "source": "unschooling",
-      "target": "不上学"
+      "source": "The Burnout Society",
+      "target": "倦怠社会"
     }
   ],
   "source_file": null,
   "suggested_terms": [],
   "pinned": false,
-  "updated_at": 1795931117362
+  "updated_at": 1795951898973
 }

@@ -21,28 +21,40 @@ import {
 import { Icon } from '../ds/icons';
 import { Button, Pill } from '../ds/primitives';
 
-/** Safe SVG QR renderer using uqr's boolean matrix with direct React <rect> elements. */
+/** Safe SVG QR renderer using uqr's boolean matrix with integer-snapped module sizing and ISO 4-module quiet zone. */
 function QrSvg({ value, label }: { value: string; label: string }) {
-  const matrix = useMemo(() => encodeQr(value, { border: 2 }), [value]);
-  const cells: { x: number; y: number }[] = [];
-  for (let y = 0; y < matrix.size; y++) {
-    for (let x = 0; x < matrix.size; x++) {
-      if (matrix.data[y]?.[x]) cells.push({ x, y });
+  const { size, px, runs } = useMemo(() => {
+    const matrix = encodeQr(value, { border: 4 });
+    const scale = Math.max(4, Math.floor(228 / matrix.size));
+    const merged: { x: number; y: number; w: number }[] = [];
+    for (let y = 0; y < matrix.size; y++) {
+      let x = 0;
+      while (x < matrix.size) {
+        if (!matrix.data[y]?.[x]) {
+          x++;
+          continue;
+        }
+        let end = x + 1;
+        while (end < matrix.size && matrix.data[y]?.[end]) end++;
+        merged.push({ x, y, w: end - x });
+        x = end;
+      }
     }
-  }
+    return { size: matrix.size, px: matrix.size * scale, runs: merged };
+  }, [value]);
   return (
     <div className="qr">
       <svg
-        width={168}
-        height={168}
-        viewBox={`0 0 ${matrix.size} ${matrix.size}`}
+        width={px}
+        height={px}
+        viewBox={`0 0 ${size} ${size}`}
         role="img"
         aria-label={label}
         shapeRendering="crispEdges"
       >
-        <rect width={matrix.size} height={matrix.size} fill="#ffffff" />
-        {cells.map(({ x, y }) => (
-          <rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill="#0A0A0A" />
+        <rect width={size} height={size} fill="#ffffff" />
+        {runs.map(({ x, y, w }) => (
+          <rect key={`${x}-${y}`} x={x} y={y} width={w} height={1} fill="#0A0A0A" />
         ))}
       </svg>
     </div>

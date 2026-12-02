@@ -67,7 +67,7 @@ DEBT="$debt" LATER="$later" perl -e '
     my $n = scalar @found;
     if (!exists $owed{$file}) {
       for my $h (@found) {
-        print "$file:$h->[0]: channel built outside core/src/rt/queue.rs ($h->[1])\n";
+        print "$file:$h->[0]: channel built outside core/src/rt/queue.rs ($h->[1]) — Fix: use rt::queue::{bounded, threads, fanout} with an explicit Full policy\n";
         $bad = 1;
       }
       next;

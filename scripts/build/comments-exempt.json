@@ -1,0 +1,626 @@
+[
+  {
+    "file": "app/src/main.rs",
+    "max": 8
+  },
+  {
+    "file": "app/src/windows.rs",
+    "max": 16
+  },
+  {
+    "file": "app/tests/beat.rs",
+    "max": 20
+  },
+  {
+    "file": "app/tests/pump.rs",
+    "max": 29
+  },
+  {
+    "file": "app/tests/updates.rs",
+    "max": 1
+  },
+  {
+    "file": "app/tests/windows.rs",
+    "max": 29
+  },
+  {
+    "file": "core/src/ai/titles.rs",
+    "max": 5
+  },
+  {
+    "file": "core/src/ai/write.rs",
+    "max": 32
+  },
+  {
+    "file": "core/src/app/core.rs",
+    "max": 3
+  },
+  {
+    "file": "core/src/app/hub.rs",
+    "max": 7
+  },
+  {
+    "file": "core/src/app/proto.rs",
+    "max": 17
+  },
+  {
+    "file": "core/src/app/recording.rs",
+    "max": 10
+  },
+  {
+    "file": "core/src/app/work/cloud.rs",
+    "max": 1
+  },
+  {
+    "file": "core/src/app/work/desk.rs",
+    "max": 9
+  },
+  {
+    "file": "core/src/app/work/local.rs",
+    "max": 1
+  },
+  {
+    "file": "core/src/capture/audio.rs",
+    "max": 17
+  },
+  {
+    "file": "core/src/capture/audio/file.rs",
+    "max": 7
+  },
+  {
+    "file": "core/src/capture/clock.rs",
+    "max": 2
+  },
+  {
+    "file": "core/src/capture/tape.rs",
+    "max": 3
+  },
+  {
+    "file": "core/src/id/keys.rs",
+    "max": 4
+  },
+  {
+    "file": "core/src/knowledge/topic.rs",
+    "max": 7
+  },
+  {
+    "file": "core/src/live/frame.rs",
+    "max": 4
+  },
+  {
+    "file": "core/src/live/lane.rs",
+    "max": 52
+  },
+  {
+    "file": "core/src/live/lang.rs",
+    "max": 13
+  },
+  {
+    "file": "core/src/live/lines.rs",
+    "max": 10
+  },
+  {
+    "file": "core/src/out/city.rs",
+    "max": 15
+  },
+  {
+    "file": "core/src/record/adopt.rs",
+    "max": 13
+  },
+  {
+    "file": "core/src/record/migrate.rs",
+    "max": 14
+  },
+  {
+    "file": "core/src/record/retain.rs",
+    "max": 1
+  },
+  {
+    "file": "core/src/record/shelf.rs",
+    "max": 18
+  },
+  {
+    "file": "core/src/rt/keep.rs",
+    "max": 1
+  },
+  {
+    "file": "core/src/rt/stats.rs",
+    "max": 1
+  },
+  {
+    "file": "core/src/rt/water.rs",
+    "max": 4
+  },
+  {
+    "file": "core/src/view/index.rs",
+    "max": 19
+  },
+  {
+    "file": "core/src/view/query.rs",
+    "max": 3
+  },
+  {
+    "file": "core/tests/adopt.rs",
+    "max": 76
+  },
+  {
+    "file": "core/tests/app.rs",
+    "max": 98
+  },
+  {
+    "file": "core/tests/audio.rs",
+    "max": 86
+  },
+  {
+    "file": "core/tests/bench/mic.rs",
+    "max": 6
+  },
+  {
+    "file": "core/tests/bench/mod.rs",
+    "max": 4
+  },
+  {
+    "file": "core/tests/bench/service.rs",
+    "max": 5
+  },
+  {
+    "file": "core/tests/bench/speech.rs",
+    "max": 1
+  },
+  {
+    "file": "core/tests/callback.rs",
+    "max": 5
+  },
+  {
+    "file": "core/tests/city.rs",
+    "max": 6
+  },
+  {
+    "file": "core/tests/clock.rs",
+    "max": 3
+  },
+  {
+    "file": "core/tests/export.rs",
+    "max": 1
+  },
+  {
+    "file": "core/tests/frame.rs",
+    "max": 15
+  },
+  {
+    "file": "core/tests/glossary.rs",
+    "max": 8
+  },
+  {
+    "file": "core/tests/host.rs",
+    "max": 50
+  },
+  {
+    "file": "core/tests/identity.rs",
+    "max": 51
+  },
+  {
+    "file": "core/tests/keep.rs",
+    "max": 13
+  },
+  {
+    "file": "core/tests/keys.rs",
+    "max": 9
+  },
+  {
+    "file": "core/tests/knowledge.rs",
+    "max": 28
+  },
+  {
+    "file": "core/tests/lang.rs",
+    "max": 15
+  },
+  {
+    "file": "core/tests/lines.rs",
+    "max": 25
+  },
+  {
+    "file": "core/tests/live.rs",
+    "max": 86
+  },
+  {
+    "file": "core/tests/liveness.rs",
+    "max": 119
+  },
+  {
+    "file": "core/tests/migrate.rs",
+    "max": 15
+  },
+  {
+    "file": "core/tests/migrate_scale.rs",
+    "max": 53
+  },
+  {
+    "file": "core/tests/notes.rs",
+    "max": 12
+  },
+  {
+    "file": "core/tests/queue.rs",
+    "max": 4
+  },
+  {
+    "file": "core/tests/recording.rs",
+    "max": 2
+  },
+  {
+    "file": "core/tests/retain.rs",
+    "max": 16
+  },
+  {
+    "file": "core/tests/shelf.rs",
+    "max": 4
+  },
+  {
+    "file": "core/tests/signal.rs",
+    "max": 1
+  },
+  {
+    "file": "core/tests/stats.rs",
+    "max": 9
+  },
+  {
+    "file": "core/tests/supervise.rs",
+    "max": 13
+  },
+  {
+    "file": "core/tests/takes.rs",
+    "max": 23
+  },
+  {
+    "file": "core/tests/tape.rs",
+    "max": 10
+  },
+  {
+    "file": "core/tests/titles.rs",
+    "max": 22
+  },
+  {
+    "file": "core/tests/topic.rs",
+    "max": 38
+  },
+  {
+    "file": "core/tests/view.rs",
+    "max": 75
+  },
+  {
+    "file": "core/tests/view_scale.rs",
+    "max": 25
+  },
+  {
+    "file": "core/tests/water.rs",
+    "max": 7
+  },
+  {
+    "file": "core/tests/write.rs",
+    "max": 31
+  },
+  {
+    "file": "log/src/hear.rs",
+    "max": 1
+  },
+  {
+    "file": "log/src/sink.rs",
+    "max": 2
+  },
+  {
+    "file": "server/src/city.rs",
+    "max": 9
+  },
+  {
+    "file": "server/src/ledger.rs",
+    "max": 5
+  },
+  {
+    "file": "server/src/lib.rs",
+    "max": 1
+  },
+  {
+    "file": "server/src/main.rs",
+    "max": 7
+  },
+  {
+    "file": "server/tests/auth.rs",
+    "max": 8
+  },
+  {
+    "file": "server/tests/cities.rs",
+    "max": 12
+  },
+  {
+    "file": "server/tests/claims.rs",
+    "max": 6
+  },
+  {
+    "file": "server/tests/common/mod.rs",
+    "max": 1
+  },
+  {
+    "file": "server/tests/grants.rs",
+    "max": 6
+  },
+  {
+    "file": "server/tests/leases.rs",
+    "max": 9
+  },
+  {
+    "file": "server/tests/log.rs",
+    "max": 2
+  },
+  {
+    "file": "server/tests/quota.rs",
+    "max": 16
+  },
+  {
+    "file": "server/tests/relay.rs",
+    "max": 3
+  },
+  {
+    "file": "server/tests/rooms.rs",
+    "max": 17
+  },
+  {
+    "file": "ui/dev/key.ts",
+    "max": 1
+  },
+  {
+    "file": "ui/dev/mock.ts",
+    "max": 4
+  },
+  {
+    "file": "ui/dev/rooms.ts",
+    "max": 5
+  },
+  {
+    "file": "ui/dev/talk.ts",
+    "max": 1
+  },
+  {
+    "file": "ui/src/bus/channel.ts",
+    "max": 7
+  },
+  {
+    "file": "ui/src/bus/identity.ts",
+    "max": 6
+  },
+  {
+    "file": "ui/src/bus/query.ts",
+    "max": 6
+  },
+  {
+    "file": "ui/src/bus/vitals.ts",
+    "max": 2
+  },
+  {
+    "file": "ui/src/captions/CaptionsWindow.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/src/ds/primitives.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/src/main.tsx",
+    "max": 2
+  },
+  {
+    "file": "ui/src/pages/CaptionScenesPanel.tsx",
+    "max": 3
+  },
+  {
+    "file": "ui/src/pages/CityEventPicker.tsx",
+    "max": 3
+  },
+  {
+    "file": "ui/src/pages/FileArchiveCard.tsx",
+    "max": 8
+  },
+  {
+    "file": "ui/src/pages/HomePage.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/src/pages/HostPage.tsx",
+    "max": 7
+  },
+  {
+    "file": "ui/src/pages/IdentitySheet.tsx",
+    "max": 4
+  },
+  {
+    "file": "ui/src/pages/KnowledgePage.tsx",
+    "max": 8
+  },
+  {
+    "file": "ui/src/pages/LibraryPage.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/src/pages/LiveCaptions.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/src/pages/LivePage.tsx",
+    "max": 4
+  },
+  {
+    "file": "ui/src/pages/ReaderPage.tsx",
+    "max": 3
+  },
+  {
+    "file": "ui/src/shell/Shell.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/src/shell/Sidebar.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/src/viewer/ViewerPage.tsx",
+    "max": 1
+  },
+  {
+    "file": "ui/tests/bus.test.ts",
+    "max": 26
+  },
+  {
+    "file": "ui/tests/captions_viewer.test.tsx",
+    "max": 34
+  },
+  {
+    "file": "ui/tests/dom.ts",
+    "max": 5
+  },
+  {
+    "file": "ui/tests/home_live.test.tsx",
+    "max": 14
+  },
+  {
+    "file": "ui/tests/host_outbound.test.tsx",
+    "max": 24
+  },
+  {
+    "file": "ui/tests/identity_sheet.test.tsx",
+    "max": 26
+  },
+  {
+    "file": "ui/tests/knowledge.test.tsx",
+    "max": 23
+  },
+  {
+    "file": "ui/tests/library_settings.test.tsx",
+    "max": 31
+  },
+  {
+    "file": "ui/tests/motion.test.ts",
+    "max": 4
+  },
+  {
+    "file": "ui/tests/result_reader.test.tsx",
+    "max": 15
+  },
+  {
+    "file": "ui/tests/reveal.test.ts",
+    "max": 5
+  },
+  {
+    "file": "ui/tests/room.test.ts",
+    "max": 4
+  },
+  {
+    "file": "ui/tests/scale_i8.test.tsx",
+    "max": 17
+  },
+  {
+    "file": "ui/tests/shell.test.tsx",
+    "max": 11
+  },
+  {
+    "file": "ui/tests/titles.test.tsx",
+    "max": 11
+  },
+  {
+    "file": "ui/tests/vitals.test.ts",
+    "max": 7
+  },
+  {
+    "file": "ui/tests/words.test.ts",
+    "max": 8
+  },
+  {
+    "file": "zu/src/cid.rs",
+    "max": 1
+  },
+  {
+    "file": "zu/src/city.rs",
+    "max": 7
+  },
+  {
+    "file": "zu/src/did.rs",
+    "max": 15
+  },
+  {
+    "file": "zu/src/key.rs",
+    "max": 4
+  },
+  {
+    "file": "zu/src/lib.rs",
+    "max": 19
+  },
+  {
+    "file": "zu/src/login.rs",
+    "max": 2
+  },
+  {
+    "file": "zu/src/model.rs",
+    "max": 4
+  },
+  {
+    "file": "zu/src/pack.rs",
+    "max": 2
+  },
+  {
+    "file": "zu/src/query.rs",
+    "max": 2
+  },
+  {
+    "file": "zu/src/record.rs",
+    "max": 2
+  },
+  {
+    "file": "zu/tests/auth.rs",
+    "max": 8
+  },
+  {
+    "file": "zu/tests/blob.rs",
+    "max": 8
+  },
+  {
+    "file": "zu/tests/cid.rs",
+    "max": 1
+  },
+  {
+    "file": "zu/tests/city.rs",
+    "max": 1
+  },
+  {
+    "file": "zu/tests/did.rs",
+    "max": 41
+  },
+  {
+    "file": "zu/tests/key.rs",
+    "max": 6
+  },
+  {
+    "file": "zu/tests/login.rs",
+    "max": 17
+  },
+  {
+    "file": "zu/tests/model.rs",
+    "max": 8
+  },
+  {
+    "file": "zu/tests/oplog/mod.rs",
+    "max": 1
+  },
+  {
+    "file": "zu/tests/pack.rs",
+    "max": 20
+  },
+  {
+    "file": "zu/tests/path.rs",
+    "max": 5
+  },
+  {
+    "file": "zu/tests/query.rs",
+    "max": 14
+  },
+  {
+    "file": "zu/tests/record.rs",
+    "max": 28
+  }
+]

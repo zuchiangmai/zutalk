@@ -26,7 +26,7 @@ perl -e '
       next if $line =~ /^\s*\/\//;
       $line =~ s/(^|\s)\/\/.*$//;
       if ($line =~ /\bClient::(?:new|builder)\s*\(/) {
-        print "$file:$n: unbounded HTTP client construction forbidden outside core/src/rt/http.rs\n";
+        print "$file:$n: unbounded HTTP client construction forbidden outside core/src/rt/http.rs — Fix: build outbound HTTP clients via core/src/rt/http.rs\n";
         $bad = 1;
       }
     }

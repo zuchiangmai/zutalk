@@ -49,7 +49,7 @@ DEBT="$debt" LATER="$later" perl -e '
     my $n = scalar @found;
     if (!exists $owed{$file}) {
       for my $h (@found) {
-        print "$file:$h->[0]: task/thread spawned outside core/src/rt/supervise.rs ($h->[1])\n";
+        print "$file:$h->[0]: task/thread spawned outside core/src/rt/supervise.rs ($h->[1]) — Fix: spawn through rt::supervise with a name and watermark\n";
         $bad = 1;
       }
       next;
