@@ -362,6 +362,8 @@
   "settings.quota_section": "Quota et clés",
   "settings.quota_community": "Quota communautaire",
   "settings.quota_resets_daily": "Réinitialisé chaque jour",
+  "settings.quota_resets_monthly": "Réinitialisé chaque mois",
+  "settings.quota_lanes": "Tarif {0} voies",
   "settings.quota_refresh": "Actualiser",
   "settings.quota_service_soniox": "Sous-titres",
   "settings.quota_service_openrouter": "IA",

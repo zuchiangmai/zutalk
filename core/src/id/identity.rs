@@ -5,7 +5,8 @@
 
 use crate::capture::clock::wall_ms;
 use crate::id::keys::{
-    self, CREATE_WAIT_MS, Me, SIGN_IN_OFFLINE_TRIES_TIMES, SIGN_IN_POLL_MS, SIGN_IN_WAIT_MS, SignIn,
+    self, CREATE_WAIT_MS, Me, SIGN_IN_OFFLINE_TRIES_TIMES, SIGN_IN_WAIT_MS, SignIn,
+    retry_after_seconds, sign_in_poll_ms,
 };
 use crate::rt::supervise::End;
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
@@ -186,10 +187,12 @@ pub async fn receive_sign_in(
     http: &Client,
     directory: &str,
 ) -> Result<PendingSignIn, End> {
-    let (deadline, offline) = (wall_ms() + SIGN_IN_WAIT_MS, |_| End::Retry("offline"));
+    let started_ms = wall_ms();
+    let (deadline, offline) = (started_ms + SIGN_IN_WAIT_MS, |_| End::Retry("offline"));
     let mut offline_tries = 0u32;
+    let mut busy_streak = 0u32;
     let sealed = loop {
-        match http.get(sign_in.relay_room()).send().await {
+        let (status_code, retry_after_s) = match http.get(sign_in.relay_room()).send().await {
             Ok(reply) => {
                 offline_tries = 0;
                 let status = reply.status();
@@ -203,15 +206,29 @@ pub async fn receive_sign_in(
                 if !transient || wall_ms() >= deadline {
                     return Err(End::Fatal("id.expired"));
                 }
+                if status == StatusCode::NOT_FOUND {
+                    busy_streak = 0;
+                } else {
+                    busy_streak = busy_streak.saturating_add(1);
+                }
+                (Some(status.as_u16()), retry_after_seconds(reply.headers()))
             }
             Err(err) => {
                 if offline_tries >= SIGN_IN_OFFLINE_TRIES_TIMES || wall_ms() >= deadline {
                     return Err(offline(err));
                 }
                 offline_tries += 1;
+                (None, None)
             }
+        };
+        let now_ms = wall_ms();
+        if now_ms >= deadline {
+            return Err(End::Fatal("id.expired"));
         }
-        tokio::time::sleep(Duration::from_millis(SIGN_IN_POLL_MS)).await;
+        let elapsed_ms = now_ms.saturating_sub(started_ms);
+        let wait_ms = sign_in_poll_ms(status_code, retry_after_s, busy_streak, elapsed_ms);
+        let sleep_ms = wait_ms.min(deadline.saturating_sub(now_ms));
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
     };
     let received = sign_in.login_code().open(&sealed, None).map_err(|_| End::Fatal("id.sealed"))?;
     let url = did_doc_url(&received.did, directory)?;

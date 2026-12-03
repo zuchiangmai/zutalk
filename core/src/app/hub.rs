@@ -541,8 +541,9 @@ impl Hub {
                     self.state.quota = Some(quota);
                     if notify {
                         self.said.say("quota.refreshed");
+                    } else {
+                        self.maybe_warm_live();
                     }
-                    self.maybe_warm_live();
                 }
             }
             Msg::QuotaFailed(c) => return Err(c),

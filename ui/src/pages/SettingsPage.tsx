@@ -32,6 +32,19 @@ import { keyFromView } from '../ds/stateView';
 /** All four audio retention policies exposed by Settings (null = forever, 30d, 7d, 0 = delete after refined). */
 export const KEEP_OPTIONS: readonly (number | null)[] = [null, 30, 7, 0];
 
+const LIVE_MICROS_PER_LANE_SECOND = 50;
+
+/** Maps selected caption languages to concurrent Soniox stream lanes (1 for 1–2 langs, 3 for 3–4 langs). */
+export function captionLanesFor(shown: readonly string[]): 1 | 3 {
+  return Math.min(4, shown.length) >= 3 ? 3 : 1;
+}
+
+/** Converts remaining micro-dollar balance into remaining live-caption milliseconds at current lane count. */
+export function quotaRemainingMs(leftMicros: number, shown: readonly string[]): number {
+  const rate = LIVE_MICROS_PER_LANE_SECOND * captionLanesFor(shown);
+  return Math.floor(Math.max(0, leftMicros) / rate) * 1000;
+}
+
 /** Pure helper returning remaining percentage clamped to 0..100 for daily quota bars. */
 export function quotaPercent(remaining: number, limit: number): number {
   if (limit <= 0) return 0;
@@ -233,10 +246,15 @@ export function SettingsView({
                   <span style={{ fontSize: 14, fontWeight: 600 }}>
                     {t('settings.quota_community')}
                   </span>
-                  <Tag>{t('settings.quota_resets_daily')}</Tag>
+                  <Tag>{t('settings.quota_resets_monthly')}</Tag>
+                  {state.left !== null && (
+                    <Tag>{t('settings.quota_lanes', captionLanesFor(state.setup.shown))}</Tag>
+                  )}
                   <span className="spacer" />
                   {state.left !== null && (
-                    <span className="k num">{t('left', clock(state.left))}</span>
+                    <span className="k num">
+                      {t('left', clock(quotaRemainingMs(state.left, state.setup.shown)))}
+                    </span>
                   )}
                   <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
                 </div>

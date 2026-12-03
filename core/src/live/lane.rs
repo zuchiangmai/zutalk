@@ -765,6 +765,7 @@ impl<K: Keys> Conn<K> {
         // As it comes, never faster.
         let pcm: Vec<u8> = block.pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
         self.send(Message::binary(pcm)).await?;
+        self.lane.keys.note_live_sent_ms(u64::from(BLOCK_MS));
         self.lane.gauges.sent.set(u64::from(self.lane.edge));
         if behind {
             return Err(End::Retry("behind"));

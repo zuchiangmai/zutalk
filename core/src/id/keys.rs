@@ -11,7 +11,7 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use keyring_core::{Entry, Error};
 use reqwest::{
     Client, StatusCode,
-    header::{AUTHORIZATION, CONTENT_TYPE},
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -76,6 +76,8 @@ pub trait Keys: Send + Sync {
     fn city_svc(&self, _service: Service) -> Option<(Ours, Arc<AtomicU8>)> {
         None
     }
+    /// Records `ms` of realtime audio transmitted over a leased live-caption connection.
+    fn note_live_sent_ms(&self, _ms: u64) {}
 }
 
 /// Where secrets live when it is not the system's key store: a folder only this account may
@@ -365,10 +367,42 @@ pub(crate) const CREATE_WAIT_MS: u64 = 30_000;
 /// How often a sign-in asks the relay whether the other device has sent the key. Origin to
 /// be traced.
 pub(crate) const SIGN_IN_POLL_MS: u64 = 1_000;
+/// Fast-scan window before an idle sign-in relay room slows down its polling interval.
+pub(crate) const SIGN_IN_IDLE_AFTER_MS: u64 = 30_000;
+/// Idle sign-in relay polling interval once the fast-scan window has passed.
+pub(crate) const SIGN_IN_IDLE_POLL_MS: u64 = 2_000;
+/// Base backoff step when a sign-in relay answers with HTTP 408, 429, or 5xx without Retry-After.
+pub(crate) const SIGN_IN_BUSY_BASE_MS: u64 = 1_500;
+/// Upper bound on a single sign-in relay backoff sleep so pairing stays responsive.
+pub(crate) const SIGN_IN_MAX_BACKOFF_MS: u64 = 10_000;
 /// How long a sign-in code stays good: five minutes to scan it. Origin to be traced.
 pub(crate) const SIGN_IN_WAIT_MS: u64 = 300_000;
 /// The issuer says a connection's cap in seconds (`session_cap_s`); time here is in ms.
 const MS_PER_S: u64 = 1_000;
+
+/// Pure delay policy (in ms) before the next sign-in relay poll.
+pub fn sign_in_poll_ms(
+    status: Option<u16>,
+    retry_after_s: Option<u64>,
+    busy_streak: u32,
+    elapsed_ms: u64,
+) -> u64 {
+    if matches!(status, Some(408 | 429 | 500..=599)) {
+        if let Some(secs) = retry_after_s.filter(|s| *s > 0) {
+            return secs.saturating_mul(MS_PER_S).clamp(SIGN_IN_POLL_MS, SIGN_IN_MAX_BACKOFF_MS);
+        }
+        let shift = busy_streak.saturating_sub(1).min(3);
+        return (SIGN_IN_BUSY_BASE_MS << shift).min(SIGN_IN_MAX_BACKOFF_MS);
+    }
+    if elapsed_ms >= SIGN_IN_IDLE_AFTER_MS { SIGN_IN_IDLE_POLL_MS } else { SIGN_IN_POLL_MS }
+}
+
+pub(crate) fn retry_after_seconds(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
 
 /// A Zu identity made on this device for someone who has none (did-zu.md § DID Creation): a
 /// signing key, and a rotation key that is kept here too. Nothing is kept unless the
@@ -520,10 +554,12 @@ impl SignIn {
 
     /// Waits for the key, checks it is a current key of its DID, and keeps it.
     pub async fn finish(&self, http: &Client) -> Result<Me, End> {
-        let (deadline, offline) = (wall_ms() + SIGN_IN_WAIT_MS, |_| End::Retry("offline"));
+        let started_ms = wall_ms();
+        let (deadline, offline) = (started_ms + SIGN_IN_WAIT_MS, |_| End::Retry("offline"));
         let mut offline_tries = 0u32;
+        let mut busy_streak = 0u32;
         let sealed = loop {
-            match http.get(&self.relay_room).send().await {
+            let (status_code, retry_after_s) = match http.get(&self.relay_room).send().await {
                 Ok(reply) => {
                     offline_tries = 0;
                     let status = reply.status();
@@ -537,15 +573,29 @@ impl SignIn {
                     if !transient || wall_ms() >= deadline {
                         return Err(End::Fatal("id.expired"));
                     }
+                    if status == StatusCode::NOT_FOUND {
+                        busy_streak = 0;
+                    } else {
+                        busy_streak = busy_streak.saturating_add(1);
+                    }
+                    (Some(status.as_u16()), retry_after_seconds(reply.headers()))
                 }
                 Err(err) => {
                     if offline_tries >= SIGN_IN_OFFLINE_TRIES_TIMES || wall_ms() >= deadline {
                         return Err(offline(err));
                     }
                     offline_tries += 1;
+                    (None, None)
                 }
+            };
+            let now_ms = wall_ms();
+            if now_ms >= deadline {
+                return Err(End::Fatal("id.expired"));
             }
-            tokio::time::sleep(Duration::from_millis(SIGN_IN_POLL_MS)).await;
+            let elapsed_ms = now_ms.saturating_sub(started_ms);
+            let wait_ms = sign_in_poll_ms(status_code, retry_after_s, busy_streak, elapsed_ms);
+            let sleep_ms = wait_ms.min(deadline.saturating_sub(now_ms));
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         };
         let received = self.code.open(&sealed, None).map_err(|_| End::Fatal("id.sealed"))?;
         let url = did::url(&received.did, false).map_err(|_| End::Fatal("id.did"))?;
@@ -666,10 +716,14 @@ impl Ours {
         }
         Err(ZuSvcErr::End(match word {
             "quota" if text.contains("daily") => End::Fatal("keys.quota.daily"),
-            "quota" | "deny" => End::Fatal("keys.quota"),
+            "quota" => End::Fatal("keys.quota"),
+            "deny" => End::Fatal("keys.refused"),
             "full" => End::Fatal("keys.quota.daily"),
             "big" => End::Fatal("city.big"),
             "bad" => End::Fatal("request-refused"),
+            "busy" if text.contains("key is configured") => End::Fatal("keys.none"),
+            "busy" => End::Retry("busy"),
+            _ if status == StatusCode::TOO_MANY_REQUESTS => End::Retry("busy"),
             _ => End::Retry("server"),
         }))
     }
@@ -810,6 +864,7 @@ pub struct Chain {
     backend: Arc<AtomicU8>,
     live_gate: tokio::sync::Mutex<()>,
     live: Mutex<LiveSession>,
+    live_sent_ms: AtomicU64,
     left: AtomicU64,
     quota: Mutex<Option<Quota>>,
 }
@@ -822,6 +877,7 @@ impl Chain {
             backend: Arc::new(AtomicU8::new(BACKEND_UNKNOWN)),
             live_gate: tokio::sync::Mutex::new(()),
             live: Mutex::new(LiveSession::default()),
+            live_sent_ms: AtomicU64::new(0),
             left: AtomicU64::new(u64::MAX),
             quota: Mutex::new(None),
         }
@@ -839,6 +895,7 @@ impl Chain {
     /// Prepares a live-caption session with `lanes` concurrent WebSocket streams, reusing any
     /// fresh pre-warmed session of matching lane count or retiring stale pre-warmed sessions.
     pub fn begin_live(&self, lanes: usize) {
+        self.live_sent_ms.store(0, Relaxed);
         let target = lanes.clamp(1, MAX_LIVE_LANES);
         let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         guard.queued.retain(QueuedLease::is_fresh);
@@ -856,6 +913,12 @@ impl Chain {
         guard.lanes = target;
         guard.in_use = true;
         guard.queued.clear();
+    }
+
+    /// Drains and converts accumulated realtime audio ms sent across leased caption lanes into
+    /// whole billable lane-seconds.
+    pub fn live_sent_seconds(&self) -> u64 {
+        self.live_sent_ms.swap(0, Relaxed).div_ceil(MS_PER_S)
     }
 
     async fn settle_one(&self, issuer: &Ours, session_id: &str, used_lane_seconds: u64) -> bool {
@@ -942,10 +1005,11 @@ impl Chain {
         let mut args = BTreeMap::new();
         args.insert("lanes".into(), Value::Int(target as i64));
         args.insert("count".into(), Value::Int(target as i64));
+        args.insert("warm".into(), Value::Bool(true));
         let Some(val) = issuer.call_zu_svc("live", Value::Map(args), &self.backend).await? else {
             return Ok(());
         };
-        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, 0)?;
+        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, 0, false)?;
         let discard = {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.in_use && (guard.session_id.is_some() || guard.lanes != target) {
@@ -968,9 +1032,39 @@ impl Chain {
         Ok(())
     }
 
+    /// Retires any unused pre-warmed `zu-svc` live reservation at zero seconds so manual quota
+    /// refreshes report exact un-held balance and reclaim the daily call slot.
+    pub async fn retire_idle_warm(&self) {
+        let Some(issuer) = self.issuer.as_ref() else {
+            return;
+        };
+        if !self.is_zu_svc() {
+            return;
+        }
+        let _gate = self.live_gate.lock().await;
+        let idle_id = {
+            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.in_use {
+                None
+            } else {
+                guard.queued.clear();
+                guard.session_id.take()
+            }
+        };
+        if let Some(old_id) = idle_id {
+            if self.settle_one(issuer, &old_id, 0).await {
+                save_pending_settle(None);
+            } else {
+                let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.retired.push((old_id, 0));
+            }
+        }
+    }
+
     /// Settles the active `zu-svc` live-caption session at `used_lane_seconds`, refunding unused
     /// reserved time back to the resident's balance and persisting any retryable failure.
     pub async fn settle_live(&self, used_lane_seconds: u64) {
+        self.live_sent_ms.store(0, Relaxed);
         let Some(issuer) = self.issuer.as_ref() else {
             return;
         };
@@ -1062,6 +1156,7 @@ impl Chain {
         issuer: &Ours,
         val: &Value,
         used_seconds: u64,
+        update_quota: bool,
     ) -> Result<(String, Vec<QueuedLease>), End> {
         let Value::Map(map) = val else {
             return Err(End::Retry("server"));
@@ -1089,10 +1184,12 @@ impl Chain {
         if leases.is_empty() {
             return Err(End::Retry("server"));
         }
-        if let Some((left, q)) = quota::parse_zu_svc(val) {
-            self.set_quota(left, q);
-        } else if let Some(left) = val_u64(map, "left") {
-            self.left.store(left, Relaxed);
+        if update_quota {
+            if let Some((left, q)) = quota::parse_zu_svc(val) {
+                self.set_quota(left, q);
+            } else if let Some(left) = val_u64(map, "left") {
+                self.left.store(left, Relaxed);
+            }
         }
         let pending = PendingLiveSettle {
             did: issuer.me.did.clone(),
@@ -1142,7 +1239,7 @@ impl Chain {
         let Some(val) = reply else {
             return Ok(None);
         };
-        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, 0)?;
+        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, 0, true)?;
         let first = leases.remove(0).lease;
         {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1190,5 +1287,11 @@ impl Keys for Chain {
             return None;
         }
         Some((self.issuer.clone()?, self.backend.clone()))
+    }
+
+    fn note_live_sent_ms(&self, ms: u64) {
+        if !self.has_own(Service::Soniox) {
+            self.live_sent_ms.fetch_add(ms, Relaxed);
+        }
     }
 }

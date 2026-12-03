@@ -908,3 +908,190 @@ async fn pol_host_idle_prewarm_caches_keys_for_zero_wait_start() {
     app.session(|s| s.is_none()).await;
     ws_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pol_host_error_codes_warm_refresh_and_offline_ws_zero_settlement() {
+    use std::sync::atomic::AtomicU8;
+    use zutalk_core::id::keys::{BACKEND_UNKNOWN, Me, Ours};
+    use zutalk_core::rt::supervise::End;
+
+    let _store = STORE.lock().await;
+    store(true);
+    let server = MockServer::start().await;
+    let origin = server.uri();
+    let warm_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let settled = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+    let held_micros = Arc::new(Mutex::new(0i64));
+
+    {
+        let origin = origin.clone();
+        let held = held_micros.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/quota"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let hold = *held.lock().expect("lock");
+                drisl_reply(Value::Map(quota_fields(3_600_000 - hold)))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        let warm_flags = warm_flags.clone();
+        let held = held_micros.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/live"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let Value::Map(args) = Value::decode(&req.body).expect("DRISL live args") else {
+                    panic!("expected map");
+                };
+                let is_warm = matches!(args.get("warm"), Some(Value::Bool(true)));
+                warm_flags.lock().expect("lock").push(is_warm);
+                let hold = if is_warm { 45_000 } else { 540_000 };
+                *held.lock().expect("lock") = hold;
+                let mut out = quota_fields(3_600_000 - hold);
+                out.insert("session".into(), Value::Str("sess-warm-refresh".into()));
+                out.insert("keys".into(), Value::List(vec![Value::Str("temp:wr-1".into())]));
+                out.insert("sessionCapS".into(), Value::Int(if is_warm { 900 } else { 10_800 }));
+                drisl_reply(Value::Map(out))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    {
+        let origin = origin.clone();
+        let settled = settled.clone();
+        let held = held_micros.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/settle"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let Value::Map(args) = Value::decode(&req.body).expect("DRISL settle args") else {
+                    panic!("expected map");
+                };
+                let Some(Value::Str(sess)) = args.get("session") else { panic!("missing session") };
+                let Some(Value::Int(used)) = args.get("usedSeconds") else {
+                    panic!("missing usedSeconds");
+                };
+                *held.lock().expect("lock") = 0;
+                settled.lock().expect("lock").push((sess.clone(), *used));
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("left".into(), Value::Int(3_600_000 - used * 50)),
+                    ("alreadyClosed".into(), Value::Bool(false)),
+                ])))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let cfg =
+        Config { realtime: "ws://127.0.0.1:9".into(), ..config_on(dir.path(), &server.uri()) };
+    let mut app = App::with(cfg);
+    app.until(|s| s.left == Some(3_600_000)).await;
+
+    let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while warm_flags.lock().expect("lock").is_empty() {
+        assert!(tokio::time::Instant::now() < warm_deadline, "boot warm_live did not fire");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(warm_flags.lock().expect("lock").as_slice(), &[true]);
+
+    app.send(Command::RefreshQuota);
+    app.notice("quota.refreshed").await;
+    let refreshed = app.until(|s| s.left == Some(3_600_000)).await;
+    assert_eq!(refreshed.left, Some(3_600_000));
+    assert_eq!(
+        settled.lock().expect("lock").as_slice(),
+        &[("sess-warm-refresh".to_string(), 0)],
+        "manual RefreshQuota must retire idle pre-warm hold at 0s before querying quota"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        warm_flags.lock().expect("lock").len(),
+        1,
+        "manual RefreshQuota must not immediately place another idle warm hold"
+    );
+
+    settled.lock().expect("lock").clear();
+    app.send(Command::Start);
+    let _rec_id = app.session(|s| s.is_some()).await.expect("session").id;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while settled.lock().expect("lock").is_empty() {
+        assert!(tokio::time::Instant::now() < settle_deadline, "stop did not settle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        settled.lock().expect("lock")[0].1,
+        0,
+        "unreachable Soniox WebSocket must settle 0 transmitted seconds rather than local tape duration"
+    );
+    drop(app);
+
+    let err_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/deny"))
+        .respond_with(
+            ResponseTemplate::new(403).insert_header("content-type", DRISL_CT).set_body_bytes(
+                Value::Map(BTreeMap::from([
+                    ("err".into(), Value::Str("deny".into())),
+                    ("text".into(), Value::Str("not a resident".into())),
+                ]))
+                .encode(),
+            ),
+        )
+        .mount(&err_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/nokey"))
+        .respond_with(
+            ResponseTemplate::new(503).insert_header("content-type", DRISL_CT).set_body_bytes(
+                Value::Map(BTreeMap::from([
+                    ("err".into(), Value::Str("busy".into())),
+                    ("text".into(), Value::Str("no soniox key is configured for this city".into())),
+                ]))
+                .encode(),
+            ),
+        )
+        .mount(&err_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/ratelimit"))
+        .respond_with(
+            ResponseTemplate::new(503).insert_header("content-type", DRISL_CT).set_body_bytes(
+                Value::Map(BTreeMap::from([
+                    ("err".into(), Value::Str("busy".into())),
+                    ("text".into(), Value::Str("soniox rate limited (429)".into())),
+                ]))
+                .encode(),
+            ),
+        )
+        .mount(&err_server)
+        .await;
+
+    let ours = Ours {
+        server: err_server.uri(),
+        me: Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) },
+        http: zutalk_core::rt::http::client().expect("http"),
+    };
+    let backend = AtomicU8::new(BACKEND_UNKNOWN);
+    assert_eq!(
+        ours.call_zu_svc("deny", Value::Map(BTreeMap::new()), &backend).await,
+        Err(End::Fatal("keys.refused"))
+    );
+    assert_eq!(
+        ours.call_zu_svc("nokey", Value::Map(BTreeMap::new()), &backend).await,
+        Err(End::Fatal("keys.none"))
+    );
+    assert_eq!(
+        ours.call_zu_svc("ratelimit", Value::Map(BTreeMap::new()), &backend).await,
+        Err(End::Retry("busy"))
+    );
+}

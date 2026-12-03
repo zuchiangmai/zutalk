@@ -1199,7 +1199,7 @@ async fn receive_sign_in_and_finish_survive_transient_503_and_429_relay_blips() 
         fn respond(&self, _req: &Request) -> ResponseTemplate {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
                 0 => ResponseTemplate::new(503),
-                1 => ResponseTemplate::new(429),
+                1 => ResponseTemplate::new(429).insert_header("Retry-After", "1"),
                 2 => ResponseTemplate::new(404),
                 _ => ResponseTemplate::new(200).set_body_bytes(self.sealed.clone()),
             }
@@ -1223,4 +1223,23 @@ async fn receive_sign_in_and_finish_survive_transient_503_and_429_relay_blips() 
         .expect("receive_sign_in must retry transient 503/429 relay blips before deadline");
     assert_eq!(pending.did(), resident_did);
     assert_eq!(pending.handle(), Some("resilient.zuzalu.ink"));
+}
+
+#[test]
+fn sign_in_poll_ms_backs_off_on_rate_limits_and_slows_idle_room_polling() {
+    use zutalk_core::id::keys::sign_in_poll_ms;
+
+    assert_eq!(sign_in_poll_ms(Some(404), None, 0, 0), 1_000);
+    assert_eq!(sign_in_poll_ms(Some(404), None, 0, 29_999), 1_000);
+    assert_eq!(sign_in_poll_ms(Some(404), None, 0, 30_000), 2_000);
+    assert_eq!(sign_in_poll_ms(None, None, 0, 45_000), 2_000);
+
+    assert_eq!(sign_in_poll_ms(Some(429), None, 1, 5_000), 1_500);
+    assert_eq!(sign_in_poll_ms(Some(429), None, 2, 5_000), 3_000);
+    assert_eq!(sign_in_poll_ms(Some(503), None, 3, 5_000), 6_000);
+    assert_eq!(sign_in_poll_ms(Some(429), None, 4, 5_000), 10_000);
+    assert_eq!(sign_in_poll_ms(Some(429), None, 9, 5_000), 10_000);
+
+    assert_eq!(sign_in_poll_ms(Some(429), Some(4), 1, 5_000), 4_000);
+    assert_eq!(sign_in_poll_ms(Some(429), Some(60), 1, 5_000), 10_000);
 }

@@ -362,6 +362,8 @@
   "settings.quota_section": "Quota & keys",
   "settings.quota_community": "Community quota",
   "settings.quota_resets_daily": "Resets daily",
+  "settings.quota_resets_monthly": "Resets monthly",
+  "settings.quota_lanes": "{0}-lane rate",
   "settings.quota_refresh": "Refresh",
   "settings.quota_service_soniox": "Captions",
   "settings.quota_service_openrouter": "AI",

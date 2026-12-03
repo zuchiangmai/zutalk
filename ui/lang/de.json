@@ -362,6 +362,8 @@
   "settings.quota_section": "Kontingent & Schlüssel",
   "settings.quota_community": "Gemeinschaftskontingent",
   "settings.quota_resets_daily": "Täglich zurückgesetzt",
+  "settings.quota_resets_monthly": "Monatlich zurückgesetzt",
+  "settings.quota_lanes": "{0}-Spur-Tarif",
   "settings.quota_refresh": "Aktualisieren",
   "settings.quota_service_soniox": "Untertitel",
   "settings.quota_service_openrouter": "KI",

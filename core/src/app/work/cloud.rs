@@ -16,7 +16,6 @@ use crate::id::keys::{self, Chain, Keys, Ours, Secret, Service, Who};
 use crate::id::quota;
 use crate::knowledge::topic;
 use crate::live::frame::Frame;
-use crate::live::lane;
 use crate::live::lines::Line;
 use crate::out::host::{self, HOST_ARM_POLL_MS, HOST_KEEPALIVE_MS, HOST_SLOT_MS, Write};
 use crate::record::shelf::{About, Shelf, TitleBy};
@@ -111,6 +110,9 @@ pub(super) fn spawn_quota_net(
         info!("job.start", kind = "quota", job = seq, waited_ms = 0u64);
         let started = std::time::Instant::now();
         chain.flush_pending_settle().await;
+        if notify {
+            chain.retire_idle_warm().await;
+        }
         let outcome = quota::fetch_with(&ours, chain.backend()).await;
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
@@ -680,8 +682,7 @@ impl WriteCtx {
             }
             Ok(Some(about)) => {
                 if !on_write_task {
-                    let lanes = lane::plan(&about.shown).len().max(1) as u64;
-                    let used_s = u64::from(about.length_ms).div_ceil(1_000).saturating_mul(lanes);
+                    let used_s = self.keys.live_sent_seconds();
                     self.keys.settle_live(used_s).await;
                 }
                 let tape_dir = self.tape();
@@ -749,7 +750,8 @@ impl WriteCtx {
             }
             Ok(None) => {
                 if !on_write_task {
-                    self.keys.settle_live(0).await;
+                    let used_s = self.keys.live_sent_seconds();
+                    self.keys.settle_live(used_s).await;
                 }
                 let target = self
                     .index_sync
@@ -759,7 +761,8 @@ impl WriteCtx {
             }
             Err(_) => {
                 if !on_write_task {
-                    self.keys.settle_live(0).await;
+                    let used_s = self.keys.live_sent_seconds();
+                    self.keys.settle_live(used_s).await;
                 }
                 let target = self
                     .index_sync

@@ -362,6 +362,8 @@
   "settings.quota_section": "โควตาและคีย์",
   "settings.quota_community": "โควตาชุมชน",
   "settings.quota_resets_daily": "รีเซ็ตทุกวัน",
+  "settings.quota_resets_monthly": "รีเซ็ตทุกเดือน",
+  "settings.quota_lanes": "คิดตาม {0} ช่อง",
   "settings.quota_refresh": "รีเฟรช",
   "settings.quota_service_soniox": "ถอดเสียง",
   "settings.quota_service_openrouter": "AI",

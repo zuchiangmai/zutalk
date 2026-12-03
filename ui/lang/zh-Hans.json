@@ -362,6 +362,8 @@
   "settings.quota_section": "额度与密钥",
   "settings.quota_community": "社区额度",
   "settings.quota_resets_daily": "每天重置",
+  "settings.quota_resets_monthly": "每月重置",
+  "settings.quota_lanes": "按 {0} 路折算",
   "settings.quota_refresh": "刷新",
   "settings.quota_service_soniox": "出字",
   "settings.quota_service_openrouter": "AI",

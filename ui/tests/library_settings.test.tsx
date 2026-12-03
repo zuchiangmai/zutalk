@@ -28,8 +28,10 @@ import {
   LibraryView,
 } from '../src/pages/LibraryPage';
 import {
+  captionLanesFor,
   findServiceQuota,
   quotaPercent,
+  quotaRemainingMs,
   SettingsPage,
 } from '../src/pages/SettingsPage';
 import { installDomMocks } from './dom';
@@ -745,5 +747,82 @@ describe('SettingsPage', () => {
     expect(updateReady.disabled).toBe(false);
     fireEvent.click(updateReady);
     expect(sent).toContainEqual({ do: 'Update' });
+  });
+
+  it('settings_converts_micro_dollar_balance_dynamically_between_one_and_three_lanes', () => {
+    expect(captionLanesFor(['zh'])).toBe(1);
+    expect(captionLanesFor(['zh', 'en'])).toBe(1);
+    expect(captionLanesFor(['zh', 'en', 'th'])).toBe(3);
+    expect(captionLanesFor(['zh', 'en', 'th', 'ja'])).toBe(3);
+    expect(quotaRemainingMs(3_600_000, ['zh', 'en'])).toBe(72_000_000);
+    expect(quotaRemainingMs(3_600_000, ['zh', 'en', 'th'])).toBe(24_000_000);
+    let emit: (e: Event) => void = () => {};
+    const initial: State = {
+      ...EMPTY,
+      me: 'did:zu:7kq2mxw4abcdef1234f9a',
+      handle: 'demo.zuzalu.ink',
+      left: 3_600_000,
+      setup: {
+        ...EMPTY.setup,
+        shown: ['zh', 'en'],
+      },
+      quota: {
+        resets_at: Date.UTC(2026, 11, 4, 0, 0, 0),
+        services: [
+          { service: 'soniox', used: 0, limit: 40, remaining: 40 },
+          { service: 'openrouter', used: 0, limit: 120, remaining: 120 },
+        ],
+      },
+    };
+    const bus: Bus = {
+      async send() {},
+      async query(): Promise<QueryReply> {
+        return { version: 1, value: { view: 'Glossary', data: [] } };
+      },
+      listen(on) {
+        emit = on;
+        on({ kind: 'State', is: initial });
+        return () => {};
+      },
+    };
+
+    stopBus = startBus(bus);
+    render(<SettingsPage section="quota" />);
+
+    expect(screen.getByText('Resets monthly')).toBeTruthy();
+    expect(screen.getByText('1-lane rate')).toBeTruthy();
+    expect(screen.getByText('20:00:00 left')).toBeTruthy();
+
+    act(() => {
+      emit({
+        kind: 'State',
+        is: {
+          ...initial,
+          setup: {
+            ...initial.setup,
+            shown: ['zh', 'en', 'th'],
+          },
+        },
+      });
+    });
+
+    expect(screen.getByText('3-lane rate')).toBeTruthy();
+    expect(screen.getByText('6:40:00 left')).toBeTruthy();
+
+    act(() => {
+      emit({
+        kind: 'State',
+        is: {
+          ...initial,
+          setup: {
+            ...initial.setup,
+            shown: ['zh', 'en', 'th', 'ja'],
+          },
+        },
+      });
+    });
+
+    expect(screen.getByText('3-lane rate')).toBeTruthy();
+    expect(screen.getByText('6:40:00 left')).toBeTruthy();
   });
 });

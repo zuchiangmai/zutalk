@@ -362,6 +362,8 @@
   "settings.quota_section": "利用枠とキー",
   "settings.quota_community": "コミュニティ利用枠",
   "settings.quota_resets_daily": "毎日リセット",
+  "settings.quota_resets_monthly": "毎月リセット",
+  "settings.quota_lanes": "{0} レーン換算",
   "settings.quota_refresh": "更新",
   "settings.quota_service_soniox": "文字起こし",
   "settings.quota_service_openrouter": "AI",
