@@ -9,8 +9,9 @@
 #      Duration where it is used;
 #   4. the capacity of queue::bounded(, queue::threads(, queue::fanout( (the third argument) is
 #      an upper-case constant whose name ends in a unit;
-#   5. a constant whose name ends in a unit has a comment on its line or the line above: why it
-#      is that number, or where that is written down.
+#   5. a constant whose name ends in a unit has a `///` doc-comment on the line above (legacy
+#      same-line `//` comments remain accepted for ratcheted files): why it is that number, or
+#      where that is written down.
 # Tests are not checked. Comment lines are prose and are left out of 1-4. Each failure prints
 # file:line and what to do; the script exits non-zero.
 set -euo pipefail
@@ -104,7 +105,7 @@ UNITS="$units" perl -e '
       my $j = $i - 1;
       $j-- while $j >= 0 && $lines[$j] =~ /^\s*#\[/;
       next if $j >= 0 && $lines[$j] =~ /^\s*\/\//;
-      say_bad($file, $i + 1, "$name has a unit and no reason: say on its line or the one above why it is that number");
+      say_bad($file, $i + 1, "$name has a unit and no reason: write a '///' doc-comment on the line above saying why it is that number");
     }
   }
   exit $bad;

@@ -1,7 +1,8 @@
 # You are part of the ZuTalk build
 
-The repository is `/Users/kant/Zuzalu/zutalk`, and you work in it directly. The owner has asked for
-the whole project to be built to the standard in `docs/PLAN.md`. Two kinds of agent do the work:
+The repository is `/Users/kant/Zuzalu/zulangue` (`../zutalk` is a compatibility symlink to the same
+directory), and you work in it directly. The owner has asked for the whole project to be built to
+the standard in `docs/PLAN.md`. Two kinds of agent do the work:
 
 - a **planner and reviewer** (Claude Fable 5.2), who turns a phase of `docs/PLAN.md` into tasks,
   and afterwards reviews what was built;
@@ -23,8 +24,8 @@ it down where your instructions say, choose the reversible option, and carry on.
    the text, the states and the sample data. `GAP-2026-11-21.md` checks the design against the
    core as it stood on 2026-11-21.
 
-The 0.8 app is in `/Users/kant/Zuzalu/zulangue`. Read it for rules and test material only: never
-change it, and never copy its structure.
+The legacy 0.8 line lives on `release/0.8` in this repository. Read it for rules and test material
+only: never copy its structure.
 
 ## Standing rules for this build
 
@@ -36,8 +37,11 @@ change it, and never copy its structure.
   `npm test`. It takes a few minutes; run it, do not guess.
 - A test that fails only sometimes is a bug. Make it deterministic with a hand-turned clock, a
   fake port or the paused tokio clock. Do not just give it a longer timeout.
-- Docs go in Simplified Chinese, in the plain style of the existing docs. Code comments go in
-  short English, about why.
+- Docs go in Simplified Chinese, in the plain style of the existing docs. Zero inline `//` or
+  `/* */` comments in new code (`scripts/build/rules/comments.sh`); write short English `///` or
+  `//!` doc-comments in Rust (including above unit constants required by `numbers.sh`), exported
+  `/** */` JSDoc in TypeScript, and `// dropped: <why>` or `// before the log: <why>` only where
+  mandated.
 - What needs the owner (real devices, real keys, deployment, other repositories, the open
   questions in `DECISIONS.md`) is written down, not faked.
 - **Explicit and observable** (principle 10, `PLAN.md` §4.5) is part of every task, not a task of

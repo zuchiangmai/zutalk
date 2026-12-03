@@ -56,13 +56,12 @@ wrong change; stop and ask the owner.
 
 ## Rules
 
-- **No line caps.** The owner removed the per-module line budget on 2026-11-21 (`budget.toml`
-  and `scripts/budget.py` are gone). Principle 7 still holds: a module grows only for what it
-  must do, and no rule is dropped to keep it short.
+- **No line caps.** Principle 7 holds structurally: a module grows only for what it must do, and
+  no rule is dropped to keep it short.
 - **Tests live in `tests/` directories**, through the public API. Nothing under `src/` is test code.
 - **Rules do no IO.** Segmentation, clocks, policies and protocol state are functions of values:
-  time is a parameter, never read. IO stays in the few modules whose job it is (`tape`, `zu::pack`,
-  network ports).
+  time is a parameter, never read. IO stays in the few modules whose job it is (`capture::tape`,
+  `zu::pack`, network ports).
 - **Differences are data.** A language, an exporter, an error class is a row in a table, not a
   branch in the pipeline.
 - **Failure is a fact.** No panics on input, no swallowed errors; say what happened with a stable code.
@@ -86,7 +85,8 @@ wrong change; stop and ask the owner.
 - **Every long-running task is supervised and reports a watermark.** Tasks are started only
   through the supervision tree, with a name.
 - **Named numbers.** A timeout, capacity, budget or retry count is a named constant with its unit
-  in the name (`_MS`, `_BLOCKS`, `_BYTES`) and a comment saying why it is that number.
+  in the name (`_MS`, `_BLOCKS`, `_BYTES`) and a `///` doc-comment on the line above saying why it
+  is that number (`scripts/build/rules/numbers.sh` + `comments.sh`).
 - **Nothing dropped silently.** A discarded `Result` or failed send carries `// dropped: <why>`
   on the same line; if it matters, it is a failure with a code.
 - **Events, not prints.** Diagnostics go through `tracing` as structured events (`event` code,
@@ -95,7 +95,9 @@ wrong change; stop and ask the owner.
 - Commit only when the owner asks. The owner asked on 2026-11-21 for the whole build: during it,
   each finished task is committed locally on `main`; nothing is pushed, tagged or released.
 
-## The old repository
+## The 0.8 maintenance line
 
-The 0.8 app is in the sibling `zulangue` repository. It is the source of hard-won rules and of
-recorded test material, not of structure: read it to learn what must hold, then write it small.
+The `0.9.x` app lives on `main` in this repository (`zulangue`, with `../zutalk` symlinked here for
+compatibility and the initial build worktree archived under `../归档/zutalk-0.9.0`). The legacy `0.8`
+line lives on the `release/0.8` branch. Read `0.8` only as a source of hard-won rules and recorded
+test material, never of structure. Run `bash scripts/build/check.sh` to verify every gate.
