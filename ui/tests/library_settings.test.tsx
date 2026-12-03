@@ -549,6 +549,37 @@ describe('SettingsPage', () => {
     expect(container.querySelector('.quota-grid .bar i.warn')).toBeTruthy();
   });
 
+  it('settings_marks_granted_keys_exhausted_when_balance_is_zero', () => {
+    const state: State = {
+      ...EMPTY,
+      me: 'did:zu:7kq2mxw4abcdef1234f9a',
+      handle: 'demo.zuzalu.ink',
+      left: 0,
+      quota: null,
+      keys: [
+        ['soniox', 'Granted'],
+        ['openrouter', 'Granted'],
+      ],
+    };
+    const bus: Bus = {
+      async send() {},
+      async query(): Promise<QueryReply> {
+        return { version: 1, value: { view: 'Glossary', data: [] } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: state });
+        return () => {};
+      },
+    };
+
+    stopBus = startBus(bus);
+    render(<SettingsPage />);
+
+    expect(screen.queryByText(/not loaded yet/i)).toBeNull();
+    expect(screen.getAllByText('Quota used up')).toHaveLength(3);
+    expect(screen.queryByText('Granted quota')).toBeNull();
+  });
+
   it('settings_shows_local_adoption_banner_and_two_step_discard', () => {
     const sent: Command[] = [];
     const state: State = {
@@ -613,7 +644,7 @@ describe('SettingsPage', () => {
     render(<SettingsPage />);
 
     expect(screen.getByText('Local only')).toBeTruthy();
-    expect(screen.getByText('Sign in to view and use your daily community quota.')).toBeTruthy();
+    expect(screen.getByText('Sign in to view and use your community quota.')).toBeTruthy();
     expect(screen.getByText('Used first when set')).toBeTruthy();
 
     // Clicking identity entry opens IdentitySheet on demand.

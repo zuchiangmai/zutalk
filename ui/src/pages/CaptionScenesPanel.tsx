@@ -142,8 +142,8 @@ export function CaptionScenesView({
 
   const capwinClasses = [
     'capwin',
-    sceneClassName(prefs.scene),
-    prefs.scene === 'Band' && style.top ? 'top' : '',
+    style.fullscreen ? 'sc-stage' : sceneClassName(prefs.scene),
+    !style.fullscreen && prefs.scene === 'Band' && style.top ? 'top' : '',
     summary.stacked ? 'rows' : '',
     style.light ? 'light' : '',
     style.sans ? 'sans' : '',

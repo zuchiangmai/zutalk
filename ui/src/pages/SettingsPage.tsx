@@ -256,6 +256,7 @@ export function SettingsView({
                       {t('left', clock(quotaRemainingMs(state.left, state.setup.shown)))}
                     </span>
                   )}
+                  {state.left === 0 && <Tag tone="warn">{t('code.quota')}</Tag>}
                   <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
                 </div>
 
@@ -283,11 +284,11 @@ export function SettingsView({
                       );
                     })}
                   </div>
-                ) : (
+                ) : state.left === null ? (
                   <p className="k" style={{ margin: 0 }}>
                     {t('settings.quota_loading')}
                   </p>
-                )}
+                ) : null}
               </>
             ) : (
               <div className="line" style={{ minHeight: 0 }}>
@@ -304,6 +305,7 @@ export function SettingsView({
 
           {state.keys.map(([service, from]) => {
             const badge = keyFromView(from);
+            const grantedExhausted = from === 'Granted' && state.me !== null && state.left === 0;
             const inputVal = keyInputs[service] ?? '';
             const label =
               service === 'soniox'
@@ -330,7 +332,11 @@ export function SettingsView({
                 }}
               >
                 <span style={{ width: 96, fontWeight: 500 }}>{displayName}</span>
-                <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(badge.labelKey)}</Tag>
+                {grantedExhausted ? (
+                  <Tag tone="warn">{t('code.quota')}</Tag>
+                ) : (
+                  <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(badge.labelKey)}</Tag>
+                )}
                 <span className="spacer" />
                 <input
                   className="field"

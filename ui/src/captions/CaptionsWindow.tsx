@@ -136,7 +136,8 @@ export function CaptionsWindowView({
 }: CaptionsWindowViewProps) {
   const scene: CaptionScene = prefs ? prefs.scene : 'SelfView';
   const style: SceneStyle = prefs ? activeStyle(prefs) : FALLBACK_STYLE;
-  const isPresentation = scene === 'Band' || scene === 'Stage';
+  const isFullscreen = scene === 'Stage' || style.fullscreen;
+  const isPresentation = scene === 'Band' || isFullscreen;
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -234,16 +235,20 @@ export function CaptionsWindowView({
     onSelectScene('Band');
   }, [onSelectScene, scene]);
 
-  const toggleFilled = useCallback(() => {
-    setMenuOpen(false);
-    if (!onSelectScene) return;
-    onSelectScene(scene === 'Stage' ? 'SelfView' : 'Stage');
-  }, [onSelectScene, scene]);
-
   const restoreWindow = useCallback(() => {
     setMenuOpen(false);
     onSelectScene?.('SelfView');
   }, [onSelectScene]);
+
+  const toggleFilled = useCallback(() => {
+    setMenuOpen(false);
+    if (!onSelectScene) return;
+    if (isFullscreen) {
+      onSelectScene('SelfView');
+      return;
+    }
+    onSelectScene('Stage');
+  }, [isFullscreen, onSelectScene]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -286,7 +291,7 @@ export function CaptionsWindowView({
   const fontPx = effectiveFontPx(style, canvasSize.width, canvasSize.height, langCount, mode);
   const fontIsAuto = style.font_px == null;
   const adaptiveCols = computeAdaptiveColumns(canvasSize.width, langCount, fontPx, mode);
-  const stacked = scene === 'Stage' || adaptiveCols <= 1;
+  const stacked = isFullscreen || adaptiveCols <= 1;
   const lanesPerRow = mode === 'Conversation' ? Math.max(1, Math.ceil(langCount / adaptiveCols)) : 1;
   const maxLines = effectiveVisibleLines(style, scene, canvasSize.height, fontPx, mode, lanesPerRow);
 
@@ -589,7 +594,7 @@ export function CaptionsWindowView({
                   </div>
                   <hr />
                   <button type="button" role="menuitem" className="menu-i" onClick={toggleFilled}>
-                    <span>{scene === 'Stage' ? t('captions.restore') : t('captions.fill_screen')}</span>
+                    <span>{isFullscreen ? t('captions.restore') : t('captions.fill_screen')}</span>
                     <kbd className="cap-kbd">⌃⌘F</kbd>
                   </button>
                   <button type="button" role="menuitem" className="menu-i" onClick={toggleBanner}>
@@ -664,7 +669,18 @@ export function CaptionsWindow() {
   const handleSelectScene = (nextScene: CaptionScene, bannerRect?: WindowRect) => {
     if (!state) return;
     let nextCaption: CaptionPrefs = { ...state.setup.caption, scene: nextScene };
-    if (nextScene === 'Band') {
+    if (nextScene === 'SelfView') {
+      nextCaption = {
+        ...nextCaption,
+        scenes: {
+          ...nextCaption.scenes,
+          self_view: {
+            ...nextCaption.scenes.self_view,
+            fullscreen: false,
+          },
+        },
+      };
+    } else if (nextScene === 'Band') {
       nextCaption = {
         ...nextCaption,
         scenes: {
@@ -672,6 +688,7 @@ export function CaptionsWindow() {
           band: {
             ...nextCaption.scenes.band,
             click_through: false,
+            fullscreen: false,
             ...(bannerRect ? { geometry: bannerRect } : {}),
           },
         },
@@ -681,7 +698,12 @@ export function CaptionsWindow() {
         ...nextCaption,
         scenes: {
           ...nextCaption.scenes,
-          stage: { ...nextCaption.scenes.stage, click_through: false },
+          stage: {
+            ...nextCaption.scenes.stage,
+            click_through: false,
+            fullscreen: true,
+            geometry: null,
+          },
         },
       };
     }

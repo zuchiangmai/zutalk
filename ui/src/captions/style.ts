@@ -219,9 +219,9 @@ export function computeAdaptiveRows(
   );
 }
 
-/** Resolves visible line count per column: honors `style.lines` for SelfView/Band Audience strips and scales up on Stage or Conversation. */
+/** Resolves visible line count per column: honors `style.lines` for SelfView/Band Audience strips and scales up on Stage, fullscreen, or Conversation. */
 export function effectiveVisibleLines(
-  style: Pick<SceneStyle, 'lines'>,
+  style: Pick<SceneStyle, 'lines'> & { fullscreen?: boolean },
   scene: CaptionScene,
   height: number,
   fontPx: number,
@@ -229,7 +229,7 @@ export function effectiveVisibleLines(
   lanesPerRow = 1,
 ): number {
   const configured = Math.min(CAPTION_LINES_MAX, Math.max(CAPTION_LINES_MIN, style.lines));
-  if (scene === 'Stage' || mode === 'Conversation') {
+  if (scene === 'Stage' || style.fullscreen || mode === 'Conversation') {
     const adaptive = computeAdaptiveRows(height, fontPx, mode, lanesPerRow);
     return Math.max(configured, adaptive);
   }
@@ -283,7 +283,7 @@ export function sceneSummary(
   style: SceneStyle,
 ): { stacked: boolean; lines: number } {
   return {
-    stacked: scene === 'Stage',
+    stacked: scene === 'Stage' || style.fullscreen,
     lines: Math.min(CAPTION_LINES_MAX, Math.max(CAPTION_LINES_MIN, style.lines)),
   };
 }

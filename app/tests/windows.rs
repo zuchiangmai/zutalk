@@ -8,7 +8,8 @@ use zutalk::windows::{
     CAPTION_GEO_DEBOUNCE_MS, CaptionWindowOp, CaptionWindowSpec, CaptionWindowTracker,
     DEFAULT_SELF_VIEW_HEIGHT_PT, DEFAULT_SELF_VIEW_WIDTH_PT, DisplaySleep, FORCE_HIDE_OPS,
     GeometrySample, MacCaptionPolicy, MacCollectionMode, MacWindowLevel, ScreenPoints,
-    default_scene_frame_cocoa, macos_caption_policy, run_display_sleep, run_geometry_saver,
+    default_scene_frame_cocoa, macos_caption_policy, physical_rect_to_cocoa_points,
+    run_display_sleep, run_geometry_saver,
 };
 use zutalk_core::app::proto::{
     CAPTION_MAX_EXTENT_PX, CAPTION_MIN_HEIGHT_PX, CAPTION_MIN_WIDTH_PX, CaptionPrefs, CaptionScene,
@@ -227,6 +228,23 @@ fn default_scene_frame_cocoa_handles_negative_origin_secondary_monitors_accurate
     assert_eq!(band_bottom.y, -240.0);
     assert_eq!(band_bottom.width, 1920.0);
     assert_eq!(band_bottom.height, band_top.height);
+
+    let retina = physical_rect_to_cocoa_points(
+        WindowRect { x: 200, y: 120, width: 1800, height: 440 },
+        982.0,
+        2.0,
+    );
+    assert_eq!(
+        retina,
+        ScreenPoints { x: 100.0, y: 982.0 - 60.0 - 220.0, width: 900.0, height: 220.0 }
+    );
+
+    let fallback_scale = physical_rect_to_cocoa_points(
+        WindowRect { x: -300, y: 100, width: 900, height: 220 },
+        1080.0,
+        0.0,
+    );
+    assert_eq!(fallback_scale, ScreenPoints { x: -300.0, y: 760.0, width: 900.0, height: 220.0 });
 }
 
 #[tokio::test(start_paused = true)]

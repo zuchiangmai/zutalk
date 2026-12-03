@@ -171,9 +171,14 @@ fn main() {
                 move |ops| windows::apply_captions(&handle_captions, ops),
             );
             if let Some(main_win) = app.get_webview_window("main") {
+                windows::sync_macos_webview_bounds(&main_win);
                 let main_close_handle = app.handle().clone();
                 let main_win_hide = main_win.clone();
+                let main_win_resize = main_win.clone();
                 main_win.on_window_event(move |event| match event {
+                    WindowEvent::Resized(_) => {
+                        windows::sync_macos_webview_bounds(&main_win_resize);
+                    }
                     WindowEvent::CloseRequested { api, .. } => {
                         let _ = windows::hide_captions(&main_close_handle); // dropped: immediate idempotent OS hide when main window closes
                         let sent = main_close_handle
@@ -206,6 +211,7 @@ fn main() {
                 let (geo_tx, geo_rx) =
                     tokio::sync::watch::channel::<Option<windows::GeometrySample>>(None);
                 let close_handle = app.handle().clone();
+                let cap_win_resize = cap_win.clone();
                 cap_win.on_window_event(move |event| match event {
                     WindowEvent::Moved(pos) => {
                         geo_tx.send_modify(|slot| {
@@ -213,6 +219,7 @@ fn main() {
                         });
                     }
                     WindowEvent::Resized(size) => {
+                        windows::sync_macos_webview_bounds(&cap_win_resize);
                         geo_tx.send_modify(|slot| {
                             slot.get_or_insert_with(Default::default)
                                 .merge_resize(size.width, size.height);

@@ -168,6 +168,19 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
 
     expect(sceneSummary('Stage', updated.scenes.stage)).toEqual({ stacked: true, lines: 3 });
     expect(sceneSummary('Band', updated.scenes.band)).toEqual({ stacked: false, lines: 1 });
+    expect(sceneSummary('SelfView', { ...updated.scenes.self_view, fullscreen: true })).toEqual({
+      stacked: true,
+      lines: 2,
+    });
+    expect(
+      effectiveVisibleLines(
+        { lines: 2, fullscreen: true },
+        'SelfView',
+        900,
+        30,
+        'Audience',
+      ),
+    ).toBeGreaterThan(2);
   });
 
   it('CaptionScenesView_switches_3_scenes_without_Facing_and_syncs_spoken_and_shown', () => {

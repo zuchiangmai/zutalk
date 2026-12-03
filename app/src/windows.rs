@@ -33,6 +33,22 @@ pub struct ScreenPoints {
     pub height: f64,
 }
 
+/// Converts a physical top-left pixel rectangle into macOS Cocoa bottom-left points using the
+/// primary screen height in points and the window's backing display factor.
+pub fn physical_rect_to_cocoa_points(
+    rect: WindowRect,
+    primary_height_pt: f64,
+    backing_scale: f64,
+) -> ScreenPoints {
+    let scale = if backing_scale > 0.0 && backing_scale.is_finite() { backing_scale } else { 1.0 };
+    let width = f64::from(rect.width) / scale;
+    let height = f64::from(rect.height) / scale;
+    let x = f64::from(rect.x) / scale;
+    let top_y = f64::from(rect.y) / scale;
+    let y = primary_height_pt - top_y - height;
+    ScreenPoints { x, y, width, height }
+}
+
 /// Pure Cocoa-point frame layout for unplaced scenes (`geometry == None`), handling negative-origin
 /// secondary monitors and mixed-DPI setups without WebView `devicePixelRatio` coordinate drift.
 pub fn default_scene_frame_cocoa(
@@ -402,6 +418,105 @@ pub async fn run_geometry_saver<F>(
     }
 }
 
+/// Synchronizes the macOS `NSWindow` content view and `WKWebView` subview bounds to match the
+/// window frame on the OS main thread so entering or exiting fullscreen never leaves the webview
+/// pinned at its prior size.
+pub fn sync_macos_webview_bounds(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let win = window.clone();
+        let dispatch = window.run_on_main_thread(move || {
+            sync_macos_content_bounds_on_main(&win);
+        });
+        let _ = dispatch; // dropped: fire-and-forget main-thread layout sync fails only during shutdown
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window; // dropped: non-macOS platforms resize webview surfaces natively
+}
+
+/// Borrows the Tauri-owned `NSWindow` and `MainThreadMarker` strictly on the macOS main thread.
+#[cfg(target_os = "macos")]
+fn with_ns_window_on_main<R>(
+    window: &tauri::WebviewWindow,
+    f: impl FnOnce(&objc2_app_kit::NSWindow, objc2::MainThreadMarker) -> R,
+) -> Option<R> {
+    let raw = window.ns_window().ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    let ns_win = unsafe { &*(raw as *const objc2_app_kit::NSWindow) };
+    let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+    Some(f(ns_win, mtm))
+}
+
+#[cfg(target_os = "macos")]
+fn sync_macos_content_bounds_on_main(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::NSAutoresizingMaskOptions;
+
+    with_ns_window_on_main(window, |ns_win, _| {
+        let Some(content_view) = ns_win.contentView() else {
+            return;
+        };
+        let target_size = ns_win.contentRectForFrameRect(ns_win.frame()).size;
+        if content_view.frame().size != target_size {
+            content_view.setFrameSize(target_size);
+        }
+        let mask = NSAutoresizingMaskOptions::ViewWidthSizable
+            | NSAutoresizingMaskOptions::ViewHeightSizable;
+        content_view.setAutoresizingMask(mask);
+        content_view.setAutoresizesSubviews(true);
+        let bounds = content_view.bounds();
+        for subview in content_view.subviews() {
+            subview.setAutoresizingMask(mask);
+            if subview.frame() != bounds {
+                subview.setFrame(bounds);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_physical_size_on_main(window: &tauri::WebviewWindow, width: u32, height: u32) {
+    with_ns_window_on_main(window, |ns_win, _| {
+        let backing = ns_win.backingScaleFactor();
+        let factor = if backing > 0.0 && backing.is_finite() { backing } else { 1.0 };
+        let mut frame = ns_win.frame();
+        let top_edge = frame.origin.y + frame.size.height;
+        frame.size.width = f64::from(width) / factor;
+        frame.size.height = f64::from(height) / factor;
+        frame.origin.y = top_edge - frame.size.height;
+        ns_win.setFrame_display_animate(frame, true, false);
+    });
+    sync_macos_content_bounds_on_main(window);
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_physical_position_on_main(window: &tauri::WebviewWindow, x: i32, y: i32) {
+    use objc2_app_kit::NSScreen;
+
+    with_ns_window_on_main(window, |ns_win, mtm| {
+        let screens = NSScreen::screens(mtm);
+        let Some(first) = screens.firstObject().or_else(|| NSScreen::mainScreen(mtm)) else {
+            return;
+        };
+        let primary_h = first.frame().size.height;
+        let backing = ns_win.backingScaleFactor();
+        let factor = if backing > 0.0 && backing.is_finite() { backing } else { 1.0 };
+        let mut frame = ns_win.frame();
+        let rect = WindowRect {
+            x,
+            y,
+            width: (frame.size.width * factor).round().max(1.0) as u32,
+            height: (frame.size.height * factor).round().max(1.0) as u32,
+        };
+        let pts = physical_rect_to_cocoa_points(rect, primary_h, factor);
+        frame.origin.x = pts.x;
+        frame.origin.y = pts.y;
+        ns_win.setFrame_display_animate(frame, true, false);
+    });
+    sync_macos_content_bounds_on_main(window);
+}
+
 /// Configures static creation-time invariants on the standalone captions window at startup without
 /// touching dynamic visibility or window ordering (which belong exclusively to `CaptionWindowTracker`).
 pub fn prepare_captions_window(window: &tauri::WebviewWindow) {
@@ -467,6 +582,7 @@ fn apply_macos_caption_policy_on_main(
         })
     {
         ns_win.setFrame_display_animate(screen.visibleFrame(), true, false);
+        sync_macos_content_bounds_on_main(window);
     }
     if policy.order_front {
         ns_win.orderFrontRegardless();
@@ -510,6 +626,7 @@ fn apply_macos_default_frame_on_main(
     frame.size.width = target.width;
     frame.size.height = target.height;
     ns_win.setFrame_display_animate(frame, true, false);
+    sync_macos_content_bounds_on_main(window);
 }
 
 #[cfg(target_os = "macos")]
@@ -526,6 +643,12 @@ fn apply_macos_visibility_on_main(window: &tauri::WebviewWindow, show: bool) {
     // Tauri for the lifetime of the app, and this helper runs strictly on the macOS main thread.
     let ns_win = unsafe { &*(raw as *const NSWindow) };
     if show {
+        if let Some(content_view) = ns_win.contentView() {
+            for subview in content_view.subviews() {
+                subview.setHidden(false);
+            }
+        }
+        sync_macos_content_bounds_on_main(window);
         ns_win.orderFrontRegardless();
     } else {
         ns_win.orderOut(None);
@@ -580,10 +703,26 @@ pub fn apply_captions(app: &AppHandle, ops: &[CaptionWindowOp]) -> CaptionWindow
                     }
                 }
                 CaptionWindowOp::SetSize { width, height } => {
-                    win.set_size(tauri::PhysicalSize::new(width, height))
+                    #[cfg(target_os = "macos")]
+                    {
+                        apply_macos_physical_size_on_main(&win, width, height);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        win.set_size(tauri::PhysicalSize::new(width, height))
+                    }
                 }
                 CaptionWindowOp::SetPosition { x, y } => {
-                    win.set_position(tauri::PhysicalPosition::new(x, y))
+                    #[cfg(target_os = "macos")]
+                    {
+                        apply_macos_physical_position_on_main(&win, x, y);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        win.set_position(tauri::PhysicalPosition::new(x, y))
+                    }
                 }
                 CaptionWindowOp::SetAlwaysOnTop(top) => {
                     #[cfg(target_os = "macos")]
@@ -600,16 +739,26 @@ pub fn apply_captions(app: &AppHandle, ops: &[CaptionWindowOp]) -> CaptionWindow
                 }
                 CaptionWindowOp::SetIgnoreCursorEvents(pass) => win.set_ignore_cursor_events(pass),
                 CaptionWindowOp::Show => {
-                    let show_res = win.show();
                     #[cfg(target_os = "macos")]
-                    apply_macos_visibility_on_main(&win, true);
-                    show_res
+                    {
+                        apply_macos_visibility_on_main(&win, true);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        win.show()
+                    }
                 }
                 CaptionWindowOp::Hide => {
-                    let hide_res = win.hide();
                     #[cfg(target_os = "macos")]
-                    apply_macos_visibility_on_main(&win, false);
-                    hide_res
+                    {
+                        apply_macos_visibility_on_main(&win, false);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        win.hide()
+                    }
                 }
             };
             let _ = res; // dropped: best-effort main-thread OS window mutation; failures are non-fatal

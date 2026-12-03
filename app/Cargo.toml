@@ -20,7 +20,7 @@ zutalk-log = { path = "../log" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWindow", "NSScreen"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWindow", "NSScreen", "NSView", "objc2-core-foundation"] }
 
 [dev-dependencies]
 base64 = "0.23.1"

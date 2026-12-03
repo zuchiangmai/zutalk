@@ -2431,10 +2431,16 @@ mark.hl-noted:hover {
 .qr {
   display: inline-grid;
   place-items: center;
+  max-width: 100%;
   padding: 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: #fff;
+}
+.qr svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
 }
 
 /* ---- standalone captions window & viewer ---- */
