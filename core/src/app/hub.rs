@@ -789,6 +789,7 @@ impl Hub {
                     }
                 }
             }
+            Command::HostCancel if !self.state.host.is_stoppable() => {}
             Command::HostCancel => {
                 let stop_gen = self.bump_host_gen();
                 let wait_gone = self.work.host_stop_room(stop_gen);
@@ -886,7 +887,7 @@ impl Hub {
                 self.work.discard_local()?;
             }
             Command::SignOut => {
-                if self.state.host.is_active() {
+                if self.state.host.is_stoppable() {
                     let stop_gen = self.bump_host_gen();
                     let wait_gone = self.work.host_stop_room(stop_gen);
                     self.set_host(HostStepEvent::Cancel { wait_gone }, "sign_out");
@@ -1125,7 +1126,7 @@ impl Hub {
             self.level_reg.set(SoundLevel::default());
             self.water_reg.change(|current| (*current != Water::default()).then(Water::default));
             self.refining.insert(id);
-            if self.state.host.is_active() {
+            if self.state.host.is_stoppable() {
                 let stop_gen = self.bump_host_gen();
                 let wait_gone = self.work.host_stop_room(stop_gen);
                 self.set_host(HostStepEvent::RecordingStopped { wait_gone }, "stop");

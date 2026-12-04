@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, advance, sleep};
+use tokio::time::{Instant, advance, sleep, timeout};
 use zutalk_core::rt::stats::Stats;
 use zutalk_core::rt::supervise::{
     AGAIN_LONGEST_MS, AGAIN_MS, Backoff, Broke, Effect, End, Part, RESTARTS_MOST_TIMES,
@@ -803,4 +803,24 @@ async fn trying_again_says_why_and_how_long_each_time() {
     .await;
     assert_eq!(fatal, Err(End::Fatal("key-refused")));
     assert!(fatal_waits.is_empty(), "fatal errors must not wait or invoke on_wait");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_starts_tasks_from_a_thread_outside_its_runtime() {
+    let tree = Tree::root("shell", Stats::new());
+    let (ran_tx, ran_rx) = oneshot::channel();
+    let from = tree.clone();
+    std::thread::spawn(move || {
+        from.spawn("shell.exit_host", async move {
+            ran_tx.send(()).expect("the test still holds the receiver");
+        });
+    })
+    .join()
+    .expect("starting a task off the runtime does not panic");
+    timeout(Duration::from_secs(5), ran_rx)
+        .await
+        .expect("it came in time")
+        .expect("the task ran on the tree's runtime");
+    tree.cancel();
+    tree.wait().await;
 }

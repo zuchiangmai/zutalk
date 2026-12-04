@@ -145,6 +145,9 @@ fn host_state_transition_table() {
     let stopping = host_step(&live_3, HostStepEvent::RecordingStopped { wait_gone: true });
     assert_eq!(stopping, HostState::Stopping);
     assert_eq!(host_step(&stopping, HostStepEvent::Viewers(1)), HostState::Stopping);
+    assert!(!stopping.is_stoppable());
+    assert!(!HostState::Idle.is_stoppable());
+    assert!(arming.is_stoppable());
     assert_eq!(host_step(&stopping, HostStepEvent::Stopped), HostState::Idle);
     assert_eq!(
         host_step(&live_local, HostStepEvent::RecordingStopped { wait_gone: false }),
@@ -408,6 +411,54 @@ async fn host_cancel_stop_recording_and_sign_out_all_send_gone_and_clear_lock() 
     app.send(Command::SignOut);
     viewer_c.until(|event, _| (event == "gone").then_some(())).await;
     app.until(|s| s.me.is_none() && s.host == HostState::Idle).await;
+    assert!(!dir.path().join(HOST_LOCK_FILE).exists());
+    assert_eq!(app.seen.refused(), 0);
+}
+
+async fn armed_with_a_viewer(app: &mut App) -> Viewer {
+    app.send(Command::HostArm { event: None, captions: true });
+    let link =
+        match app.until(|s| matches!(s.host, HostState::Armed { link: Some(_), .. })).await.host {
+            HostState::Armed { link: Some(l), .. } => l,
+            other => panic!("unexpected host state: {other:?}"),
+        };
+    let mut viewer = Viewer::open(&link).await;
+    viewer.until(|event, _| (event == "slot").then_some(())).await;
+    viewer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_stop_while_the_room_is_going_still_ends_hosting() {
+    let _store = STORE.lock().await;
+    store(true);
+    let (server, _kept) = serve().await;
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut app = App::with(config(dir.path(), &server));
+    app.until(|_| true).await;
+
+    let mut viewer = armed_with_a_viewer(&mut app).await;
+    app.send(Command::HostCancel);
+    app.send(Command::HostCancel);
+    viewer.until(|event, _| (event == "gone").then_some(())).await;
+    app.until(|s| s.host == HostState::Idle).await;
+    assert!(!app.core.is_hosting());
+
+    let mut viewer = armed_with_a_viewer(&mut app).await;
+    app.send(Command::Start);
+    app.session(|s| s.is_some_and(|s| s.outbound)).await;
+    app.send(Command::HostCancel);
+    app.send(Command::Stop);
+    viewer.until(|event, _| (event == "gone").then_some(())).await;
+    app.session(|s| s.is_none()).await;
+    app.until(|s| s.host == HostState::Idle).await;
+    assert!(!app.core.is_hosting());
+
+    let mut viewer = armed_with_a_viewer(&mut app).await;
+    app.send(Command::HostCancel);
+    app.send(Command::SignOut);
+    viewer.until(|event, _| (event == "gone").then_some(())).await;
+    app.until(|s| s.me.is_none() && s.host == HostState::Idle).await;
+    assert!(!app.core.is_hosting());
     assert!(!dir.path().join(HOST_LOCK_FILE).exists());
     assert_eq!(app.seen.refused(), 0);
 }

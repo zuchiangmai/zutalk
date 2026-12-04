@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
@@ -458,9 +459,11 @@ impl Drop for TaskGuard {
 
 /// A named tree of owned tasks (`P1.md` §3.13.10). Cancelling a tree cancels its children too;
 /// `wait` closes it against new tasks and waits for all tasks started on it and its children.
+/// Its tasks run on the runtime it was rooted in, so it may start them from any thread.
 #[derive(Clone)]
 pub struct Tree {
     name: &'static str,
+    runtime: Handle,
     tracker: TaskTracker,
     ancestors: Vec<TaskTracker>,
     token: CancellationToken,
@@ -472,13 +475,19 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Creates a root tree with its own running table and counters on `stats`.
+    /// Creates a root tree with its own running table and counters on `stats`, bound to the
+    /// Tokio runtime the caller is in.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime: a tree's tasks need one to run on.
     pub fn root(name: &'static str, stats: Stats) -> Tree {
         let started = stats.counter("task.started");
         let panics = stats.counter("task.panics");
         let tasks = stats.peak("tree.tasks");
         Tree {
             name,
+            runtime: Handle::current(),
             tracker: TaskTracker::new(),
             ancestors: Vec::new(),
             token: CancellationToken::new(),
@@ -497,6 +506,7 @@ impl Tree {
         ancestors.push(self.tracker.clone());
         Tree {
             name,
+            runtime: self.runtime.clone(),
             tracker: TaskTracker::new(),
             ancestors,
             token: self.token.child_token(),
@@ -597,7 +607,7 @@ impl Tree {
             }
             drop(_tokens);
         };
-        tokio::spawn(zutalk_log::carry(tracked));
+        self.runtime.spawn(zutalk_log::carry(tracked));
     }
 
     /// Starts a named supervised part on this tree (`kind = "kept"`), counting `part.restarts`
@@ -676,7 +686,7 @@ impl Tree {
             }
             drop(_tokens);
         };
-        tokio::spawn(zutalk_log::carry(tracked));
+        self.runtime.spawn(zutalk_log::carry(tracked));
         Kept(done_rx)
     }
 
@@ -689,7 +699,7 @@ impl Tree {
     ) -> Result<R, Broke> {
         let carrier = zutalk_log::carrier();
         let guard = self.enter(task, "blocking", Instant::now());
-        let handle = tokio::task::spawn_blocking(move || {
+        let handle = self.runtime.spawn_blocking(move || {
             let _entered = carrier.enter();
             let _guard = guard;
             work()

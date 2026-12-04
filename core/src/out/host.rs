@@ -133,6 +133,13 @@ impl HostState {
         !matches!(self, HostState::Idle)
     }
 
+    /// True while a hosted flow is running that a stop can still end. `Stopping` already has a
+    /// teardown in flight that holds the current host generation, so a second stop must leave
+    /// it alone or the teardown's `HostStopped` would arrive stale and never end `Stopping`.
+    pub fn is_stoppable(&self) -> bool {
+        !matches!(self, HostState::Idle | HostState::Stopping)
+    }
+
     /// Current live viewer count reported by the server, or `0` when not outbound.
     pub fn viewers(&self) -> u32 {
         match self {
