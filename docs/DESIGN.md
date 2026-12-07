@@ -11,7 +11,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 
 ```text
 现场  声音 → audio：每个声源一个线程拿着设备，泵只读环 → 100 ms 的块
-             ├→ 队列 tape（600 块）→ keep 写盘任务（分批阻塞写）→ tape：加密的分钟块（音频只经 tape::Pass 离开）
+             ├→ 队列 tape（600 块）→ keep 写盘任务（分批阻塞写）→ tape：按录音音质编码、加密的分钟块（音频只经 tape::Pass 离开）
              └→ 广播 audio（64 块）→ live::lane（每流一任务）→ 队列 lane.events → 帧任务（Composer / fit）
                                                                                 ├→ Register<Frame> → 外壳 shell.pump → 窗口 · 直播房间的槽
                                                                                 └→ 队列 draft（256 行）→ keep 写盘任务 → shelf：第 0 次转写
@@ -19,8 +19,9 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 散场  tape → write（后台一次一件）→ lines 重跑 → 整场翻译与检查 → shelf：第 n 次转写
 导入  音频文件 → audio::file：按样本数计时，不看墙上时钟 → 同一条路，只是没有现场字幕
 导出  shelf → desk 渲染（export 表里的一行：Markdown、SRT、VTT）→ 独立写文件任务 → 文件
+      tape::Pass::Export → out::audio 原样封装（Ogg Opus、FLAC，第一代带子是 WAV）→ 独立写文件任务 → 文件
 出口  一条录音或现场字幕 → room：在本机封好 → 我们服务器上的房间（只有密文）→ 拿到链接的人用观看页打开
-交城  一条录音 → city（后台一次一件）：本人签名、写明给哪座城的记录 → 城的 Zu 主机；音频经 tape::Pass::City 分段作文件
+交城  一条录音 → city（后台一次一件）：本人签名、写明给哪座城的记录 → 城的 Zu 主机；音频经 tape::Pass::City 分段作文件（播客、母带交原样）
 搬入  0.8 交接的正文 → migrate（后台一次一件）：签成本人的记录，音频解开后重新封进 tape → shelf
 查询  shelf 事实 → desk 单写同步 → 本机 SQLite + FTS5 投影索引 → L3 ViewEngine（只读 WAL、并发限 8、同槽可取消）→ 界面按块分页拉取
       （事实变化时仅发轻量的 Invalidate { view, key, version }，State 保持有上限的小状态）
@@ -40,7 +41,8 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 | 身份流程与每日额度 | `AuthFlow` 显式状态机管两段式扫码确认（`Scanning` → `Confirm { did, handle, code }` → `ConfirmSignIn` / `CancelSignIn`）、新建（可选句柄 + `rotation_unsaved`）与恢复密钥找回（`zu::did::add_signing_key`）；`Quota` 按服务（`soniox`/`openrouter`）与 UTC 自然日统计当日已用与剩余次数，由服务器 `POST /quota`、`POST /lease` 与核心 `id/quota.rs` 协同执行 | `id/identity.rs`、`id/quota.rs`、`server/src/ledger.rs` |
 | 钥匙 | 各服务的钥匙：本人自带的，或用授予的额度换来的短命钥匙；录音和房间的密钥由本机一个秘密派生。秘密只放一处：系统钥匙库，macOS 上是一个只有本人账户读得了的文件 | `keys` |
 | 房间 | 只追加的密文日志，加一个只放最新一帧的槽。钥匙只在链接 `#` 后面 | `room`、`server/src/room.rs` |
-| 导出器 | `EXPORTERS` 表里的一行 | `export` |
+| 导出器 | `EXPORTERS` 表里的一行：写文字（`Make::Text`）或写音频（`Make::Audio`） | `export`、`audio` |
+| 录音音质 | `Setup.quality`，`codec::FORMATS` 里的一行（会议、播客、母带）；开始录音时冻结，一条录音的带子从头到尾一档；导入的文件一律是会议 | `capture/codec.rs`、`capture/tape/coded.rs` |
 | 有没有音频 | 本机还有没有这条录音的分钟文件（`tape::kept`），`Row.audio` 把它交给界面。补写、清扫、交城都只问它 | `tape` |
 | 留多久 | 音频在本机留几天，设备偏好里选；整场记录写好之前一律不删，本人销毁除外 | `retain`、`tape` |
 | 知识库与主题 | 按主题组织的 `talk/topic` 记录（`topics.jsonl`）：名称、领域、概况、背景、词表、显式译法、仅留基名的来源文件与文件提取建议词，加一条固定不可删的「每场都用」主题 `always`（启动自动无损迁移旧 `talk/term`）；纯函数 `assemble_context` 只合并 `always` 与本场选中的主题（未选主题绝不发，封顶 8 个随机十六进制 id）注入现场与精修双路上下文 | `knowledge/topic.rs`、`record/shelf.rs` |
@@ -68,13 +70,13 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 |---|---|---|
 | `log` | `log/src/lib.rs`、`log/src/line.rs`、`log/src/sink.rs`、`log/src/hear.rs`、`log/src/capture.rs` | 独立 crate `zutalk-log`：四个事件宏与 `Plain` 类型、平铺 JSONL 写线程 `log.writer` 与轮换、panic 钩子、测试捕获与任务/线程透传；全仓仅它依赖 `tracing` |
 | `rt` | `rt.rs`、`rt/signal.rs`、`rt/water.rs`、`rt/supervise.rs`、`rt/queue.rs`、`rt/stats.rs`、`rt/keep.rs` | 运行时地基（不认识业务）：最新值寄存器、水位线与 `judge`、具名监督树与重启上限、有名字有界队列、统计与分桶分布、泛型批量阻塞落盘部件 |
-| `capture` | `capture.rs`、`capture/audio.rs`、`capture/audio/file.rs`、`capture/clock.rs`、`capture/tape.rs` | 麦克风/电脑声音（cpal）与音频文件；重采样、混音、补静音、具名线程与重开；采集时钟与 `wall_clock_policy`；加密分钟块 `tape`、静音补洞、崩溃截尾与销毁 |
+| `capture` | `capture.rs`、`capture/audio.rs`、`capture/audio/file.rs`、`capture/clock.rs`、`capture/codec.rs`、`capture/tape.rs`、`capture/tape/coded.rs` | 麦克风/电脑声音（cpal）与音频文件；重采样、混音、补静音、具名线程与重开；宽档的 48 kHz 分轨；采集时钟与 `wall_clock_policy`；编码表（Opus、FLAC）；加密分钟块 `tape`（第一代 PCM、第二代编码）、静音补洞、崩溃截尾与销毁 |
 | `id` | `id.rs`、`id/keys.rs`、`id/identity.rs`、`id/quota.rs` | 身份（本机 `did:key` 与登录 `did:zu`，状态机 `Who` 与 `AuthFlow`）、两段式扫码确认、建号/恢复密钥找回与离线句柄缓存、按服务每日额度 `Quota` 解析与拉取、秘密文件与钥匙库、各服务钥匙来源（`From`）与 `Chain`、派生密钥、对服务器的签名请求、旧版邀请认领 |
 | `live` | `live.rs`、`live/wire.rs`、`live/lane.rs`、`live/frame.rs`、`live/lines.rs`、`live/lang.rs` | 实时连接端口 `Dial`、每栏一条 `lane`（重连、换钥匙、取钥匙时限、跳直播沿）、增量组帧器 `Composer` 与 8 KB `fit`、断句规则、各语言档案与逐字显现单位 |
 | `record` | `record.rs`、`record/shelf.rs`、`record/notes.rs`、`record/takes.rs`、`record/adopt.rs`、`record/retain.rs`、`record/migrate.rs` | 书架（记录读写、改、删与撤销、`Writer`、O(1) 草稿写手 `DraftWriter` 与 `DraftGap`）；带时间/锚点的多条笔记 `notes`；多版本读取与精修状态机 `takes`；本机 `did:key` 首次登录重签领回与清理 `adopt`；音频保留与清扫 `retain`；0.8 交接搬运 `migrate` |
 | `knowledge` | `knowledge.rs`、`knowledge/glossary.rs`、`knowledge/topic.rs` | 本机知识库：`talk/topic` CRUD、固定 `always` 主题、旧 `talk/term` 无损迁移、零新 crate UTF-8 `.txt`/`.md`/`.csv`/`.tsv` 文件提取与建议词、脱敏 `TopicContext` 装配与现场/精修双路投影 |
 | `ai` | `ai.rs`、`ai/write.rs`、`ai/titles.rs` | 整场转写、整场翻译与检查（带主题上下文）、远端删除与扫尾、无钥匙草稿等待规则 `owed`、精修失败状态持久化；独立后台 AI 标题与话题生成（`title_plan`、`O(1)` 采样、严格 JSON 零留存） |
-| `out` | `out.rs`、`out/export.rs`、`out/host.rs`、`out/city.rs` | 导出器表（Markdown、SRT、VTT）；无盘主持直播房间状态机、内存持钥封帧与 `host.lock` 崩溃恢复；交城日历、集中 `ARCHIVE_TYPES` 归档表与分段音频 |
+| `out` | `out.rs`、`out/audio.rs`、`out/export.rs`、`out/host.rs`、`out/city.rs` | 导出器表（Markdown、SRT、VTT、音频）；音频原样封装（Ogg Opus、FLAC、WAV）；无盘主持直播房间状态机、内存持钥封帧与 `host.lock` 崩溃恢复；交城日历、集中 `ARCHIVE_TYPES` 归档表与分段音频 |
 | `view` | `view.rs`、`view/index.rs`、`view/transcript.rs`、`view/query.rs` | L3 可丢弃本机投影层：SQLite WAL + FTS5 `trigram` 索引与自动重建/对账/增量同步、64 行正文分块与纯函数对比、并发限 8 可取消 `ViewEngine` 与有界 `Invalidations` 环 |
 | `app` | `lib.rs`、`app.rs`、`app/core.rs`、`app/hub.rs`、`app/proto.rs`、`app/recording.rs`、`app/work.rs` | `Config`/`Core`/`Outlet` 入口（含 `Core::query`）；零 IO 状态机 `hub`（含 `Boot`）；瘦身后的协议 `proto`；一场录音的监督子树与状态机 `recording`；顺序 `desk`（单写 SQLite 同步）、导出、串行后台精修/交城/搬运与自检包 `work` |
 | `shell` | `app/src/lib.rs`、`app/src/main.rs`、`app/src/pump.rs`、`app/src/beat.rs`、`app/src/windows.rs`、`app/src/updates.rs` | 无锁全 async 的 Tauri 外壳：异步 `query` 命令、独占推送状态机 `Fan`（含 `Progress` 与 `Invalidate` 转发/溢出降级）、非阻塞主线程心跳 `Beat`、不查询主线程的字幕窗显隐、无锁更新任务 |
@@ -92,6 +94,8 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 导入：音频文件是一种声源 `Source::File`。`audio/file.rs` 用 symphonia 解码，声道数以解码器给的为准，HE-AAC 明确拒绝；块的位置按样本数算，不碰墙上时钟。读文件的线程和泵听同一种消息（暂停、继续、停止）。打不开的文件在开始时就以稳定的代码拒绝（`audio.file.open`、`format`、`no_audio`、`codec`）。导入的录音没有现场字幕，状态说「只有声音 · 来自文件」，标题是文件名，散场后照常写记录。
 
 导出：`export::EXPORTERS` 是一张表，一种格式一行；渲染是纯函数，写文件在枢纽里。路径没有扩展名时补上那一行的扩展名。界面导出阅读页正在显示的语言，字幕文件用其中第一种；路径来自 Tauri 对话框插件。
+
+音频也是表里的一行（`Make::Audio`），只在本机还留着音频时出现在菜单里。`out::audio` 经 `tape::Pass::Export` 读出带子里的编码流原样封装，不重新编码：会议、播客写成 Ogg Opus（`.opus`，头里写明要跳过的编码器前瞻），母带写成 FLAC（`.flac`，左声道麦克风、右声道电脑声音），第一代带子写成 16 kHz WAV。扩展名跟着这场录音的档，`RecordingView.audio_ext` 先告诉界面。先写 `.part`，写完才改名；写文件是独立的受监督任务 `export.audio`，不占 desk。录音中的那一条拒绝（`recording.under_way`），音频已不在本机是 `export.no_audio`。
 
 ### 5.3 房间（P5 改为无盘只留槽与主持两道保险）
 
@@ -189,10 +193,10 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 
 - **选城、选活动**都在录音的阅读页。人填城的地址（域名；本机试城可以是 `http://127.0.0.1:<端口>`），`city::calendar` 取域名确认的 DID（map.md 的 HTTPS 方法），再查 `type=ev/event&to=<城>` 得到活动；没有正文或没有 `title` 的活动选不了，不列。界面默认选离录音开始最近的一场；音频默认开。
 - **交什么**：照城的软件 pol 读录音的格式（pol `kinds/tape.ts`；`DECISIONS.md` #6），本人签名，`to` 写城的 DID，键用一个随机的 `f`（path.md 要键随机，记录头是公开的），两条记录：
-  - `tape/take`（键 `f`）：`event` 是活动的引用 `<主办人 DID>~<活动键>`；`title` 是活动的标题（没有就用录音的标题），按 UTF-16 长度截到 80；`start`、`end` 是墙钟毫秒；交音频时 `mime` 为 `audio/wav`、`parts` 每段 `{n, file, size, t0, dur, mime, lv, blob}`（不交音频时两者都不写，之前交过的音频就不再被点名）；`speakers` 是 `{sp, name}`；`text` 点名文字稿文件，`translations` 每种译文点名一个文件（`{lang, file, size, blob}`）。
+  - `tape/take`（键 `f`）：`event` 是活动的引用 `<主办人 DID>~<活动键>`；`title` 是活动的标题（没有就用录音的标题），按 UTF-16 长度截到 80；`start`、`end` 是墙钟毫秒；交音频时 `mime` 是第一段的类型（会议与第一代带子 `audio/wav`，播客 `audio/ogg`，母带 `audio/flac`）、`parts` 每段 `{n, file, size, t0, dur, mime, lv, blob}`（不交音频时两者都不写，之前交过的音频就不再被点名）；`speakers` 是 `{sp, name}`；`text` 点名文字稿文件，`translations` 每种译文点名一个文件（`{lang, file, size, blob}`）。
   - `arc/item`（键 `tape-f`）：`kind: "note"`、`title: "录音 · <同一标题>"`、`text: "时长 mm:ss"`、同一 `event`、`tags: ["录制"]`。pol 的档案馆靠这条笔记把录音放到活动页上。
   - 文字稿和译文是 JSON 文件（`application/json`，CID 用 raw 编码），字段次序和 pol 的 `transcriptBytes`、`translationBytes` 一样：`{"segs":[{"t","d","sp","text"}…]}`、`{"lang","segs":[{"t","text"}…]}`，来自当前那一次转写的每一行（没有字的行不写）。签名时在内存里做好，和记录一起留着，每次重试送的字节都一样；记录交到以后先传它们，再传音频。
-  - `talk/note` 不交；本机书架上的 `talk/recording`、`talk/line`、`talk/speaker` 照旧，只是不再交给城。超出 pol 上限（分段 2000、说话人 200、译文 20 种等）的是 `city.big`。音频每 5 分钟一段 WAV，作文件挂在 `tape/take` 上；读音频只有 `tape::Pass::City` 这一条。
+  - `talk/note` 不交；本机书架上的 `talk/recording`、`talk/line`、`talk/speaker` 照旧，只是不再交给城。超出 pol 上限（分段 2000、说话人 200、译文 20 种等）的是 `city.big`。音频每 5 分钟一段，作文件挂在 `tape/take` 上：会议与第一代带子是 16 kHz WAV；播客交原样的 Ogg Opus，每段从前一段借 80 ms 预卷、头里写明跳过；母带交原样的 FLAC，帧号从每段开头重排；读音频只有 `tape::Pass::City` 这一条。
 - **有没有音频**：和别处同一个事实 `tape::kept`（§5.8）。界面只在 `Row.audio` 为真时给「音频」开关；`city::sign` 真要读音频之前再问一次，所以交之前、或重启后接着交之前，音频被本人销毁或被留多久的规则清扫掉，就只交文字，`talk/filing` 记下没带音频。启动时先清扫、再接着交，次序固定。交到一半才被销毁的，上传停在 `tape`。
 - **认证**：不另登录。记录自带本人的签名，文件由记录点名，规范里这两种请求都不带别的凭证。
 - **本机记下的**：`talk/filing`（在 `filings.jsonl`，键是录音 id）记城、活动、要不要音频、`f` 和状态；状态是空（在交）、`city.filed`、或停下来的代码。改状态就是同一路径多一条记录。交之前先记下，所以重启或换人登录回来会接着交。
@@ -204,7 +208,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 
 **城那边要做的**：在城的域名上答 `/.well-known/zu-did`（一台主机跑几座城时怎么找到城的 DID，规范还没写）；收文件（blob.md）；定下 `ev/event` 正文里 `title`（字符串）和 `start`（毫秒整数）；档案馆读 `to` 是这座城的 `tape/take` 和 `arc/item` 笔记（pol 已有）。
 
-**没做、没证明的**：DID 文档反过来认不认这个域名（map.md 的双向核对）没查，因为城的 DID 文档怎么标还没规定；活动记录只核对了结构和正文的 CID，没去解析每个主办人的 DID 验签；不保留交出去的记录，所以重启后重试会在城里多一份同样的记录（并发，取 `at` 新的，结果不变）；撤回（送删除记录，主机随之丢掉文字和音频）没做；音频是不压缩的 WAV（每小时约 115 MB），换格式只改 `city::parts` 一处。
+**没做、没证明的**：DID 文档反过来认不认这个域名（map.md 的双向核对）没查，因为城的 DID 文档怎么标还没规定；活动记录只核对了结构和正文的 CID，没去解析每个主办人的 DID 验签；不保留交出去的记录，所以重启后重试会在城里多一份同样的记录（并发，取 `at` 新的，结果不变）；撤回（送删除记录，主机随之丢掉文字和音频）没做；会议的音频交城时仍是不压缩的 WAV（每小时约 115 MB），换格式只改 `city::parts` 一处；pol 的档案馆要能收能放 `audio/ogg` 与 `audio/flac`，那一半在 pol 仓库另做。
 
 ### 5.12 旧版录音搬过来
 
@@ -305,6 +309,22 @@ P5 零新增外部依赖，把「离开设备」彻底收拢为无盘只留槽�
   - `CaptionScenesPanel`（16:10 实时桌面预览 + 全部场合/语言防删空/窗口开关）、4 场合零查询 `CaptionsWindow`（含 `Facing` 180° 旋转与 10 s `auto_hide`）及只留槽手机 `ViewerPage`（`viewerStatusStep`、单语聚焦渐隐、收到 `gone` 即刻清屏），8 语字典同步齐备。
 
 测试：`server/tests/rooms.rs`、`core/tests/host.rs`（含双保险崩溃恢复 `host_crash_recovery_double_insurance_leaves_nothing_outside` 与全链路落盘隐私字节审计 `host_city_and_caption_secrets_never_reach_logs_diagnose_lock_or_settings`）、`core/tests/city.rs`、`app/tests/windows.rs`、`ui/tests/host_outbound.test.tsx`、`ui/tests/captions_viewer.test.tsx`、`ui/tests/room.test.ts`。
+
+### 5.19 录音音质（2026-12-05）
+
+方案与负责人的决定见 `docs/录音音质.md`。设置 › 通用与录音里「音频留存」上面一项「录音音质」，三档：
+
+| 档 | 带子里存什么 | 每小时约 |
+|---|---|---|
+| 会议（默认） | Opus 32 kbps，16 kHz 单声道 | 15 MB |
+| 播客 | Opus 64 kbps，48 kHz 单声道 | 30 MB |
+| 母带 | FLAC 24 位，48 kHz 立体声：左麦克风、右电脑声音，只有一路时两边相同 | 300 MB |
+
+- **带子第二代（`NNNNN.tape2`）。** 8 字节文件头（`ZTAP`、版本、档、编码器前瞻）；之后每条记录最多 10 块（1 秒），记录头写长度、块数、标记和随机盐，AES-256-GCM 封好，nonce 是起始块号与盐，AAD 带上文件头。一场录音的带子从头到尾一档；崩溃后续写的那一处打上「重新开始」标记，读的时候解码器在那里重置。旧录音仍是第一代 `.tape`，照读照续写；同一个文件夹两种都有是错误，不猜。
+- **宽路。** 播客、母带要 48 kHz：泵给每个声源再开一条 48 kHz 的路，现场的 16 kHz 由 48 kHz 降下来（每块 4800 样本正好 1600），两条路逐块对齐；代价是现场字幕晚 50 ms（`tests/audio.rs` 量着）。
+- **谁读带子。** 整场转写、补写、导出、交城都只经 `tape::Pass`；宽档读给转写时先降回 16 kHz 并补偿降采样的延迟，所以记录的时间和母带对得上。
+
+测试：`core/tests/codec.rs`（三档、母带无损、Opus 起点与响度、体积）、`core/tests/tape2.rs`（往返、补洞、跨分钟、崩溃截尾与续写、续用原档、篡改、第一代续写、两种并存报错、销毁、旧设置是会议）、`core/tests/audio_export.rs`（外部解复用器打开、母带逐样本相等、Opus 起点）、`core/tests/city.rs`（母带、播客分段各自完整）、`ui/tests/exports.test.ts`、`ui/tests/library_settings.test.tsx`。
 
 ## 6. 各模块的大小（上限已取消）
 

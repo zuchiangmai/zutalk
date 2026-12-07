@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import type { Quality } from '$proto/Quality';
 import type { Quota } from '$proto/Quota';
 import type { ServiceQuota } from '$proto/ServiceQuota';
 import type { Setup } from '$proto/Setup';
@@ -31,6 +32,8 @@ import { keyFromView } from '../ds/stateView';
 
 /** All four audio retention policies exposed by Settings (null = forever, 30d, 7d, 0 = delete after refined). */
 export const KEEP_OPTIONS: readonly (number | null)[] = [null, 30, 7, 0];
+
+const QUALITY_OPTIONS: readonly Quality[] = ['Meeting', 'Podcast', 'Master'];
 
 const LIVE_MICROS_PER_LANE_SECOND = 50;
 
@@ -145,6 +148,11 @@ export function SettingsView({
     value: encodeKeep(k),
     label:
       k === null ? t('keep.always') : k === 0 ? t('keep.written') : t('keep.days', k),
+  }));
+
+  const qualityOptions: SegOption<Quality>[] = QUALITY_OPTIONS.map((quality) => ({
+    value: quality,
+    label: t(`quality.${quality}`),
   }));
 
   const themeOptions: SegOption<ThemePref>[] = [
@@ -400,6 +408,21 @@ export function SettingsView({
                 onChange={onThemeChange}
               />
             </div>
+          </section>
+
+          <section className="group">
+            <h2 className="h">{t('quality.title')}</h2>
+            <div className="line">
+              <Seg
+                options={qualityOptions}
+                value={state.setup.quality}
+                ariaLabel={t('quality.title')}
+                onChange={(quality) => onSetup({ ...state.setup, quality })}
+              />
+            </div>
+            <p className="k" style={{ marginTop: 8 }}>
+              {t('quality.tip', t(`quality.${state.setup.quality}.tip`))}
+            </p>
           </section>
 
           <section className="group">

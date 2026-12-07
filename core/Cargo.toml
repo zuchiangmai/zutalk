@@ -10,6 +10,7 @@ license.workspace = true
 aes-gcm = "0.11.1"
 base64 = "0.23.1"
 cpal = "~0.18.2"
+flacenc = { version = "0.5.1", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.3"
 hkdf = "0.13.0"
@@ -17,6 +18,8 @@ icu_normalizer = { version = "2.4.0", default-features = false, features = ["com
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 keyring-core = "1.0.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "multipart", "stream", "system-proxy", "socks"] }
+ogg = "0.9.2"
+opus = "0.4.0"
 rtrb = "0.4.1"
 rubato = "5.1.0"
 rusqlite = { version = "0.37", features = ["bundled"] }

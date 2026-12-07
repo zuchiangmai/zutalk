@@ -28,6 +28,7 @@ import { refineStatusView } from '../ds/stateView';
 import { FileArchiveCard } from './FileArchiveCard';
 import { REFINE_STEPS, refineStepIndex } from './ResultPage';
 import { TranscriptList } from './TranscriptList';
+import { exportExtension, exportLabel, exportersFor } from './exports';
 
 /** Max timestamp distance (ms) to accept an already-loaded line for a tag jump before fetching the target chunk. */
 const TAG_JUMP_TOLERANCE_MS = 30_000;
@@ -35,11 +36,6 @@ const TAG_JUMP_TOLERANCE_MS = 30_000;
 function isKeyError(code?: string): boolean {
   if (!code) return false;
   return code.startsWith('keys.') || code === 'key' || code === 'quota';
-}
-
-function exportExtension(exporter: string): string {
-  if (exporter === 'markdown') return 'md';
-  return exporter;
 }
 
 /** Extracts a 0-based line index from a transcript line key (`k12` or `<id>.<take>.<n>`), else null. */
@@ -572,7 +568,7 @@ export function ReaderView({
               </Pill>
               {exportOpen && (
                 <div className="pop pop-right menu" role="menu">
-                  {exporters.map((exp) => (
+                  {exportersFor(exporters, recording.audio_ext).map((exp) => (
                     <button
                       key={exp}
                       type="button"
@@ -583,7 +579,7 @@ export function ReaderView({
                         onExport(exp, activeLangs);
                       }}
                     >
-                      {word('format', exp)}
+                      {exportLabel(exp, recording.audio_ext)}
                     </button>
                   ))}
                 </div>
@@ -782,7 +778,7 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
 
   const handleExport = (exporter: string, languages: string[]) => {
     const base = (recording.row.title || recording.row.id).replace(/[\\/:*?"<>|]/g, '_');
-    void pick(`${base}.${exportExtension(exporter)}`).then((to) => {
+    void pick(`${base}.${exportExtension(exporter, recording.audio_ext)}`).then((to) => {
       if (to) {
         void send({ do: 'Export', id: recording.row.id, exporter, languages, to });
       }
@@ -795,7 +791,7 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
       recording={recording}
       progressRefine={progress.refine}
       progressTitle={progress.title}
-      exporters={state?.exporters ?? ['markdown', 'srt', 'vtt']}
+      exporters={state?.exporters ?? ['markdown', 'srt', 'vtt', 'audio']}
       isRecordingThis={session?.id === id}
       initialTab={tab}
       initialTake={take}

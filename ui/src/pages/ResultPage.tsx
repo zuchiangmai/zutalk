@@ -23,6 +23,7 @@ import { Button, Card, Pill, Tag } from '../ds/primitives';
 import { refineStatusView } from '../ds/stateView';
 import { FileArchiveCard } from './FileArchiveCard';
 import { TranscriptList } from './TranscriptList';
+import { exportExtension, exportLabel, exportersFor } from './exports';
 
 /** Ordered pipeline stages of post-recording refinement (`core/src/record/`). */
 export const REFINE_STEPS = ['closing', 'uploading', 'transcribing', 'translating', 'signing'] as const;
@@ -35,11 +36,6 @@ export function refineStepIndex(step: string): number {
 function isKeyError(code?: string): boolean {
   if (!code) return false;
   return code.startsWith('keys.') || code === 'key' || code === 'quota';
-}
-
-function exportExtension(exporter: string): string {
-  if (exporter === 'markdown') return 'md';
-  return exporter;
 }
 
 export type ResultViewProps = {
@@ -189,7 +185,7 @@ export function ResultView({
             </Pill>
             {exportOpen && (
               <div className="pop pop-right menu" role="menu">
-                {exporters.map((exp) => (
+                {exportersFor(exporters, recording.audio_ext).map((exp) => (
                   <button
                     key={exp}
                     type="button"
@@ -200,7 +196,7 @@ export function ResultView({
                       onExport(exp, recording.shown);
                     }}
                   >
-                    {word('format', exp)}
+                    {exportLabel(exp, recording.audio_ext)}
                   </button>
                 ))}
               </div>
@@ -334,7 +330,7 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
 
   const handleExport = (exporter: string, languages: string[]) => {
     const base = (recording.row.title || recording.row.id).replace(/[\\/:*?"<>|]/g, '_');
-    void pick(`${base}.${exportExtension(exporter)}`).then((to) => {
+    void pick(`${base}.${exportExtension(exporter, recording.audio_ext)}`).then((to) => {
       if (to) {
         void send({ do: 'Export', id: recording.row.id, exporter, languages, to });
       }
@@ -347,7 +343,7 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
       recording={recording}
       progressRefine={progress.refine}
       progressTitle={progress.title}
-      exporters={state?.exporters ?? ['markdown', 'srt', 'vtt']}
+      exporters={state?.exporters ?? ['markdown', 'srt', 'vtt', 'audio']}
       onChangeTitle={(text) => void send({ do: 'Change', id, change: { what: 'Title', text } })}
       onRefine={() => void send({ do: 'Refine', id })}
       onOpenSettings={() => go({ page: 'settings', section: 'quota' })}

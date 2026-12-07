@@ -10,7 +10,8 @@
 
 mod file;
 
-use crate::capture::clock::{Block, Clock, GapPolicy, RATE, wall_ms};
+use crate::capture::clock::{BLOCK, Block, Clock, GapPolicy, RATE, Span, Wide, wall_ms};
+use crate::capture::codec::Format;
 use crate::rt::queue::{self, Back, Full, RecvTimeoutError, ThreadRx, ThreadTx};
 use crate::rt::stats::{Counter, Stats};
 use crate::rt::supervise::{self, Backoff, End};
@@ -205,6 +206,7 @@ pub struct Feed {
     ring: Consumer<f32>,
     lost: Arc<AtomicU64>,
     channels: usize,
+    rate: u32,
     resampler: Resampler,
     pub steady: bool,
 }
@@ -219,7 +221,14 @@ impl Feed {
         let tx = Ring { producer, source_lost: source_lost.clone(), total_lost: lost };
         Ok((
             tx,
-            Feed { ring, lost: source_lost, channels: channels as usize, resampler, steady: true },
+            Feed {
+                ring,
+                lost: source_lost,
+                channels: channels as usize,
+                rate,
+                resampler,
+                steady: true,
+            },
         ))
     }
 }
@@ -258,32 +267,47 @@ pub fn mix(parts: &[&[i16]]) -> Vec<i16> {
     }
 }
 
-/// Any rate to 16 kHz with fixed sizes on both sides, so the length never drifts. A source
+/// Input frames a capture resampler takes at a time.
+const RESAMPLE_CHUNK_FRAMES: usize = 1_024;
+
+/// Any rate to another with fixed sizes on both sides, so the length never drifts. A source
 /// whose rate changes is opened again, and gets a new one.
 pub struct Resampler {
-    fft: Option<Fft<f32>>, // none at 16 kHz already
+    /// None when the input and output sample rates are equal.
+    fft: Option<Fft<f32>>,
     waiting: Vec<f32>,
     made: Vec<f32>,
+    floats: Vec<f32>,
 }
 
 impl Resampler {
-    /// `None` for a rate no real device has.
+    /// To the live path's 16 kHz. `None` for a rate no real device has.
     pub fn new(rate: u32) -> Option<Self> {
-        let fft = match rate {
-            16_000 => None,
+        Self::between(rate, RATE as u32, RESAMPLE_CHUNK_FRAMES)
+    }
+
+    /// From `from` to `to`, taking `chunk` input frames at a time. `None` for a rate no real
+    /// device has.
+    pub fn between(from: u32, to: u32, chunk: usize) -> Option<Self> {
+        let fft = match from {
+            rate if rate == to => None,
             4_000..=768_000 => {
-                Some(Fft::new(rate as usize, 16_000, 1_024, 1, FixedSync::Both).ok()?)
+                Some(Fft::new(from as usize, to as usize, chunk, 1, FixedSync::Both).ok()?)
             }
             _ => return None,
         };
         let made = vec![0.0; fft.as_ref().map_or(0, |fft| fft.output_frames_max())];
-        Some(Self { fft, waiting: Vec::new(), made })
+        Some(Self { fft, waiting: Vec::new(), made, floats: Vec::new() })
     }
 
-    /// Mono samples in, 16-bit samples out; what does not fill a chunk waits.
-    pub fn push(&mut self, mono: &[f32], out: &mut Vec<i16>) {
-        let pcm = |s: &f32| (s * 32_768.0).clamp(-32_768.0, 32_767.0) as i16;
-        let Some(fft) = &mut self.fft else { return out.extend(mono.iter().map(pcm)) };
+    /// Output samples that come out before the first input sample does.
+    pub fn delay(&self) -> usize {
+        self.fft.as_ref().map_or(0, |fft| fft.output_delay())
+    }
+
+    /// Mono samples in, mono samples out at the other rate; what does not fill a chunk waits.
+    pub fn push_float(&mut self, mono: &[f32], out: &mut Vec<f32>) {
+        let Some(fft) = &mut self.fft else { return out.extend_from_slice(mono) };
         self.waiting.extend_from_slice(mono);
         let (need, room, mut used) = (fft.input_frames_next(), self.made.len(), 0);
         while self.waiting.len() - used >= need {
@@ -291,10 +315,19 @@ impl Resampler {
             let output = InterleavedSlice::new_mut(&mut self.made, 1, room);
             let (Ok(input), Ok(mut output)) = (input, output) else { break };
             let Ok((_, made)) = fft.process_into_buffer(&input, &mut output, None) else { break };
-            out.extend(self.made[..made].iter().map(pcm));
+            out.extend_from_slice(&self.made[..made]);
             used += need;
         }
         self.waiting.drain(..used);
+    }
+
+    /// Mono samples in, 16-bit samples out; what does not fill a chunk waits.
+    pub fn push(&mut self, mono: &[f32], out: &mut Vec<i16>) {
+        let mut floats = std::mem::take(&mut self.floats);
+        floats.clear();
+        self.push_float(mono, &mut floats);
+        out.extend(floats.iter().map(|s| (s * 32_768.0).clamp(-32_768.0, 32_767.0) as i16));
+        self.floats = floats;
     }
 }
 
@@ -303,11 +336,39 @@ impl Resampler {
 struct Input {
     feed: Option<Feed>,
     clock: Clock,
+    wide: Option<WideInput>,
     pcm: Vec<i16>,
     blocks: Vec<Block>,
     heard_ms: u64,
     zeros_ms: u64,
     rebuilds: u32, // for zeros, since the last sound
+}
+
+/// A source as a wide tier keeps it besides the live path: resampled to the tier's rate, on a
+/// clock at that rate, and brought down to 16 kHz from there, so both stay block for block.
+struct WideInput {
+    rate: u32,
+    up: Option<Resampler>,
+    clock: Clock<f32>,
+    samples: Vec<f32>,
+    spans: Vec<Span<f32>>,
+    down: Resampler,
+    narrow: Vec<i16>,
+}
+
+impl WideInput {
+    fn new(rate: u32, policy: GapPolicy) -> Option<Self> {
+        let block = (rate / 10) as usize;
+        Some(Self {
+            rate,
+            up: None,
+            clock: Clock::at(u64::from(rate), policy),
+            samples: Vec::new(),
+            spans: Vec::new(),
+            down: Resampler::between(rate, RATE as u32, block)?,
+            narrow: Vec::new(),
+        })
+    }
 }
 
 /// Rings in, one timeline out. No device and no clock of its own: time is handed in.
@@ -319,9 +380,17 @@ pub struct Pump {
 
 impl Pump {
     pub fn new(inputs: usize, policy: GapPolicy) -> Self {
+        Self::at(inputs, policy, None)
+    }
+
+    /// A pump that also keeps every source at `wide_hz` (`None`: the live path's 16 kHz only),
+    /// for a tier that keeps more than the live path hears. A rate no resampler takes is kept
+    /// narrow.
+    pub fn at(inputs: usize, policy: GapPolicy, wide_hz: Option<u32>) -> Self {
         let input = |_| Input {
             feed: None,
             clock: Clock::new(policy),
+            wide: wide_hz.and_then(|rate| WideInput::new(rate, policy)),
             pcm: Vec::new(),
             blocks: Vec::new(),
             heard_ms: 0,
@@ -334,6 +403,9 @@ impl Pump {
     /// A source was opened, or opened again; what the old feed still held is dropped.
     pub fn attach(&mut self, input: usize, feed: Feed, now_ms: u64) {
         let Some(input) = self.inputs.get_mut(input) else { return };
+        if let Some(wide) = &mut input.wide {
+            wide.up = Resampler::between(feed.rate, wide.rate, RESAMPLE_CHUNK_FRAMES);
+        }
         (input.feed, input.heard_ms, input.zeros_ms) = (Some(feed), now_ms, 0);
     }
 
@@ -357,6 +429,9 @@ impl Pump {
     ) -> bool {
         for (i, input) in self.inputs.iter_mut().enumerate() {
             input.pcm.clear();
+            if let Some(wide) = &mut input.wide {
+                wide.samples.clear();
+            }
             let Some(feed) = &mut input.feed else { continue };
             let chunk = feed.ring.read_chunk(feed.ring.slots() / feed.channels * feed.channels);
             let raw: Vec<f32> = chunk.map(|chunk| chunk.into_iter().collect()).unwrap_or_default();
@@ -371,7 +446,10 @@ impl Pump {
                 .chunks_exact(feed.channels)
                 .map(|f| f.iter().sum::<f32>() / f.len() as f32)
                 .collect();
-            feed.resampler.push(&mono, &mut input.pcm);
+            match &mut input.wide {
+                Some(WideInput { up: Some(up), samples, .. }) => up.push_float(&mono, samples),
+                _ => feed.resampler.push(&mono, &mut input.pcm),
+            }
             let why = if feed.steady && now.saturating_sub(input.heard_ms) >= STALL_MS {
                 Some("audio.stalled")
             } else if zero_run(input.zeros_ms, input.rebuilds) {
@@ -392,31 +470,100 @@ impl Pump {
         // The capture clock is the wall clock without the time spent paused.
         let now = now.saturating_sub(self.paused.1);
         if !self.started {
-            if self.inputs.iter().all(|input| input.pcm.is_empty()) {
+            if self.inputs.iter().all(Input::heard_nothing) {
                 return true;
             }
             // Every source's time starts with the first sound, whichever source made it.
-            let heard = self.inputs.iter().map(|input| input.pcm.len() as u64 * 1000 / RATE);
+            let heard = self.inputs.iter().map(Input::heard_ms);
             let first = now.saturating_sub(heard.max().unwrap_or(0));
-            self.inputs.iter_mut().for_each(|i| _ = i.clock.tick(first, &mut i.blocks));
+            self.inputs.iter_mut().for_each(|i| _ = i.tick(first));
             self.started = true;
         }
-        if !self.inputs.iter_mut().all(|i| i.clock.push(&i.pcm, now, &mut i.blocks)) {
+        if !self.inputs.iter_mut().all(|i| i.push(now)) {
             return false;
+        }
+        if self.inputs.first().is_some_and(|input| input.wide.is_some()) {
+            self.deliver_wide(out);
+            return true;
         }
         // A source that is behind holds the others back until its clock has padded it.
         let whole = self.inputs.iter().map(|input| input.blocks.len()).min().unwrap_or(0);
         for n in 0..whole {
             let parts: Vec<&[i16]> = self.inputs.iter().map(|i| &i.blocks[n].pcm[..]).collect();
-            out.push(Block { t_ms: self.inputs[0].blocks[n].t_ms, pcm: mix(&parts) });
+            out.push(Block { wide: None, t_ms: self.inputs[0].blocks[n].t_ms, pcm: mix(&parts) });
         }
         self.inputs.iter_mut().for_each(|input| drop(input.blocks.drain(..whole)));
         true
     }
 
+    /// Wide blocks whole in every source: each brought down to 16 kHz and mixed for the live
+    /// path, and kept side by side, unmixed, for the tape.
+    fn deliver_wide(&mut self, out: &mut Vec<Block>) {
+        let spans = |input: &Input| input.wide.as_ref().map_or(0, |wide| wide.spans.len());
+        let whole = self.inputs.iter().map(spans).min().unwrap_or(0);
+        let sources = self.inputs.len();
+        for n in 0..whole {
+            let mut samples = Vec::new();
+            let mut t_ms = 0;
+            for input in &mut self.inputs {
+                let Some(wide) = &mut input.wide else { continue };
+                let span = &wide.spans[n];
+                t_ms = span.t_ms;
+                wide.narrow.clear();
+                wide.down.push(&span.samples, &mut wide.narrow);
+                wide.narrow.resize(BLOCK, 0);
+            }
+            for frame in 0..self.inputs[0].wide.as_ref().map_or(0, |w| w.spans[n].samples.len()) {
+                for input in &self.inputs {
+                    samples.push(input.wide.as_ref().map_or(0.0, |w| w.spans[n].samples[frame]));
+                }
+            }
+            let parts: Vec<&[i16]> =
+                self.inputs.iter().filter_map(|i| Some(&i.wide.as_ref()?.narrow[..])).collect();
+            let rate = self.inputs[0].wide.as_ref().map_or(0, |wide| wide.rate);
+            let wide = Wide { rate_hz: rate, sources: sources as u8, samples };
+            out.push(Block { t_ms, pcm: mix(&parts), wide: Some(Arc::new(wide)) });
+        }
+        for input in &mut self.inputs {
+            if let Some(wide) = &mut input.wide {
+                wide.spans.drain(..whole);
+            }
+        }
+    }
+
     /// Total silence milliseconds padded across all sources so far.
     pub fn padded_ms(&self) -> u64 {
-        self.inputs.iter().map(|i| i.clock.padded_ms()).sum()
+        let padded =
+            |i: &Input| i.wide.as_ref().map_or(i.clock.padded_ms(), |w| w.clock.padded_ms());
+        self.inputs.iter().map(padded).sum()
+    }
+}
+
+impl Input {
+    fn heard_nothing(&self) -> bool {
+        self.wide.as_ref().map_or(self.pcm.is_empty(), |wide| wide.samples.is_empty())
+    }
+
+    /// Milliseconds of audio this turn brought.
+    fn heard_ms(&self) -> u64 {
+        match &self.wide {
+            Some(wide) => wide.samples.len() as u64 * 1000 / u64::from(wide.rate),
+            None => self.pcm.len() as u64 * 1000 / RATE,
+        }
+    }
+
+    fn tick(&mut self, now: u64) -> bool {
+        match &mut self.wide {
+            Some(wide) => wide.clock.tick_spans(now, &mut wide.spans),
+            None => self.clock.tick(now, &mut self.blocks),
+        }
+    }
+
+    fn push(&mut self, now: u64) -> bool {
+        match &mut self.wide {
+            Some(wide) => wide.clock.push_spans(&wide.samples, now, &mut wide.spans),
+            None => self.clock.push(&self.pcm, now, &mut self.blocks),
+        }
     }
 }
 
@@ -705,8 +852,11 @@ pub type Tell = Box<dyn FnMut(Notice) + Send>;
 
 /// How sound is heard: opens a capture for `Source`, delivering blocks to `Sink` and notices to
 /// `Tell`. Replaced by a fake microphone in tests.
-pub type Hear =
-    Arc<dyn Fn(Source, Sink, Tell, &Stats) -> Result<Box<dyn Hearing>, End> + Send + Sync>;
+pub type Hear = Arc<
+    dyn Fn(Source, &'static Format, Sink, Tell, &Stats) -> Result<Box<dyn Hearing>, End>
+        + Send
+        + Sync,
+>;
 
 /// A running capture: the pump, or the file's reader. Dropped, it delivers what is whole and
 /// joins that one thread; the sources' threads let their devices go on their own.
@@ -723,6 +873,7 @@ impl Capture {
     /// this call; what goes wrong there is a notice. A file that cannot be read is refused here.
     pub fn start(
         source: Source,
+        format: &'static Format,
         policy: GapPolicy,
         stats: &Stats,
         sink: impl FnMut(Block) + Send + 'static,
@@ -743,7 +894,17 @@ impl Capture {
                 return Ok(Capture { tx, stop, now_ms: Arc::new(wall_ms), thread: Some(thread) });
             }
         };
-        Ok(Self::with(opens, policy, stats, wall_ms, sink, notice))
+        let wide = format.wide().then_some(format.rate_hz);
+        let (mut capture, turner) =
+            Self::by_hand_at(opens, policy, wide, stats, wall_ms, sink, notice);
+        capture.turn_on(turner);
+        Ok(capture)
+    }
+
+    fn turn_on(&mut self, mut turner: Turner) {
+        self.thread = Some(supervise::thread("capture.pump", move || {
+            while turner.turn(Duration::from_millis(TICK_MS)) {}
+        }));
     }
 
     /// The same capture over any sources and any clock, its pump turned on a thread of its own.
@@ -755,10 +916,8 @@ impl Capture {
         sink: impl FnMut(Block) + Send + 'static,
         notice: impl FnMut(Notice) + Send + 'static,
     ) -> Capture {
-        let (mut capture, mut turner) = Self::by_hand(opens, policy, stats, now_ms, sink, notice);
-        capture.thread = Some(supervise::thread("capture.pump", move || {
-            while turner.turn(Duration::from_millis(TICK_MS)) {}
-        }));
+        let (mut capture, turner) = Self::by_hand(opens, policy, stats, now_ms, sink, notice);
+        capture.turn_on(turner);
         capture
     }
 
@@ -772,13 +931,26 @@ impl Capture {
         sink: impl FnMut(Block) + Send + 'static,
         notice: impl FnMut(Notice) + Send + 'static,
     ) -> (Capture, Turner) {
+        Self::by_hand_at(opens, policy, None, stats, now_ms, sink, notice)
+    }
+
+    /// As [`Capture::by_hand`], keeping every source at `wide_hz` as well (`Pump::at`).
+    pub fn by_hand_at(
+        opens: Vec<Open>,
+        policy: GapPolicy,
+        wide_hz: Option<u32>,
+        stats: &Stats,
+        now_ms: impl Fn() -> u64 + Send + Sync + 'static,
+        sink: impl FnMut(Block) + Send + 'static,
+        notice: impl FnMut(Notice) + Send + 'static,
+    ) -> (Capture, Turner) {
         let now_ms: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(now_ms);
         let over = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = queue::threads(stats, "capture.pump", PUMP_MAIL_MSGS, Full::Wait);
         let drop_tx = tx.with(Full::Drop);
         let count = opens.len();
-        let (pump, enders) = (Pump::new(count, policy), vec![None; count]);
+        let (pump, enders) = (Pump::at(count, policy, wide_hz), vec![None; count]);
         for (i, open) in opens.into_iter().enumerate() {
             let (now_ms, tx, stats, over) =
                 (now_ms.clone(), tx.clone(), stats.clone(), over.clone());

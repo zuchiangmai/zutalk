@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
 use zu::{Blob, Cid, Codec, Held, PublicKey, Query, Record, SecretKey, Value};
 use zutalk_core::app::proto::{Command, RecordingView};
-use zutalk_core::capture::clock::Block;
+use zutalk_core::capture::clock::{Block, Wide};
+use zutalk_core::capture::codec::{Format, named};
 use zutalk_core::capture::tape;
 use zutalk_core::id::keys::{self, Me};
 use zutalk_core::live::lines::Line;
@@ -33,6 +34,43 @@ fn key(by: &str) -> SecretKey {
 /// A recording kept here as the app keeps one: its text in two languages, a speaker's name, a
 /// note, and `ms` of audio whose every sample says when it was taken, in tenths of a second.
 fn recording(data: &Path, ms: u32) -> String {
+    let id = records(data, ms);
+    let mut tape =
+        tape::Writer::create(&data.join("tape").join(&id), &keys::derive("tape", &id).unwrap())
+            .unwrap();
+    for t in 0..ms / 100 {
+        tape.append(&Block { wide: None, t_ms: t * 100, pcm: vec![t as i16; 1600] }).unwrap();
+    }
+    id
+}
+
+/// The same recording taped in `format` (a wide tier) from two sources, and their 48 kHz frames
+/// (microphone, computer): a sound that never repeats, so a part that starts in the wrong place
+/// does not match.
+fn recording_in(data: &Path, ms: u32, format: &'static Format) -> (String, Vec<[f32; 2]>) {
+    let id = records(data, ms);
+    let key = keys::derive("tape", &id).unwrap();
+    let mut reel = (tape::reels())(&data.join("tape").join(&id), &key, format).unwrap();
+    let mut sent = Vec::new();
+    for t in 0..ms / 100 {
+        let samples: Vec<f32> = (0..4_800)
+            .flat_map(|i| {
+                let k = (t * 4_800 + i) as f32;
+                [0.3 * (k * 0.013 + (k * 0.0001).sin() * 3.0).sin(), 0.2 * (k * 0.007).cos()]
+            })
+            .map(|s| (s * 8_388_608.0).round() / 8_388_608.0)
+            .collect();
+        sent.extend(samples.chunks_exact(2).map(|frame| [frame[0], frame[1]]));
+        let wide = Wide { rate_hz: 48_000, sources: 2, samples };
+        let block = Block { t_ms: t * 100, pcm: vec![0; 1_600], wide: Some(Arc::new(wide)) };
+        reel.append(&block).unwrap();
+    }
+    reel.sync().unwrap();
+    (id, sent)
+}
+
+/// The recording's records, without its audio.
+fn records(data: &Path, ms: u32) -> String {
     let (id, shelf) = (format!("{NOW:011x}00000007"), shelf(data));
     let (spoken, shown) = (vec!["en".into()], vec!["en".into(), "th".into()]);
     let about = About {
@@ -64,12 +102,6 @@ fn recording(data: &Path, ms: u32) -> String {
         .put(&id, SPEAKER, &[(format!("{id}.1"), Some(Words { text: "Chair".into() }))], NOW)
         .unwrap();
     shelf.put(&id, NOTE, &[(id.clone(), Some(Words { text: "Only mine".into() }))], NOW).unwrap();
-    let mut tape =
-        tape::Writer::create(&data.join("tape").join(&id), &keys::derive("tape", &id).unwrap())
-            .unwrap();
-    for t in 0..ms / 100 {
-        tape.append(&Block { t_ms: t * 100, pcm: vec![t as i16; 1600] }).unwrap();
-    }
     id
 }
 
@@ -731,4 +763,110 @@ async fn filed_audio_parts_carry_per_second_waveform_levels_and_note() {
     let lv = parts[0]["lv"].as_str().unwrap();
     assert_eq!(lv.len(), 2, "expected one loudness digit per second, got {lv:?}");
     assert!(lv.chars().all(|c| c.is_ascii_digit()), "lv must contain only 0-9 digits: {lv:?}");
+}
+
+/// Files a recording taped in `tier` to a stand-in city and gives back each audio part's entry
+/// in the take and its file.
+async fn filed_parts(tier: &str, ms: u32) -> (Vec<[f32; 2]>, Vec<(serde_json::Value, Vec<u8>)>) {
+    let _store = STORE.lock().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    signed_in();
+    let (city, server) = City::open().await;
+    let event = city.event("kept", json!({ "title": "Kept talk", "start": 100 }));
+    let data = tempfile::tempdir().unwrap();
+    let (id, sent) = recording_in(data.path(), ms, named(tier).unwrap());
+    let filer = Filer {
+        http: reqwest::Client::new(),
+        me: Me { did: ME.into(), key: Arc::new(key(ME)) },
+        shelf: Arc::new(shelf(data.path())),
+        tapes: data.path().join("tape"),
+    };
+    let filing_key = "d".repeat(32);
+    let filing = Filing {
+        city: server.uri(),
+        did: CITY.into(),
+        event,
+        title: "Kept talk".into(),
+        audio: true,
+        key: filing_key.clone(),
+        state: String::new(),
+    };
+    let tree = Tree::root("test", Stats::new());
+    assert_eq!(city::file(&tree, &filer, &id, filing, |_| {}).await, "city.filed");
+    tree.wait().await;
+    let take = &city.bodies(&filing_key)[&("tape/take".into(), filing_key)];
+    let files = city.0.lock().unwrap().files.clone();
+    let parts = take["parts"].as_array().unwrap().iter().map(|part| {
+        let cid = part["file"].as_str().unwrap();
+        (part.clone(), files[&cid.parse::<Cid>().unwrap()].clone())
+    });
+    (sent, parts.collect())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn master_goes_to_the_city_as_flac_parts_each_whole_on_its_own() {
+    let (sent, parts) = filed_parts("master", 300_000 + 2_000).await;
+    let starts: Vec<_> = parts.iter().map(|(part, _)| part["t0"].as_u64().unwrap()).collect();
+    assert_eq!(starts, [0, 300_000]);
+    let (part, flac) = &parts[1];
+    assert_eq!((part["dur"].as_u64(), part["mime"].as_str()), (Some(2_000), Some("audio/flac")));
+    assert_eq!(&flac[..4], b"fLaC");
+    let first_frame = &flac[4 + 4 + 34..];
+    assert_eq!((first_frame[0], first_frame[1] & 0xFE, first_frame[4]), (0xFF, 0xF8, 0));
+    let frames = flac_frames(flac);
+    assert_eq!(frames.len(), 2 * 48_000);
+    assert!(frames == sent[300 * 48_000..], "the second part is not the tape from five minutes on");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn podcast_goes_to_the_city_as_ogg_opus_parts_that_start_where_they_say() {
+    let (sent, parts) = filed_parts("podcast", 300_000 + 2_000).await;
+    let (part, ogg) = &parts[1];
+    assert_eq!((part["t0"].as_u64(), part["mime"].as_str()), (Some(300_000), Some("audio/ogg")));
+    let played = ogg_played(ogg);
+    assert!(played.len() + 480 >= 2 * 48_000, "{} samples", played.len());
+    let mixed: Vec<f32> =
+        sent[300 * 48_000..].iter().map(|[mic, computer]| mic + computer).collect();
+    let window = 2_400..48_000;
+    let energy = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>();
+    let error: Vec<f32> = window.clone().map(|i| played[i] - mixed[i]).collect();
+    let ratio = energy(&error) / energy(&mixed[window]);
+    assert!(ratio < 0.1, "the part is {ratio} of its own loudness away from the tape");
+}
+
+fn flac_frames(flac: &[u8]) -> Vec<[f32; 2]> {
+    use symphonia::core::formats::TrackType;
+    let stream = symphonia::core::io::MediaSourceStream::new(
+        Box::new(std::io::Cursor::new(flac.to_vec())),
+        Default::default(),
+    );
+    let mut hint = symphonia::core::formats::probe::Hint::new();
+    hint.with_extension("flac");
+    let mut reader = symphonia::default::get_probe()
+        .probe(&hint, stream, Default::default(), Default::default())
+        .unwrap();
+    let params = reader.default_track(TrackType::Audio).unwrap().codec_params.clone().unwrap();
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params.audio().unwrap(), &Default::default())
+        .unwrap();
+    let (mut frames, mut buffer) = (Vec::new(), Vec::new());
+    while let Some(packet) = reader.next_packet().unwrap() {
+        decoder.decode(&packet).unwrap().copy_to_vec_interleaved(&mut buffer);
+        frames.extend(buffer.chunks_exact(2).map(|frame| [frame[0], frame[1]]));
+    }
+    frames
+}
+
+fn ogg_played(bytes: &[u8]) -> Vec<f32> {
+    let mut reader = ogg::reading::PacketReader::new(std::io::Cursor::new(bytes.to_vec()));
+    let head = reader.read_packet().unwrap().unwrap().data;
+    let pre_skip = usize::from(u16::from_le_bytes([head[10], head[11]]));
+    reader.read_packet().unwrap();
+    let mut decoder = opus::Decoder::new(48_000, opus::Channels::Mono).unwrap();
+    let (mut played, mut frame) = (Vec::new(), vec![0.0f32; 5_760]);
+    while let Some(packet) = reader.read_packet().unwrap() {
+        let n = decoder.decode_float(&packet.data, &mut frame, false).unwrap();
+        played.extend_from_slice(&frame[..n]);
+    }
+    played.split_off(pre_skip)
 }

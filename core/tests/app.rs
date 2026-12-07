@@ -17,6 +17,7 @@ use zutalk_core::app::proto::{
     Session, Setup, State, Status, WindowRect,
 };
 use zutalk_core::capture::clock::wall_ms;
+use zutalk_core::capture::codec::Format;
 use zutalk_core::id::keys;
 use zutalk_core::rt::queue::{self, Back, Full};
 use zutalk_core::rt::stats::Stats;
@@ -321,7 +322,7 @@ async fn a_recording_needs_nobody_signed_in() {
     assert!(state.me.is_none());
     assert!(app.library().await.is_empty());
     assert_eq!(state.languages.len(), 8);
-    assert_eq!(state.exporters, ["markdown", "srt", "vtt"]);
+    assert_eq!(state.exporters, ["markdown", "srt", "vtt", "audio"]);
 
     app.send(Command::Start);
     session_no_sign_in_first(&mut app, |s| s.is_some()).await;
@@ -1706,7 +1707,7 @@ async fn a_long_file_waits_for_its_tape() {
 
     let gate = Arc::new(Gate { lock: Mutex::new((true, 0)), cv: Condvar::new() });
     let gate_cb = gate.clone();
-    let reels: Reels = Arc::new(move |dir, key| {
+    let reels: Reels = Arc::new(move |dir, key, _format| {
         let writer = Writer::create(dir, key)?;
         Ok(Box::new(GatedFileReel { writer, gate: gate_cb.clone() }) as Box<dyn Reel>)
     });
@@ -3390,27 +3391,29 @@ async fn fatal_microphone_permission_denial_ends_recording_out_loud_and_keeps_no
         }
         out
     });
-    cfg.hear = Arc::new(|source: Source, sink: Sink, notice: Tell, stats: &Stats| {
-        let denied: Open = Box::new(|_, _| Err(End::Fatal("audio.mic.denied")));
-        let opens = match source {
-            Source::Mic { .. } | Source::System | Source::File(_) => vec![denied],
-            Source::Both { .. } => {
-                let live: Open = Box::new(|_, lost| {
-                    let (mut ring, feed) = Feed::new(16_000, 1, lost.clone())?;
-                    std::thread::spawn(move || {
-                        while !ring.is_abandoned() {
-                            offer(&mut ring, (0..320).map(|i| (i as f32 * 0.17).sin() * 0.3));
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
+    cfg.hear = Arc::new(
+        |source: Source, _format: &'static Format, sink: Sink, notice: Tell, stats: &Stats| {
+            let denied: Open = Box::new(|_, _| Err(End::Fatal("audio.mic.denied")));
+            let opens = match source {
+                Source::Mic { .. } | Source::System | Source::File(_) => vec![denied],
+                Source::Both { .. } => {
+                    let live: Open = Box::new(|_, lost| {
+                        let (mut ring, feed) = Feed::new(16_000, 1, lost.clone())?;
+                        std::thread::spawn(move || {
+                            while !ring.is_abandoned() {
+                                offer(&mut ring, (0..320).map(|i| (i as f32 * 0.17).sin() * 0.3));
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        });
+                        Ok((feed, Box::new(|| None) as Keep))
                     });
-                    Ok((feed, Box::new(|| None) as Keep))
-                });
-                vec![denied, live]
-            }
-        };
-        Ok(Box::new(Capture::with(opens, |_| Gap::Keep, stats, wall_ms, sink, notice))
-            as Box<dyn Hearing>)
-    });
+                    vec![denied, live]
+                }
+            };
+            Ok(Box::new(Capture::with(opens, |_| Gap::Keep, stats, wall_ms, sink, notice))
+                as Box<dyn Hearing>)
+        },
+    );
 
     let mut app = App::with(cfg);
     app.until(|s| s.me.is_some() && s.devices.len() == 1).await;

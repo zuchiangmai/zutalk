@@ -7,7 +7,7 @@ use zutalk_log::Level;
 const KEY: [u8; 32] = [7; 32];
 
 fn block(n: u32) -> Block {
-    Block { t_ms: n * 100, pcm: vec![n as i16 + 1; BLOCK] }
+    Block { wide: None, t_ms: n * 100, pcm: vec![n as i16 + 1; BLOCK] }
 }
 
 fn write(dir: &std::path::Path, blocks: u32) {
@@ -221,8 +221,8 @@ fn a_block_from_before_the_end_is_skipped() {
         writer.append(&block(n)).unwrap();
     }
     // Re-send already-written blocks with different audio; they must be skipped cleanly.
-    writer.append(&Block { t_ms: 100, pcm: vec![99; BLOCK] }).unwrap();
-    writer.append(&Block { t_ms: 300, pcm: vec![99; BLOCK] }).unwrap();
+    writer.append(&Block { wide: None, t_ms: 100, pcm: vec![99; BLOCK] }).unwrap();
+    writer.append(&Block { wide: None, t_ms: 300, pcm: vec![99; BLOCK] }).unwrap();
     writer.append(&block(4)).unwrap();
     writer.sync().unwrap();
 

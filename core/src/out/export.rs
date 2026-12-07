@@ -15,15 +15,29 @@ pub struct Doc<'a> {
 
 pub struct Exporter {
     pub id: &'static str,
-    pub ext: &'static str,
-    /// The second argument is the languages to write, in order. None: each line as spoken.
-    pub render: fn(&Doc, &[String]) -> String,
+    pub make: Make,
+}
+
+/// What an exporter writes.
+pub enum Make {
+    /// The transcript as text, in a file ending in `ext`. The second argument of `render` is the
+    /// languages to write, in order; none: each line as spoken.
+    Text { ext: &'static str, render: fn(&Doc, &[String]) -> String },
+    /// The recording's audio as the tape keeps it (`out::audio`); the ending follows the tier.
+    Audio,
 }
 
 pub static EXPORTERS: &[Exporter] = &[
-    Exporter { id: "markdown", ext: "md", render: markdown },
-    Exporter { id: "srt", ext: "srt", render: |doc, langs| cues(doc, langs, ',', "") },
-    Exporter { id: "vtt", ext: "vtt", render: |doc, langs| cues(doc, langs, '.', "WEBVTT\n\n") },
+    Exporter { id: "markdown", make: Make::Text { ext: "md", render: markdown } },
+    Exporter {
+        id: "srt",
+        make: Make::Text { ext: "srt", render: |doc, langs| cues(doc, langs, ',', "") },
+    },
+    Exporter {
+        id: "vtt",
+        make: Make::Text { ext: "vtt", render: |doc, langs| cues(doc, langs, '.', "WEBVTT\n\n") },
+    },
+    Exporter { id: "audio", make: Make::Audio },
 ];
 
 /// A line in `lang`: as it was spoken if that is its language, else its translation.

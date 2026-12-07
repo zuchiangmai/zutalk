@@ -9,4 +9,9 @@ import type { TitleCandidate } from "./TitleCandidate";
 /**
  * Complete detail header of one recording returned by [`Query::Recording`].
  */
-export type RecordingView = { row: LibraryRow, shown: Array<string>, source: string, take: number, takes: Array<TakeInfo>, speakers: { [key in string]: string }, notes: Array<Note>, note: string, filed: Filing | null, refine: RefineStatus, topics: Array<string>, title_candidates: Array<TitleCandidate>, };
+export type RecordingView = { row: LibraryRow, shown: Array<string>, source: string, take: number, takes: Array<TakeInfo>, speakers: { [key in string]: string }, notes: Array<Note>, note: string, filed: Filing | null, refine: RefineStatus, topics: Array<string>, title_candidates: Array<TitleCandidate>, 
+/**
+ * The file ending the recording's audio exports as (`opus`, `flac`, `wav`); none when no
+ * audio is kept.
+ */
+audio_ext: string | null, };

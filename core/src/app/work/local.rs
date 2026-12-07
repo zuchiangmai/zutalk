@@ -9,7 +9,6 @@ use crate::rt::queue::Tx;
 use crate::rt::signal::Register;
 use crate::rt::stats::Counter;
 use crate::rt::supervise::Tree;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -195,33 +194,33 @@ pub(super) fn spawn_adopt(
     });
 }
 
+/// Writes an export off the hub as the supervised task `kind`: `write` does the IO and answers
+/// with a stable code when it fails.
 pub(super) fn spawn_export_write(
     tree: &Tree,
     next_seq: &Arc<AtomicU64>,
     jobs_done: &Counter,
     jobs_failed: &Counter,
     results: Tx<Msg>,
-    to: PathBuf,
-    text: String,
+    kind: &'static str,
+    write: impl FnOnce() -> Result<(), &'static str> + Send + 'static,
 ) {
     let seq = next_seq.fetch_add(1, Ordering::Relaxed);
     let run_tree = tree.clone();
     let jobs_done = jobs_done.clone();
     let jobs_failed = jobs_failed.clone();
-    tree.spawn("export.write", async move {
-        info!("job.start", kind = "export.write", job = seq, waited_ms = 0u64);
+    tree.spawn(kind, async move {
+        info!("job.start", kind = kind, job = seq, waited_ms = 0u64);
         let started = std::time::Instant::now();
-        let outcome = run_tree
-            .blocking("export.write", move || fs::write(to, text).map_err(|_| "export.write"))
-            .await;
+        let outcome = run_tree.blocking(kind, write).await;
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok(Ok(())) => {
-                info!("job.done", kind = "export.write", job = seq, code = "ok", ms = ms);
+                info!("job.done", kind = kind, job = seq, code = "ok", ms = ms);
                 jobs_done.add(1);
             }
             Ok(Err(c)) => {
-                warn!("job.done", kind = "export.write", job = seq, code = c, ms = ms);
+                warn!("job.done", kind = kind, job = seq, code = c, ms = ms);
                 jobs_failed.add(1);
                 let _ = results.send(Msg::DeskFailed(c)).await; // dropped: the hub has ended
             }
@@ -229,7 +228,7 @@ pub(super) fn spawn_export_write(
                 if run_tree.is_cancelled() {
                     return;
                 }
-                warn!("job.done", kind = "export.write", job = seq, code = "panic", ms = ms);
+                warn!("job.done", kind = kind, job = seq, code = "panic", ms = ms);
                 jobs_failed.add(1);
                 let _ = results.send(Msg::DeskFailed("panic")).await; // dropped: the hub has ended
             }

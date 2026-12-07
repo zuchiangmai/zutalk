@@ -97,7 +97,7 @@ fn write_recording(
 fn write_tape(tapes_dir: &Path, id: &str) {
     let key = [7u8; 32];
     let mut writer = tape::Writer::create(&tapes_dir.join(id), &key).expect("create tape");
-    writer.append(&Block { t_ms: 0, pcm: vec![100; BLOCK] }).expect("append block");
+    writer.append(&Block { wide: None, t_ms: 0, pcm: vec![100; BLOCK] }).expect("append block");
     writer.sync().expect("sync tape");
 }
 

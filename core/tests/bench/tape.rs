@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use zutalk_core::capture::clock::Block;
+use zutalk_core::capture::codec::Format;
 use zutalk_core::capture::tape::{Reel, Reels, Writer};
 
 /// Real-time safety cap on waiting at a closed tape gate (P1-08-bench.md): if the gate stays
@@ -35,7 +36,7 @@ impl CountingTape {
 
     pub fn reels(&self) -> Reels {
         let blocks = self.blocks.clone();
-        Arc::new(move |dir: &Path, _key: &[u8; 32]| {
+        Arc::new(move |dir: &Path, _key: &[u8; 32], _format: &'static Format| {
             fs::create_dir_all(dir)?;
             Ok(Box::new(CountingReel { blocks: blocks.clone() }) as Box<dyn Reel>)
         })
@@ -117,7 +118,7 @@ impl GatedTape {
 
     pub fn reels(&self) -> Reels {
         let inner = self.inner.clone();
-        Arc::new(move |dir: &Path, key: &[u8; 32]| {
+        Arc::new(move |dir: &Path, key: &[u8; 32], _format: &'static Format| {
             let writer = Writer::create(dir, key)?;
             Ok(Box::new(GatedReel { writer, inner: inner.clone() }) as Box<dyn Reel>)
         })

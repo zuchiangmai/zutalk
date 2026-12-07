@@ -10,8 +10,8 @@ pub use crate::app::core::{
 };
 pub use crate::app::proto::Notices;
 use crate::app::proto::{
-    AuthFlow, Change, Command, Device, From, HostState, Level as SoundLevel, LocalShelf, Quota,
-    Session, Sound, State, Status, UpdateStatus,
+    AuthFlow, Change, Command, Device, From, HostState, Level as SoundLevel, LocalShelf, Quality,
+    Quota, Session, Sound, State, Status, UpdateStatus,
 };
 pub use crate::app::recording::{DRAFT_QUEUE_LINES, TAPE_QUEUE_BLOCKS};
 pub use crate::app::work::DESK_QUEUE_JOBS;
@@ -24,7 +24,7 @@ use crate::knowledge::topic;
 use crate::live::frame::{Frame, MAX_COLUMNS};
 use crate::live::lane::{self, Mode};
 use crate::out::city::{Calendar, Filing};
-use crate::out::export::EXPORTERS;
+use crate::out::export::{EXPORTERS, Make};
 use crate::out::host::{HostStepEvent, host_step};
 use crate::record::migrate;
 use crate::record::shelf::{About, TitleBy, TitleCandidate};
@@ -757,7 +757,11 @@ impl Hub {
             Command::Restore { id } => self.work.restore(id)?,
             Command::Export { id, exporter, languages, to } => {
                 let exporter = EXPORTERS.iter().find(|e| e.id == exporter).ok_or("export.which")?;
-                self.work.export(id, exporter.id, languages, to)?;
+                match exporter.make {
+                    Make::Text { .. } => self.work.export(id, exporter.id, languages, to)?,
+                    Make::Audio if self.under_way(&id) => return Err("recording.under_way"),
+                    Make::Audio => self.work.export_audio(id, to.into()),
+                }
             }
             Command::CopyTranscript { id, take, languages } => {
                 self.work.copy_transcript(id, take, languages)?;
@@ -1070,6 +1074,7 @@ impl Hub {
             id.clone(),
             about,
             source,
+            if file { Quality::default() } else { self.state.setup.quality }.format(),
             captions,
             watching,
             reconnect_rx,

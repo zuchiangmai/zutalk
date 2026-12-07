@@ -5,7 +5,10 @@
 //! position is just offset. Nothing can be reordered or spliced in, and a crash can only
 //! leave a short tail on the file that was being written.
 
+pub mod coded;
+
 use crate::capture::clock::{BLOCK, Block};
+use crate::capture::codec::Format;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
 use std::fs::{self, File, OpenOptions};
@@ -184,12 +187,39 @@ impl Reel for Writer {
     }
 }
 
-/// Opens a recording's tape for writing. Reading audio still goes only through `tape::Pass`.
-pub type Reels = Arc<dyn Fn(&Path, &[u8; 32]) -> io::Result<Box<dyn Reel>> + Send + Sync>;
+/// Opens a recording's tape for writing in a tier. Reading audio still goes only through
+/// `tape::Pass`.
+pub type Reels =
+    Arc<dyn Fn(&Path, &[u8; 32], &'static Format) -> io::Result<Box<dyn Reel>> + Send + Sync>;
 
-/// The real tape port: encrypted minute files on disk via [`Writer::create`].
+/// The real tape port: a recording that began on the first tape goes on there; any other is
+/// written in its tier on the second ([`coded::CodedWriter`]).
 pub fn reels() -> Reels {
-    Arc::new(|dir, key| Ok(Box::new(Writer::create(dir, key)?) as Box<dyn Reel>))
+    Arc::new(|dir, key, format| {
+        if first_tape(dir) {
+            Ok(Box::new(Writer::create(dir, key)?) as Box<dyn Reel>)
+        } else {
+            Ok(Box::new(coded::CodedWriter::create(dir, key, format)?) as Box<dyn Reel>)
+        }
+    })
+}
+
+/// Whether `dir` holds minutes of the first tape (raw 16 kHz PCM).
+fn first_tape(dir: &Path) -> bool {
+    minutes(dir).is_ok_and(|minutes| !minutes.is_empty())
+}
+
+/// Whether `dir` holds minutes of the second tape.
+fn second_tape(dir: &Path) -> bool {
+    coded::minutes(dir).is_ok_and(|minutes| !minutes.is_empty())
+}
+
+/// Which tape a folder holds; both at once is not a recording ZuTalk wrote.
+fn which(dir: &Path) -> io::Result<bool> {
+    match (first_tape(dir), second_tape(dir)) {
+        (true, true) => Err(bad("two tapes in one recording")),
+        (_, second) => Ok(second),
+    }
 }
 
 /// A tape that is closed is on the disk.
@@ -261,7 +291,7 @@ fn scan(dir: &Path, key: &[u8; 32], mut each: impl FnMut(Block)) -> io::Result<u
             let plain = cipher.decrypt(&nonce(minute, index as u32).into(), sealed);
             let plain = plain.map_err(|_| bad("block does not open"))?;
             let pcm = plain.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-            each(Block { t_ms: minute * 60_000 + index as u32 * 100, pcm });
+            each(Block { wide: None, t_ms: minute * 60_000 + index as u32 * 100, pcm });
             blocks += 1;
         }
     }
@@ -271,6 +301,9 @@ fn scan(dir: &Path, key: &[u8; 32], mut each: impl FnMut(Block)) -> io::Result<u
 /// Measures intact audio duration in `dir` in `O(minutes)` via file sizes alone (no decryption).
 /// Missing folder returns `Ok(0)`.
 pub fn length_ms(dir: &Path) -> io::Result<u32> {
+    if which(dir)? {
+        return coded::length_ms(dir);
+    }
     let spans = inspect_minutes(dir, false)?;
     Ok(spans.into_iter().map(|(_, blocks)| blocks * BLOCK_MS).sum())
 }
@@ -279,6 +312,9 @@ pub fn length_ms(dir: &Path) -> io::Result<u32> {
 /// blocks against `key`, and returns how much audio is intact, in ms.
 /// A missing folder means nothing was written yet (0 ms), matching [`destroy`].
 pub fn recover(dir: &Path, key: &[u8; 32]) -> io::Result<u32> {
+    if which(dir)? {
+        return coded::recover(dir, key);
+    }
     let spans = inspect_minutes(dir, true)?;
     let cipher = Aes256Gcm::new(key.into());
     let non_empty: Vec<(u32, u32)> = spans.iter().copied().filter(|&(_, b)| b > 0).collect();
@@ -295,12 +331,45 @@ pub fn recover(dir: &Path, key: &[u8; 32]) -> io::Result<u32> {
 
 /// Every block in order, and the length of the recording in ms. Needs a `Pass`.
 pub fn read(dir: &Path, key: &[u8; 32], _pass: &Pass, each: impl FnMut(Block)) -> io::Result<u32> {
-    scan(dir, key, each)
+    if which(dir)? { coded::read(dir, key, each) } else { scan(dir, key, each) }
+}
+
+/// Every block of the second tape as it keeps it, encoded, for a stated purpose: the tier, its
+/// codec delay and the length in ms; `None` when the recording is on the first tape.
+pub fn read_coded(
+    dir: &Path,
+    key: &[u8; 32],
+    _pass: &Pass,
+    each: impl FnMut(coded::Coded),
+) -> io::Result<Option<(&'static Format, u32, u32)>> {
+    coded::each_coded(dir, key, usize::MAX, each)
+}
+
+/// Every block of the second tape as it keeps it, with the samples it decodes to, for a stated
+/// purpose; `None` when the recording is on the first tape.
+pub fn read_heard(
+    dir: &Path,
+    key: &[u8; 32],
+    _pass: &Pass,
+    each: impl FnMut(coded::Coded, &[f32]),
+) -> io::Result<Option<(&'static Format, u32, u32)>> {
+    coded::each_heard(dir, key, each)
+}
+
+/// Every block of the second tape decoded at the tier's own rate and channels, interleaved, for
+/// a stated purpose; `None` when the recording is on the first tape.
+pub fn read_wide(
+    dir: &Path,
+    key: &[u8; 32],
+    _pass: &Pass,
+    each: impl FnMut(u32, &[f32]),
+) -> io::Result<Option<&'static Format>> {
+    coded::read_wide(dir, key, each)
 }
 
 /// Whether any of the audio is on the disk.
 pub fn kept(dir: &Path) -> bool {
-    minutes(dir).is_ok_and(|minutes| !minutes.is_empty())
+    first_tape(dir) || second_tape(dir)
 }
 
 /// Deletes the audio for good: every minute, then the folder, unless something else is in it
@@ -311,6 +380,9 @@ pub fn destroy(dir: &Path) -> io::Result<()> {
         minutes => minutes?,
     };
     minutes.into_iter().try_for_each(|minute| fs::remove_file(file(dir, minute)))?;
+    for minute in coded::minutes(dir)? {
+        fs::remove_file(dir.join(format!("{minute:05}.{}", coded::EXTENSION)))?;
+    }
     match fs::remove_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         done => done,

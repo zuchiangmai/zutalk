@@ -19,6 +19,7 @@ use zutalk_core::app::proto::{
 };
 use zutalk_core::capture::audio::{Capture, Feed, Hearing, Keep, Open, Sink, Source, Tell, offer};
 use zutalk_core::capture::clock::{BLOCK, Block, Gap, wall_ms};
+use zutalk_core::capture::codec::Format;
 use zutalk_core::capture::tape;
 use zutalk_core::id::keys;
 use zutalk_core::knowledge::glossary::Term;
@@ -81,7 +82,7 @@ pub fn tape(data: &Path, id: &str, seconds: u32) {
     let mut tape = tape::Writer::create(&data.join("tape").join(id), &key).expect("a tape");
     for n in 0..seconds * 10 {
         let pcm = (0..BLOCK).map(|i| ((i as i32 * 37 + n as i32) % 2_000 - 1_000) as i16);
-        tape.append(&Block { t_ms: n * 100, pcm: pcm.collect() }).expect("a block");
+        tape.append(&Block { wide: None, t_ms: n * 100, pcm: pcm.collect() }).expect("a block");
     }
 }
 
@@ -93,9 +94,15 @@ pub fn wav(file: &Path, ms: u32) {
 }
 
 /// A microphone that hums, in real time, until it is closed. A file is read as it is.
-fn hum(source: Source, sink: Sink, notice: Tell, stats: &Stats) -> Result<Box<dyn Hearing>, End> {
+fn hum(
+    source: Source,
+    format: &'static Format,
+    sink: Sink,
+    notice: Tell,
+    stats: &Stats,
+) -> Result<Box<dyn Hearing>, End> {
     if let Source::File(_) = source {
-        let capture = Capture::start(source, |_| Gap::Keep, stats, sink, notice)?;
+        let capture = Capture::start(source, format, |_| Gap::Keep, stats, sink, notice)?;
         return Ok(Box::new(capture));
     }
     let open: Open = Box::new(|_, lost| {

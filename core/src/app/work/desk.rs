@@ -18,7 +18,7 @@ use crate::knowledge::glossary;
 use crate::knowledge::topic::{self, ALWAYS_TOPIC_ID, Topic};
 use crate::live::lines::Line;
 use crate::out::city::{self, Filing};
-use crate::out::export::{self, Doc, EXPORTERS};
+use crate::out::export::{self, Doc, EXPORTERS, Make};
 use crate::out::host;
 use crate::record::notes;
 use crate::record::shelf::{
@@ -787,12 +787,15 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             let shelf = snapshot(identity).shelf?;
             let recording = shelf.read(&id).map_err(fail)?.ok_or("recording.gone")?;
             let exporter = EXPORTERS.iter().find(|e| e.id == exporter).ok_or("export.which")?;
+            let Make::Text { ext, render } = exporter.make else {
+                return Err("export.which");
+            };
             let lines: Vec<Line> = recording.lines.into_iter().map(|(_, s)| s.line).collect();
             let (title, speakers) = (&recording.about.title, &recording.speakers);
-            let text = (exporter.render)(&Doc { title, lines: &lines, speakers }, &languages);
+            let text = render(&Doc { title, lines: &lines, speakers }, &languages);
             let mut to = PathBuf::from(to);
             if to.extension().is_none() {
-                to.set_extension(exporter.ext);
+                to.set_extension(ext);
             }
             Ok(DeskOut::ExportWrite { to, text })
         }

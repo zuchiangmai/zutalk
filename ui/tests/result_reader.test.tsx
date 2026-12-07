@@ -73,6 +73,7 @@ function makeRecording(overrides: Partial<RecordingView> = {}): RecordingView {
     refine: { is: 'Refined', take: 1 },
     topics: [],
     title_candidates: [],
+    audio_ext: 'opus',
     ...overrides,
   };
 }

@@ -318,6 +318,8 @@ pub(crate) struct Start {
     pub id: String,
     pub about: About,
     pub source: Source,
+    /// The tier the tape is written in, frozen from the setup when the recording began.
+    pub format: &'static crate::capture::codec::Format,
     pub captions: Result<Vec<Stream>, &'static str>,
     pub mode: watch::Receiver<Mode>,
     pub reconnect: watch::Receiver<u64>,
@@ -1136,12 +1138,19 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     Notice::Restarted(code) => notice_said.say(code),
                 };
 
-                let hearing = (start.config.hear)(source, Box::new(sink), Box::new(notice), &stats)
-                    .map_err(end_code)?;
+                let hearing = (start.config.hear)(
+                    source,
+                    start.format,
+                    Box::new(sink),
+                    Box::new(notice),
+                    &stats,
+                )
+                .map_err(end_code)?;
                 capture = Some(hearing);
 
                 let tape_dir = start.config.data.join("tape").join(&start.id);
                 let reels = start.config.reels.clone();
+                let tape_format = start.format;
                 let tape_blocks = stats.counter("tape.blocks");
                 let tape_padded = stats.counter("tape.padded_blocks");
                 let tape_batch_ms = stats.spread("tape.batch_ms");
@@ -1153,7 +1162,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     tape_rx,
                     tape_batch_ms,
                     Restarts::default(),
-                    move || (reels)(&tape_dir, &key).map_err(|_| "tape"),
+                    move || (reels)(&tape_dir, &key, tape_format).map_err(|_| "tape"),
                     move |writer, batch: &[Arc<Block>]| {
                         for block in batch {
                             let res = writer.append(block);

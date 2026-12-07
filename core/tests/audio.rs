@@ -45,10 +45,13 @@ use zutalk_core::capture::audio::{
     Source, Turner, ZERO_RUN_MS, check_mic_access, devices, mix, offer, zero_run,
 };
 use zutalk_core::capture::clock::{BLOCK, Block, Gap, GapPolicy, wall_clock_policy};
+use zutalk_core::capture::codec::{FORMATS, Format};
 use zutalk_core::rt::queue::ThreadTx;
 use zutalk_core::rt::stats::{Counter, Stats};
 use zutalk_core::rt::supervise::End;
 use zutalk_log::{Level, Seen};
+
+const MEETING: &Format = &FORMATS[0];
 
 /// Round numbers: a tenth of a second of lag is jitter, more is a hole to fill, and a
 /// minute means the computer was asleep.
@@ -266,6 +269,46 @@ fn two_sources_are_mixed_and_one_that_stalls_becomes_silence_in_the_mix() {
     assert_eq!(level(5), 8_192 + 4_096);
     assert_eq!(level(25), 8_192);
     assert!(script.rebuild.is_empty());
+}
+
+#[test]
+fn a_wide_tier_keeps_each_source_at_48_khz_in_step_with_the_live_blocks() {
+    let mut script = Script::new(2);
+    script.pump = Pump::at(2, policy, Some(48_000));
+    let (mut mic, feed) = Tone::open(48_000, 1);
+    script.pump.attach(0, feed, script.now);
+    let (mut system, feed) = Tone::open(44_100, 2);
+    script.pump.attach(1, feed, script.now);
+    (mic.constant, system.constant) = (Some(0.0), Some(0.125));
+    script.run(1_000, |_| (mic.play(20), system.play(20)).0);
+    mic.constant = Some(0.25);
+    script.run(2_000, |_| (mic.play(20), system.play(20)).0);
+    unbroken(&script.out);
+    for block in &script.out {
+        let wide = block.wide.as_ref().expect("every block carries its wide samples");
+        assert_eq!((wide.rate_hz, wide.sources, wide.samples.len()), (48_000, 2, 9_600));
+    }
+    let settled = &script.out[script.out.len() - 3];
+    let wide = &settled.wide.as_ref().unwrap().samples;
+    let frame = [wide[4_800], wide[4_801]];
+    assert!((frame[0] - 0.25).abs() < 0.01 && (frame[1] - 0.125).abs() < 0.01, "{frame:?}");
+    let live = f32::from(settled.pcm[BLOCK / 2]) / 32_768.0;
+    assert!((live - 0.375).abs() < 0.01, "the live block mixes both: {live}");
+    let wide_onset = script
+        .out
+        .iter()
+        .flat_map(|block| block.wide.as_ref().unwrap().samples.chunks_exact(2).map(|f| f[0]))
+        .position(|s| s > 0.125)
+        .unwrap();
+    let live_onset =
+        script.out.iter().flat_map(|block| block.pcm.iter()).position(|&s| s > 8_192).unwrap();
+    let late = Resampler::between(48_000, 16_000, 4_800).unwrap().delay();
+    assert_eq!(late, 800, "the live path is 50 ms behind the kept one, as the plan says");
+    let millisecond = 16;
+    assert!(
+        (wide_onset / 3 + late).abs_diff(live_onset) <= 2 * millisecond,
+        "the microphone starts at {wide_onset} of 48 kHz and {live_onset} of 16 kHz"
+    );
 }
 
 #[test]
@@ -494,6 +537,7 @@ fn import(path: PathBuf) -> Result<(Vec<Block>, Notice), End> {
     let ((blocks, heard), (notices, told)) = (mpsc::sync_channel(ROOM), mpsc::sync_channel(ROOM));
     let capture = Capture::start(
         Source::File(path),
+        MEETING,
         policy,
         &Stats::new(),
         move |block| blocks.try_send(block).expect("no room for an imported block"),
@@ -1117,6 +1161,7 @@ fn manual(source: Source) {
     let notice = move |notice| println!("{:>8.1} s  {notice:?}", started.elapsed().as_secs_f32());
     let capture = Capture::start(
         source,
+        MEETING,
         policy,
         &Stats::new(),
         move |b| blocks.try_send(b).expect("no room for a manual block"),

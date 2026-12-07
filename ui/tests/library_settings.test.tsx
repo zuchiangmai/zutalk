@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Command } from '$proto/Command';
 import type { Event } from '$proto/Event';
@@ -441,6 +441,12 @@ describe('SettingsPage', () => {
       do: 'Setup',
       setup: expect.objectContaining({ keep: 30 }),
     });
+
+    const quality = screen.getByRole('group', { name: 'Recording quality' });
+    expect(within(quality).getByRole('button', { name: 'Meeting' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText(/Suited to transcription, about 15 MB an hour\. Applies from the next recording/)).toBeTruthy();
+    fireEvent.click(within(quality).getByRole('button', { name: 'Master' }));
+    expect(sent).toContainEqual({ do: 'Setup', setup: expect.objectContaining({ quality: 'Master' }) });
 
     // Switch theme to dark -> updates themeSource & resolvedThemeSource
     fireEvent.click(screen.getByRole('button', { name: 'Dark' }));

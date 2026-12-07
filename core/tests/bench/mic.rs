@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use zutalk_core::capture::audio::{Capture, Hear, Hearing, Notice, Sink, Source, Tell};
 use zutalk_core::capture::clock::{BLOCK, Block, Gap};
+use zutalk_core::capture::codec::Format;
 use zutalk_core::rt::stats::Stats;
 
 /// Interval between consecutive 100 ms audio blocks delivered by the fake microphone.
@@ -122,38 +123,50 @@ impl Mic {
     /// Builds the `Hear` port closure to install in `Config.hear`.
     pub fn hear(&self) -> Hear {
         let state = self.state.clone();
-        Arc::new(move |source: Source, sink: Sink, tell: Tell, stats: &Stats| {
-            if let Source::File(_) = source {
-                let capture = Capture::start(source, |_| Gap::Keep, stats, sink, tell)?;
-                return Ok(Box::new(capture));
-            }
-            state.paused.store(false, Ordering::Release);
-            state.blocks.store(0, Ordering::Release);
+        Arc::new(
+            move |source: Source,
+                  format: &'static Format,
+                  sink: Sink,
+                  tell: Tell,
+                  stats: &Stats| {
+                if let Source::File(_) = source {
+                    let capture = Capture::start(source, format, |_| Gap::Keep, stats, sink, tell)?;
+                    return Ok(Box::new(capture));
+                }
+                state.paused.store(false, Ordering::Release);
+                state.blocks.store(0, Ordering::Release);
 
-            let stopped = Arc::new(AtomicBool::new(false));
-            let stop_wake = Arc::new(Notify::new());
-            let shared_sink = Arc::new(Mutex::new(Some(sink)));
-            let shared_tell = Arc::new(Mutex::new(Some(tell)));
+                let stopped = Arc::new(AtomicBool::new(false));
+                let stop_wake = Arc::new(Notify::new());
+                let shared_sink = Arc::new(Mutex::new(Some(sink)));
+                let shared_tell = Arc::new(Mutex::new(Some(tell)));
 
-            let driver_state = state.clone();
-            let driver_stopped = stopped.clone();
-            let driver_stop_wake = stop_wake.clone();
-            let driver_sink = shared_sink.clone();
-            let driver_tell = shared_tell.clone();
+                let driver_state = state.clone();
+                let driver_stopped = stopped.clone();
+                let driver_stop_wake = stop_wake.clone();
+                let driver_sink = shared_sink.clone();
+                let driver_tell = shared_tell.clone();
 
-            tokio::spawn(zutalk_log::carry(async move {
-                run_mic(driver_state, driver_stopped, driver_stop_wake, driver_sink, driver_tell)
+                tokio::spawn(zutalk_log::carry(async move {
+                    run_mic(
+                        driver_state,
+                        driver_stopped,
+                        driver_stop_wake,
+                        driver_sink,
+                        driver_tell,
+                    )
                     .await;
-            }));
+                }));
 
-            Ok(Box::new(FakeHearing {
-                state: state.clone(),
-                stopped,
-                stop_wake,
-                sink: shared_sink,
-                tell: shared_tell,
-            }))
-        })
+                Ok(Box::new(FakeHearing {
+                    state: state.clone(),
+                    stopped,
+                    stop_wake,
+                    sink: shared_sink,
+                    tell: shared_tell,
+                }))
+            },
+        )
     }
 }
 
@@ -220,7 +233,7 @@ async fn run_mic(
             silent_template.clone()
         };
         encode_block_index(&mut pcm, idx);
-        let block = Block { t_ms: idx * BLOCK_MS, pcm };
+        let block = Block { wide: None, t_ms: idx * BLOCK_MS, pcm };
         let mut guard = sink.lock().expect("mic sink lock");
         let Some(ref mut cb) = *guard else {
             return false;

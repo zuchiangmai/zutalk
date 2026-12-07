@@ -706,8 +706,8 @@ impl Work {
                                 &jobs_done,
                                 &jobs_failed,
                                 results,
-                                to,
-                                text,
+                                "export.write",
+                                move || std::fs::write(to, text).map_err(|_| "export.write"),
                             );
                         }
                         Ok(DeskOut::FileReady { id, filing }) => {
@@ -1258,6 +1258,27 @@ impl Work {
         self.desk.offer(Job::Export { id, exporter, languages, to }).map(|_| ())
     }
 
+    /// Writes a recording's audio to `to` as the tape keeps it, off the desk: an hour of the
+    /// master tier is a gigabyte, and the desk's other jobs do not wait on it.
+    pub(crate) fn export_audio(&self, id: String, to: PathBuf) {
+        let dir = self.config.tapes().join(&id);
+        spawn_export_write(
+            &self.tree,
+            &self.next_seq,
+            &self.jobs_done,
+            &self.jobs_failed,
+            self.results.clone(),
+            "export.audio",
+            move || {
+                if !crate::capture::tape::kept(&dir) {
+                    return Err("export.no_audio");
+                }
+                let key = Zeroizing::new(keys::derive("tape", &id).map_err(code)?);
+                crate::out::audio::export(&dir, &key, &to).map(drop).map_err(|_| "export.write")
+            },
+        );
+    }
+
     /// Creates an ephemeral live room with a fresh random 32-byte key held only in RAM, writes
     /// only the room id to `<data>/host.lock`, calls `make`, and starts `host.slot` on success.
     pub(crate) fn host_make(&self, host_gen: u64) -> Result<(), &'static str> {
@@ -1489,6 +1510,7 @@ impl Work {
         id: String,
         about: About,
         source: crate::capture::audio::Source,
+        format: &'static crate::capture::codec::Format,
         captions: Result<Vec<crate::live::lane::Stream>, &'static str>,
         mode: tokio::sync::watch::Receiver<crate::live::lane::Mode>,
         reconnect: tokio::sync::watch::Receiver<u64>,
@@ -1510,6 +1532,7 @@ impl Work {
             id: id.clone(),
             about,
             source,
+            format,
             captions,
             mode,
             reconnect,

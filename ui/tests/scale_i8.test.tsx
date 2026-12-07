@@ -84,6 +84,7 @@ function makeRecording(id: string, totalLines: number, overrides: Partial<Record
     refine: { is: 'Refined', take: 1 },
     topics: [],
     title_candidates: [],
+    audio_ext: 'opus',
     ...overrides,
   };
 }

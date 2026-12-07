@@ -469,7 +469,7 @@ fn start_with(endpoint: &str, kind: Stream, keys: TestKeys, dial: Dial, stats: S
 impl Lane {
     /// The recording goes on by one block, whether or not the lane keeps up.
     fn record(&mut self, pcm: Vec<i16>) {
-        let _ = self.audio.send(Arc::new(Block { t_ms: self.t_ms, pcm }));
+        let _ = self.audio.send(Arc::new(Block { wide: None, t_ms: self.t_ms, pcm }));
         self.t_ms += 100;
     }
 
@@ -1488,7 +1488,7 @@ async fn cold_start_handshake_up_to_ten_seconds_keeps_opening_speech_without_a_g
 
     assert_eq!(soon(events.recv()).await, Some(link_event(Link::Connecting)));
     for n in 0..85u32 {
-        let _ = audio.send(Arc::new(Block { t_ms: n * 100, pcm: loud() }));
+        let _ = audio.send(Arc::new(Block { wide: None, t_ms: n * 100, pcm: loud() }));
     }
 
     let (mut ws, _) = duplex_accept(&mut conns).await;
@@ -1512,7 +1512,7 @@ async fn cold_start_handshake_up_to_ten_seconds_keeps_opening_speech_without_a_g
     }
 
     for n in 85..115u32 {
-        let _ = audio.send(Arc::new(Block { t_ms: n * 100, pcm: loud() }));
+        let _ = audio.send(Arc::new(Block { wide: None, t_ms: n * 100, pcm: loud() }));
     }
     while soon(events.recv()).await != Some(link_event(Link::Behind)) {}
 
@@ -1685,7 +1685,7 @@ async fn real_soniox_hears_synthesized_speech_in_two_languages() {
         } else if t_ms > 300 && pauses.contains(&(t_ms - 300)) {
             mode.send(Mode::Recording).unwrap();
         }
-        let _ = audio.send(Arc::new(Block { t_ms, pcm: block.to_vec() }));
+        let _ = audio.send(Arc::new(Block { wide: None, t_ms, pcm: block.to_vec() }));
     }
     let recorded_ms = (pcm.len() / BLOCK) as u32 * 100;
     mode.send(Mode::Stopped).unwrap();

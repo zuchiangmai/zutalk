@@ -46,7 +46,7 @@ fn sweep_destroys_only_due_written_entries_and_returns_their_ids() {
     let key = [7; 32];
     let write_tape = |id: &str| {
         let mut w = Writer::create(&tapes_root.join(id), &key).expect("tape");
-        w.append(&Block { t_ms: 0, pcm: vec![100; BLOCK] }).expect("block");
+        w.append(&Block { wide: None, t_ms: 0, pcm: vec![100; BLOCK] }).expect("block");
     };
     for id in ["due", "fresh", "draft_old"] {
         write_tape(id);
@@ -72,7 +72,7 @@ fn destroying_a_tape_takes_every_minute_and_leaves_what_the_service_is_still_owe
     let fill = |tape: &Path| {
         let mut writer = Writer::create(tape, &key).expect("a tape");
         for t_ms in (0..61_000).step_by(100) {
-            writer.append(&Block { t_ms, pcm: vec![300; BLOCK] }).expect("a block");
+            writer.append(&Block { wide: None, t_ms, pcm: vec![300; BLOCK] }).expect("a block");
         }
     };
     fill(&tape);

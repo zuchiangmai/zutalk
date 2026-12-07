@@ -11,15 +11,17 @@
 
 use crate::ai::write::wav_header;
 use crate::capture::clock::wall_ms;
-use crate::capture::tape::{self, Pass};
+use crate::capture::codec::{self, Codec as AudioCodec, Format, OPUS_PACKETS_PER_BLOCK};
+use crate::capture::tape::{self, Pass, coded::Coded};
 use crate::id::keys::{self, Me};
+use crate::out::audio;
 use crate::record::shelf::{FILING, Recording, Shelf};
 use crate::rt::queue::{self, Full};
 use crate::rt::stats::Counter;
 use crate::rt::supervise::{End, Tree, again};
 use reqwest::{Client, Response, StatusCode, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -358,7 +360,8 @@ fn records_parts(
                 ("blob", part.file.value()),
             ])
         });
-        take.push(("mime", text(AUDIO_TYPE)));
+        let mime = audio.first().map_or(AUDIO_TYPE, |part| part.file.mime.as_str());
+        take.push(("mime", text(mime)));
         take.push(("parts", Value::List(parts.collect())));
     }
     if !recording.speakers.is_empty() {
@@ -692,24 +695,23 @@ fn audio(end: End) -> End {
     }
 }
 
-struct PartBuilder {
+/// A part's loudness, one `'0'..='9'` a second of audio, as pol's archive draws its bars.
+struct Levels {
     t0: u32,
-    pcm: Vec<u8>,
     lv: String,
     sec_idx: u32,
     sec_peak: i32,
     has_sec: bool,
 }
 
-impl PartBuilder {
+impl Levels {
     fn new(t0: u32) -> Self {
-        Self { t0, pcm: Vec::new(), lv: String::new(), sec_idx: 0, sec_peak: 0, has_sec: false }
+        Self { t0, lv: String::new(), sec_idx: 0, sec_peak: 0, has_sec: false }
     }
 
-    fn push_block(&mut self, t_ms: u32, samples: &[i16]) {
-        let rel = t_ms.saturating_sub(self.t0);
-        let idx = rel / LV_WINDOW_MS;
-        let peak = samples.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
+    /// A block at `t_ms` whose loudest sample is `peak` on the 16-bit scale.
+    fn push(&mut self, t_ms: u32, peak: i32) {
+        let idx = t_ms.saturating_sub(self.t0) / LV_WINDOW_MS;
         if self.has_sec && idx != self.sec_idx {
             self.lv.push(level_char(self.sec_peak));
             let gap = idx.saturating_sub(self.sec_idx + 1);
@@ -723,13 +725,34 @@ impl PartBuilder {
             self.sec_idx = idx;
             self.sec_peak = self.sec_peak.max(peak);
         }
-        self.pcm.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
     }
 
-    fn finish(mut self) -> (AudioPart, Vec<u8>) {
+    fn finish(mut self) -> String {
         if self.has_sec {
             self.lv.push(level_char(self.sec_peak));
         }
+        self.lv
+    }
+}
+
+struct PartBuilder {
+    t0: u32,
+    pcm: Vec<u8>,
+    levels: Levels,
+}
+
+impl PartBuilder {
+    fn new(t0: u32) -> Self {
+        Self { t0, pcm: Vec::new(), levels: Levels::new(t0) }
+    }
+
+    fn push_block(&mut self, t_ms: u32, samples: &[i16]) {
+        let peak = samples.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
+        self.levels.push(t_ms, peak);
+        self.pcm.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+    }
+
+    fn finish(self) -> (AudioPart, Vec<u8>) {
         let samples = (self.pcm.len() / 2) as u64;
         let dur = ((samples * 1_000) / u64::from(TAPE_RATE_HZ)) as u32;
         let wav = [wav_header(samples as u32), self.pcm].concat();
@@ -738,7 +761,87 @@ impl PartBuilder {
             mime: AUDIO_TYPE.into(),
             size: wav.len() as u64,
         };
-        (AudioPart { t0: self.t0, dur, lv: self.lv, file }, wav)
+        (AudioPart { t0: self.t0, dur, lv: self.levels.finish(), file }, wav)
+    }
+}
+
+/// Opus packets a part repeats from the one before it, for its decoder to settle on before the
+/// part's own first sample (RFC 7845 §4.6 asks for 80 ms of pre-roll: four 20 ms packets).
+const OPUS_PREROLL_PACKETS: usize = 4;
+
+/// A part filed as the tape keeps it: FLAC frames numbered from the part's start, or Opus packets
+/// after the pre-roll its head says to skip.
+struct KeptPart {
+    t0: u32,
+    format: &'static Format,
+    skip: u32,
+    blocks: u32,
+    levels: Levels,
+    flac: Vec<u8>,
+    packets: Vec<Vec<u8>>,
+}
+
+impl KeptPart {
+    fn new(t0: u32, format: &'static Format, delay: u32, preroll: &VecDeque<Vec<u8>>) -> Self {
+        let packet_frames = format.block_frames() as u32 / OPUS_PACKETS_PER_BLOCK as u32;
+        Self {
+            t0,
+            format,
+            skip: delay + preroll.len() as u32 * packet_frames,
+            blocks: 0,
+            levels: Levels::new(t0),
+            flac: Vec::new(),
+            packets: preroll.iter().cloned().collect(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        coded: &Coded,
+        samples: &[f32],
+        preroll: &mut VecDeque<Vec<u8>>,
+    ) -> io::Result<()> {
+        let peak = samples.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        self.levels.push(coded.index * tape::BLOCK_MS, (peak * 32_768.0) as i32);
+        match self.format.codec {
+            AudioCodec::Flac => {
+                let frame = codec::renumber_flac_frame(coded.bytes, self.blocks)
+                    .ok_or(io::Error::new(io::ErrorKind::InvalidData, "block does not open"))?;
+                self.flac.extend(frame);
+            }
+            AudioCodec::Opus => {
+                for packet in audio::opus_packets(coded.bytes)? {
+                    self.packets.push(packet.to_vec());
+                    preroll.push_back(packet.to_vec());
+                    if preroll.len() > OPUS_PREROLL_PACKETS {
+                        preroll.pop_front();
+                    }
+                }
+            }
+        }
+        self.blocks += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<(AudioPart, Vec<u8>)> {
+        let bytes = match self.format.codec {
+            AudioCodec::Flac => {
+                let frames = u64::from(self.blocks) * self.format.block_frames() as u64;
+                [audio::flac_head(self.format, frames), self.flac].concat()
+            }
+            AudioCodec::Opus => {
+                let mut stream = audio::OggOpus::new(Vec::new(), self.format, self.skip)?;
+                self.packets.iter().try_for_each(|packet| stream.push(packet))?;
+                stream.finish()?
+            }
+        };
+        let file = Blob {
+            cid: Cid::of(Codec::Raw, &bytes),
+            mime: self.format.mime().into(),
+            size: bytes.len() as u64,
+        };
+        let dur = self.blocks * tape::BLOCK_MS;
+        Ok((AudioPart { t0: self.t0, dur, lv: self.levels.finish(), file }, bytes))
     }
 }
 
@@ -755,6 +858,20 @@ fn parts(
         let tx_block = tx.clone();
         let outcome = blocking_tree
             .blocking("city.audio", move || {
+                match tape::coded::describe(&dir) {
+                    Ok(Some((format, delay))) if format.files_as_kept => {
+                        let sent = kept_parts(&dir, &key, format, delay, &tx_block);
+                        if let Err(error) = sent {
+                            let _ = tx_block.send_blocking(Err(error)); // dropped: send fails only after the filing task stopped listening
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = tx_block.send_blocking(Err(error)); // dropped: send fails only after the filing task stopped listening
+                        return;
+                    }
+                    Ok(_) => {}
+                }
                 let mut part = PartBuilder::new(0);
                 let send = |builder: PartBuilder| {
                     let _ = tx_block.send_blocking(Ok(builder.finish())); // dropped: send fails only after the filing task stopped listening
@@ -779,6 +896,42 @@ fn parts(
         }
     });
     rx
+}
+
+/// The parts of a tape filed as it keeps it, sent one at a time as each is whole.
+fn kept_parts(
+    dir: &std::path::Path,
+    key: &[u8; 32],
+    format: &'static Format,
+    delay: u32,
+    tx: &queue::Tx<io::Result<(AudioPart, Vec<u8>)>>,
+) -> io::Result<()> {
+    let (mut part, mut preroll, mut failed) = (None::<KeptPart>, VecDeque::new(), None);
+    let send = |part: KeptPart| {
+        let _ = tx.send_blocking(part.finish()); // dropped: send fails only after the filing task stopped listening
+    };
+    tape::read_heard(dir, key, &Pass::City, |coded, samples| {
+        if failed.is_some() {
+            return;
+        }
+        let t_ms = coded.index * tape::BLOCK_MS;
+        if part.as_ref().is_some_and(|part: &KeptPart| t_ms / PART != part.t0 / PART)
+            && let Some(done) = part.take()
+        {
+            send(done);
+        }
+        let current = part.get_or_insert_with(|| KeptPart::new(t_ms, format, delay, &preroll));
+        if let Err(error) = current.push(&coded, samples, &mut preroll) {
+            failed = Some(error);
+        }
+    })?;
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    if let Some(done) = part {
+        send(done);
+    }
+    Ok(())
 }
 
 /// Each part of the audio, read once to name it before anything goes.

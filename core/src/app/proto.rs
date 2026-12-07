@@ -90,6 +90,28 @@ pub struct Progress {
     pub title: Option<Writing>,
 }
 
+/// How the next recording keeps its sound, a row of `capture::codec::FORMATS`; a recording
+/// freezes it, and a tape keeps its tier for good.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub enum Quality {
+    #[default]
+    Meeting,
+    Podcast,
+    Master,
+}
+
+impl Quality {
+    /// The tier's row in `capture::codec::FORMATS`.
+    pub fn format(self) -> &'static crate::capture::codec::Format {
+        let id = match self {
+            Quality::Meeting => "meeting",
+            Quality::Podcast => "podcast",
+            Quality::Master => "master",
+        };
+        crate::capture::codec::named(id).unwrap_or(&crate::capture::codec::FORMATS[0])
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub enum Sound {
     #[default]
@@ -370,6 +392,8 @@ pub struct Setup {
     pub language: Option<String>, // the interface's; none: the system's
     pub keep: Option<u32>,        // days from a recording's start; none: until destroyed
     #[serde(default)]
+    pub quality: Quality,
+    #[serde(default)]
     pub caption: CaptionPrefs,
     #[serde(default)]
     pub city: Option<String>,
@@ -390,6 +414,7 @@ impl Default for Setup {
             mode: Mode::default(),
             language: None,
             keep: None,
+            quality: Quality::default(),
             caption: CaptionPrefs::default(),
             city: None,
             topics: Vec::new(),

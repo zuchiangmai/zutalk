@@ -637,7 +637,7 @@ fn recording(seconds: u32) -> Recording {
     let mut writer = Writer::create(&tape, &TAPE_KEY).unwrap();
     for n in 0..seconds * 10 {
         let pcm = (0..BLOCK).map(|i| ((i as i32 * 37 + n as i32) % 2_000 - 1_000) as i16).collect();
-        writer.append(&Block { t_ms: n * 100, pcm }).unwrap();
+        writer.append(&Block { wide: None, t_ms: n * 100, pcm }).unwrap();
     }
     drop(writer);
     let about = About {
@@ -1326,7 +1326,7 @@ async fn real_soniox_async_writes_a_take_and_leaves_nothing_behind() {
     );
     let mut writer = Writer::create(&tapes.join(&id), &TAPE_KEY).unwrap();
     for (n, block) in pcm.chunks(BLOCK).enumerate() {
-        writer.append(&Block { t_ms: n as u32 * 100, pcm: block.to_vec() }).unwrap();
+        writer.append(&Block { wide: None, t_ms: n as u32 * 100, pcm: block.to_vec() }).unwrap();
     }
     drop(writer);
     let about = About { started: NOW, spoken: strings(&["en", "zh", "th"]), ..About::default() };

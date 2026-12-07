@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use zutalk_core::live::lines::Line;
-use zutalk_core::out::export::{Doc, EXPORTERS};
+use zutalk_core::out::export::{Doc, EXPORTERS, Make};
 
 fn line(t0: u32, t1: u32, speaker: &str, language: &str, text: &str, tr: &[(&str, &str)]) -> Line {
     Line {
@@ -40,7 +40,8 @@ fn render(id: &str, lines: &[Line], langs: &[&str]) -> String {
     let doc = Doc { title: "供货谈判", lines, speakers: &speakers };
     let langs: Vec<String> = langs.iter().map(|l| l.to_string()).collect();
     let exporter = EXPORTERS.iter().find(|e| e.id == id).unwrap();
-    (exporter.render)(&doc, &langs)
+    let Make::Text { render, .. } = exporter.make else { panic!("{id} writes text") };
+    render(&doc, &langs)
 }
 
 #[test]

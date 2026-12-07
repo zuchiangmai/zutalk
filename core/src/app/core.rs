@@ -96,8 +96,8 @@ impl Config {
         let realtime = "wss://stt-rt.soniox.com/transcribe-websocket".into();
         let (soniox, openrouter) =
             ("https://api.soniox.com/v1".into(), "https://openrouter.ai/api/v1".into());
-        let hear: Hear = Arc::new(|source, sink, notice, stats| {
-            let capture = Capture::start(source, wall_clock_policy, stats, sink, notice)?;
+        let hear: Hear = Arc::new(|source, format, sink, notice, stats| {
+            let capture = Capture::start(source, format, wall_clock_policy, stats, sink, notice)?;
             Ok(Box::new(capture) as Box<dyn Hearing>)
         });
         let devices: Devices = Arc::new(audio::devices);

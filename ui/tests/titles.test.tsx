@@ -119,6 +119,7 @@ function makeRecording(titleBy: 'Ai' | 'Hand' = 'Ai'): RecordingView {
       { by: 'Ai', text: 'Valdrada and mirror cities' },
       { by: 'Opening', text: 'Welcome to chapter three of Invisible Cities.' },
     ],
+    audio_ext: 'opus',
   };
 }
 

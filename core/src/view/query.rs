@@ -8,6 +8,7 @@
 use crate::capture::tape;
 use crate::knowledge::glossary::Term;
 use crate::knowledge::topic::{self, ALWAYS_TOPIC_ID, Topic, TopicSummary};
+use crate::out::audio;
 use crate::out::city::{Calendar, Filing};
 use crate::record::notes::Note;
 use crate::record::shelf::{FILING, Said, Shelf, TitleCandidate};
@@ -129,6 +130,9 @@ pub struct RecordingView {
     pub refine: RefineStatus,
     pub topics: Vec<String>,
     pub title_candidates: Vec<TitleCandidate>,
+    /// The file ending the recording's audio exports as (`opus`, `flac`, `wav`); none when no
+    /// audio is kept.
+    pub audio_ext: Option<String>,
 }
 
 /// One recording's outbound city-filing record returned by [`Query::Outbound`].
@@ -754,6 +758,7 @@ fn execute_blocking(
                 refine,
                 topics: rec.about.topics,
                 title_candidates: rec.about.title_candidates,
+                audio_ext: audio::extension(&tape_dir).ok().map(String::from),
             };
             Ok((QueryValue::Recording(Some(Box::new(view))), 1))
         }
