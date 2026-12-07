@@ -5,21 +5,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::{Manager, RunEvent, State, WebviewWindow, WindowEvent, ipc::Channel};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use zutalk::pump::{self, Joins, SHELL_JOINS_MSGS};
 use zutalk::{beat, updates, windows};
 use zutalk_core::app::hub::{Clip, Config, Core};
-use zutalk_core::app::proto::{Command, Event, Query, QueryReply};
+use zutalk_core::app::proto::{Command, Event, Query, QueryReply, Session};
 use zutalk_core::id::keys;
-use zutalk_core::out::host::HOST_EXIT_WAIT_MS;
 use zutalk_core::record::migrate::HANDOVER_HELPER_NAME;
 use zutalk_core::rt::queue::{self, Full};
+use zutalk_core::rt::signal::Reading;
 use zutalk_core::rt::stats::{Counter, Spread};
 use zutalk_core::rt::supervise::Tree;
 use zutalk_log::{LOG_FLUSH_WAIT_MS, info};
+
+/// Exit lifecycle state before any quit or main-window close request.
+const EXIT_IDLE: u8 = 0;
+/// Exit lifecycle state while awaiting active recording seal and outbound room teardown.
+const EXIT_DRAINING: u8 = 1;
+/// Exit lifecycle state once teardown and log flush have completed.
+const EXIT_READY: u8 = 2;
+/// Max wait for active recording teardown and outbound room `gone` during clean desktop exit (`P5.md` §3.4).
+const EXIT_CLEANUP_WAIT_MS: u64 = 2_000;
 
 /// Locates the optional bundled 0.8 handover helper inside the macOS app bundle so users
 /// upgrading directly from 0.8.5/0.8.6 on the main Sparkle channel migrate in one hop.
@@ -161,6 +170,7 @@ fn main() {
             app.manage(ui_vitals);
             let state_reading = outlet.state.clone();
             let sleep_reading = outlet.state.clone();
+            let _ = app.manage(outlet.session.clone()); // dropped: `false` only if one was managed already
             let handle_pushed = app.handle().clone();
             let handle_captions = app.handle().clone();
             let _kept = pump::start(
@@ -192,7 +202,16 @@ fn main() {
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
-                            let _ = (&api, &main_win_hide); // dropped: non-macOS closes main window and exits app
+                            let recording_active = main_close_handle
+                                .try_state::<Reading<Option<Session>>>()
+                                .is_some_and(|s| s.now().1.is_some());
+                            let hosting_active = main_close_handle.state::<Core>().is_hosting();
+                            if recording_active || hosting_active {
+                                api.prevent_close();
+                                let _ = main_win_hide.hide(); // dropped: hide window while active recording/hosting shuts down cleanly
+                            } else {
+                                let _ = (&api, &main_win_hide); // dropped: non-macOS closes main window and exits app
+                            }
                             main_close_handle.exit(0);
                         }
                     }
@@ -208,22 +227,19 @@ fn main() {
             }
             if let Some(cap_win) = app.get_webview_window("captions") {
                 windows::prepare_captions_window(&cap_win);
-                let (geo_tx, geo_rx) =
-                    tokio::sync::watch::channel::<Option<windows::GeometrySample>>(None);
+                let (geo, geo_rx) = windows::CaptionGeo::new();
+                let _ = app.manage(geo.clone()); // dropped: `false` only if one was managed already
                 let close_handle = app.handle().clone();
                 let cap_win_resize = cap_win.clone();
+                let geo_move = geo.clone();
+                let geo_resize = geo.clone();
                 cap_win.on_window_event(move |event| match event {
                     WindowEvent::Moved(pos) => {
-                        geo_tx.send_modify(|slot| {
-                            slot.get_or_insert_with(Default::default).merge_move(pos.x, pos.y);
-                        });
+                        geo_move.note_move(pos.x, pos.y);
                     }
                     WindowEvent::Resized(size) => {
                         windows::sync_macos_webview_bounds(&cap_win_resize);
-                        geo_tx.send_modify(|slot| {
-                            slot.get_or_insert_with(Default::default)
-                                .merge_resize(size.width, size.height);
-                        });
+                        geo_resize.note_resize(size.width, size.height);
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
@@ -237,9 +253,15 @@ fn main() {
                 let geo_handle = app.handle().clone();
                 shell.spawn(
                     "shell.captions_geo",
-                    windows::run_geometry_saver(geo_rx, state_reading, move |cmd| {
-                        let _ = geo_handle.state::<Core>().send(cmd); // dropped: core closed on exit
-                    }),
+                    windows::run_geometry_saver_guarded(
+                        geo_rx,
+                        state_reading,
+                        geo.suppress(),
+                        windows::monotonic_ms,
+                        move |cmd| {
+                            let _ = geo_handle.state::<Core>().send(cmd); // dropped: core closed on exit
+                        },
+                    ),
                 );
             }
             let beat_handle = app.handle().clone();
@@ -283,9 +305,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![dispatch, subscribe, drawn, query])
         .build(tauri::generate_context!());
     match built {
-        // On clean exit while hosting, stop outbound asynchronously before exiting; always flush logs.
+        // On clean exit while recording or hosting, stop cleanly before exiting; always flush logs.
         Ok(app) => {
-            let exiting = Arc::new(AtomicBool::new(false));
+            let exit_phase = Arc::new(AtomicU8::new(EXIT_IDLE));
             app.run(move |handle, event| match event {
                 #[cfg(target_os = "macos")]
                 RunEvent::Reopen { .. } => {
@@ -295,17 +317,63 @@ fn main() {
                     }
                 }
                 RunEvent::ExitRequested { api, .. } => {
-                    if !exiting.swap(true, Ordering::AcqRel) {
-                        let _ = windows::hide_captions(handle); // dropped: ensure captions overlay hides on app exit
-                        let core = handle.state::<Core>();
-                        if core.is_hosting() {
+                    match exit_phase.load(Ordering::Acquire) {
+                        EXIT_READY => {}
+                        EXIT_DRAINING => {
                             api.prevent_exit();
-                            let _ = core.send(Command::StopOutbound); // dropped: core closed on exit
-                            let exit_handle = handle.clone();
-                            handle.state::<Tree>().spawn("shell.exit_host", async move {
-                                exit_handle.state::<Core>().wait_host_idle(HOST_EXIT_WAIT_MS).await;
-                                exit_handle.exit(0);
-                            });
+                        }
+                        _ => {
+                            if exit_phase
+                                .compare_exchange(
+                                    EXIT_IDLE,
+                                    EXIT_DRAINING,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                let _ = windows::hide_captions(handle); // dropped: ensure captions overlay hides on app exit
+                                let core = handle.state::<Core>();
+                                let mut session = handle
+                                    .try_state::<Reading<Option<Session>>>()
+                                    .map(|s| (*s).clone());
+                                let recording_active =
+                                    session.as_ref().is_some_and(|s| s.now().1.is_some());
+                                let hosting_active = core.is_hosting();
+                                if recording_active || hosting_active {
+                                    api.prevent_exit();
+                                    if recording_active {
+                                        let _ = core.send(Command::Stop); // dropped: core closed on exit
+                                    }
+                                    if hosting_active {
+                                        let _ = core.send(Command::StopOutbound); // dropped: core closed on exit
+                                    }
+                                    let exit_handle = handle.clone();
+                                    let exit_flag = exit_phase.clone();
+                                    handle.state::<Tree>().spawn("shell.exit_clean", async move {
+                                        if let Some(ref mut sess) = session {
+                                            windows::await_clean_exit(
+                                                &exit_handle.state::<Core>(),
+                                                sess,
+                                                EXIT_CLEANUP_WAIT_MS,
+                                            )
+                                            .await;
+                                        } else {
+                                            exit_handle
+                                                .state::<Core>()
+                                                .wait_host_idle(EXIT_CLEANUP_WAIT_MS)
+                                                .await;
+                                        }
+                                        let _ = zutalk_log::flush(LOG_FLUSH_WAIT_MS); // dropped: quitting goes on anyway
+                                        exit_flag.store(EXIT_READY, Ordering::Release);
+                                        exit_handle.exit(0);
+                                    });
+                                } else {
+                                    exit_phase.store(EXIT_READY, Ordering::Release);
+                                }
+                            } else {
+                                api.prevent_exit();
+                            }
                         }
                     }
                 }
