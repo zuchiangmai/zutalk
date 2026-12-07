@@ -181,3 +181,66 @@ export function InlineConfirm({
     </button>
   );
 }
+
+type LanguagePickerItem = {
+  code: string;
+  nativeName: string;
+  localizedName: string;
+};
+
+type LanguagePickerMenuProps = {
+  items: readonly LanguagePickerItem[];
+  searchLabel: string;
+  onSelect: (code: string) => void;
+};
+
+/** Searchable popup menu for choosing from 60+ speech and translation languages. */
+export function LanguagePickerMenu({ items, searchLabel, onSelect }: LanguagePickerMenuProps) {
+  const [query, setQuery] = useState('');
+  const needle = query.trim().toLowerCase();
+  const filtered = needle
+    ? items.filter(
+        (item) =>
+          item.code.toLowerCase().includes(needle) ||
+          item.nativeName.toLowerCase().includes(needle) ||
+          item.localizedName.toLowerCase().includes(needle),
+      )
+    : items;
+
+  return (
+    <div className="pop menu lang-menu" role="menu">
+      {items.length > 5 && (
+        <div className="lang-menu-search">
+          <input
+            type="search"
+            className="field"
+            aria-label={searchLabel}
+            placeholder={searchLabel}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+      )}
+      <div className="lang-menu-list">
+        {filtered.map((item) => (
+          <button
+            key={item.code}
+            type="button"
+            role="menuitem"
+            className="menu-i"
+            lang={item.code}
+            dir="auto"
+            onClick={() => onSelect(item.code)}
+          >
+            <span>{item.nativeName}</span>
+            {item.localizedName !== item.nativeName && (
+              <span className="k" aria-hidden="true">
+                {item.localizedName}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}

@@ -449,11 +449,17 @@ pub fn status(code: u16) -> Result<(), End> {
 /// What follows digits and scales them, in any language. A month is no number: other
 /// languages name it.
 #[rustfmt::skip]
-const UNITS: [(&str, f64); 31] = [
+const UNITS: &[(&str, f64)] = &[
     ("k", 1e3), ("thousand", 1e3), ("million", 1e6), ("millions", 1e6), ("billion", 1e9),
     ("billions", 1e9), ("tausend", 1e3), ("mio", 1e6), ("millionen", 1e6), ("mrd", 1e9),
     ("milliarde", 1e9), ("milliarden", 1e9), ("mille", 1e3), ("milliard", 1e9),
-    ("milliards", 1e9), ("mil", 1e3), ("millón", 1e6), ("millones", 1e6),
+    ("milliards", 1e9), ("mil", 1e3), ("millón", 1e6), ("millones", 1e6), ("milhão", 1e6),
+    ("milhões", 1e6), ("bilhão", 1e9), ("bilhões", 1e9), ("mila", 1e3), ("milioni", 1e6),
+    ("miliardi", 1e9), ("bin", 1e3), ("milyon", 1e6), ("milyar", 1e9), ("ribu", 1e3),
+    ("juta", 1e6), ("miliar", 1e9), ("nghìn", 1e3), ("ngàn", 1e3), ("triệu", 1e6), ("tỷ", 1e9),
+    ("тыс", 1e3), ("тысяч", 1e3), ("млн", 1e6), ("миллион", 1e6), ("миллионов", 1e6),
+    ("млрд", 1e9), ("ألف", 1e3), ("آلاف", 1e3), ("مليون", 1e6), ("ملايين", 1e6), ("مليار", 1e9),
+    ("हज़ार", 1e3), ("हजार", 1e3), ("लाख", 1e5), ("करोड़", 1e7),
     ("千", 1e3), ("万", 1e4), ("亿", 1e8), ("億", 1e8), ("천", 1e3), ("만", 1e4), ("억", 1e8),
     ("พัน", 1e3), ("หมื่น", 1e4), ("แสน", 1e5), ("ล้าน", 1e6), ("月", f64::NAN), ("월", f64::NAN),
 ];

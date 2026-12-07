@@ -143,17 +143,12 @@ export function ViewerView({ live, endCode, status: explicitStatus, theme }: Vie
           )}
 
           {focusedCol ? (
-            <section className="viewer-focus" lang={focusedCol.language}>
-              {focusedCol.lines.slice(-VIEWER_FOCUS_OLD_LINES).map((line, idx) => (
-                <p key={idx} className="viewer-old">
-                  {line.text}
-                </p>
-              ))}
-              <p className="viewer-tail">
-                {focusedCol.tail?.text ?? ''}
-                {focusedCol.tail && <span className="caret" aria-hidden="true" />}
-              </p>
-            </section>
+            <LiveCaptions
+              columns={[focusedCol]}
+              layout="Audience"
+              keepLines={VIEWER_FOCUS_OLD_LINES}
+              variant="focus"
+            />
           ) : (
             <LiveCaptions columns={live} layout="Audience" />
           )}

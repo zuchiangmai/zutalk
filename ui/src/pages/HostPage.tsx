@@ -22,7 +22,7 @@ import {
   type CityLoadState,
 } from '../bus';
 import { Icon } from '../ds/icons';
-import { Button, Pill, Tag } from '../ds/primitives';
+import { Button, LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
 import { QrCode } from '../ds/QrCode';
 import { AudioInputMenu } from './AudioInputMenu';
 import { CityEventPicker } from './CityEventPicker';
@@ -334,19 +334,15 @@ export function HostView({
                 )}
                 {langsAtCap && <span className="k">{t('code.captions.columns')}</span>}
                 {langPickerOpen && !langsAtCap && (
-                  <div className="pop menu" role="menu">
-                    {remainingLanguages.map((lang) => (
-                      <button
-                        key={lang}
-                        type="button"
-                        role="menuitem"
-                        className="menu-i"
-                        onClick={() => addLang(lang)}
-                      >
-                        {langName(lang, lang)}
-                      </button>
-                    ))}
-                  </div>
+                  <LanguagePickerMenu
+                    items={remainingLanguages.map((code) => ({
+                      code,
+                      nativeName: langName(code, code),
+                      localizedName: langName(code),
+                    }))}
+                    searchLabel={t('s.language')}
+                    onSelect={addLang}
+                  />
                 )}
               </>
             ) : (

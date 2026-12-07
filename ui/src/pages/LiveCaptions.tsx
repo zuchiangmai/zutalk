@@ -1,7 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { Caption } from '$proto/Caption';
 import type { Column } from '$proto/Column';
-import { carry, reveal, upTo } from '../bus/reveal';
+import {
+  carry,
+  detectScriptLang,
+  isRtlLang,
+  revealCadence,
+  rollAudienceColumn,
+  upTo,
+  wordBreakChunks,
+} from '../bus/reveal';
 import { langName, t, word } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
@@ -24,7 +32,7 @@ type RevealMark = {
 };
 
 function revealPos(mark: RevealMark, now: number): number {
-  return reveal(mark.tail.units.length, mark.from, now - mark.at, mark.rate);
+  return revealCadence(mark.tail.text, mark.tail.units, mark.from, now - mark.at, mark.rate);
 }
 
 function prefersReducedMotion(): boolean {
@@ -35,24 +43,47 @@ function prefersReducedMotion(): boolean {
   }
 }
 
+function renderChunkedText(chunks: readonly string[]) {
+  if (chunks.length <= 1) return chunks[0] ?? '';
+  return chunks.map((chunk, idx) =>
+    idx === 0 ? chunk : (
+      <Fragment key={idx}>
+        <wbr />
+        {chunk}
+      </Fragment>
+    ),
+  );
+}
+
 export type LiveCaptionsProps = {
   columns: readonly Column[];
   layout: CaptionLayout;
-  /** Optional canvas-driven override for how many finished lines to keep per column. */
   keepLines?: number;
+  variant?: 'columns' | 'focus';
   onReconnect?: () => void;
 };
 
-/** Reusable multi-column progressive caption display with per-column health & reconnect (LivePage, CaptionsWindow, ViewerPage). */
-export function LiveCaptions({ columns, layout, keepLines, onReconnect }: LiveCaptionsProps) {
+/** Reusable multi-column progressive caption display with per-language typography & word breaks. */
+export function LiveCaptions({
+  columns,
+  layout,
+  keepLines,
+  variant = 'columns',
+  onReconnect,
+}: LiveCaptionsProps) {
   const reduced = prefersReducedMotion();
   const lastMarksRef = useRef<Map<string, RevealMark>>(new Map());
   const [now, setNow] = useState<number>(() => performance.now());
 
+  const effectiveColumns = useMemo(
+    () => (layout === 'Audience' ? columns.map((col) => rollAudienceColumn(col)) : columns),
+    [columns, layout],
+  );
+
   const marks = useMemo(() => {
     const at = performance.now();
     const next = new Map<string, RevealMark>();
-    for (const col of columns) {
+    for (const col of effectiveColumns) {
       if (!col.tail) continue;
       const prev = lastMarksRef.current.get(col.language);
       const pos = prev ? revealPos(prev, at) : 0;
@@ -63,9 +94,11 @@ export function LiveCaptions({ columns, layout, keepLines, onReconnect }: LiveCa
     }
     lastMarksRef.current = next;
     return next;
-  }, [columns]);
+  }, [effectiveColumns]);
 
-  const hasAnimatedTail = columns.some((c) => c.tail && c.tail.units.length > 0 && c.rate > 0);
+  const hasAnimatedTail = effectiveColumns.some(
+    (c) => c.tail && c.tail.units.length > 0 && c.rate > 0,
+  );
 
   useEffect(() => {
     if (reduced || !hasAnimatedTail || typeof globalThis.requestAnimationFrame !== 'function') return;
@@ -78,15 +111,15 @@ export function LiveCaptions({ columns, layout, keepLines, onReconnect }: LiveCa
     return () => globalThis.cancelAnimationFrame(id);
   }, [reduced, hasAnimatedTail]);
 
-  const renderTail = (col: Column): string => {
-    if (!col.tail) return '';
-    if (reduced || col.rate <= 0 || col.tail.units.length === 0) return col.tail.text;
+  const tailSliceEnd = (col: Column): number => {
+    if (!col.tail) return 0;
+    if (reduced || col.rate <= 0 || col.tail.units.length === 0) return col.tail.text.length;
     const mark = marks.get(col.language);
-    if (!mark) return col.tail.text;
-    return mark.tail.text.slice(0, upTo(mark.tail.units, revealPos(mark, now)));
+    if (!mark) return col.tail.text.length;
+    return upTo(mark.tail.units, revealPos(mark, now));
   };
 
-  if (columns.length === 0) {
+  if (effectiveColumns.length === 0) {
     return (
       <section className={`caps ${layout}`}>
         <p className="k">{t('listening')}</p>
@@ -96,14 +129,52 @@ export function LiveCaptions({ columns, layout, keepLines, onReconnect }: LiveCa
 
   const keep = keepLines ?? KEEP_LINES_BY_LAYOUT[layout];
 
+  if (variant === 'focus') {
+    const col = effectiveColumns[0];
+    const tailLang = col.tail ? detectScriptLang(col.tail.text, col.language) : col.language;
+    const tailChunks = col.tail
+      ? wordBreakChunks(col.tail.text, tailLang, col.tail.units, tailSliceEnd(col))
+      : [];
+    return (
+      <section
+        className="viewer-focus"
+        lang={col.language}
+        dir={isRtlLang(col.language) ? 'rtl' : undefined}
+      >
+        {(keep > 0 ? col.lines.slice(-keep) : []).map((line, idx) => {
+          const lineLang = detectScriptLang(line.text, col.language);
+          return (
+            <p key={idx} className="viewer-old" lang={lineLang} dir="auto">
+              {renderChunkedText(wordBreakChunks(line.text, lineLang))}
+            </p>
+          );
+        })}
+        <p className="viewer-tail" lang={tailLang} dir="auto">
+          {renderChunkedText(tailChunks)}
+          {col.tail && <span className="caret" aria-hidden="true" />}
+        </p>
+      </section>
+    );
+  }
+
   return (
     <section className={`caps ${layout}`}>
-      {columns.map((col) => {
+      {effectiveColumns.map((col) => {
         const health = healthView(col.health);
         const showBadge = col.health.is !== 'Live';
         const reason = health.whyCode ? word('code', health.whyCode) : '';
+        const rtl = isRtlLang(col.language);
+        const tailLang = col.tail ? detectScriptLang(col.tail.text, col.language) : col.language;
+        const tailChunks = col.tail
+          ? wordBreakChunks(col.tail.text, tailLang, col.tail.units, tailSliceEnd(col))
+          : [];
         return (
-          <div key={col.language} className="cap-col" lang={col.language}>
+          <div
+            key={col.language}
+            className="cap-col"
+            lang={col.language}
+            dir={rtl ? 'rtl' : undefined}
+          >
             <div className="cap-head">
               <h3 className="cap-h">{langName(col.language, col.language)}</h3>
               {showBadge && (
@@ -121,15 +192,23 @@ export function LiveCaptions({ columns, layout, keepLines, onReconnect }: LiveCa
               )}
             </div>
 
-            {(keep > 0 ? col.lines.slice(-keep) : []).map((line, i) => (
-              <p key={`${col.language}:${i}:${line.text}`} className="cap-old">
-                {line.text}
-              </p>
-            ))}
+            {(keep > 0 ? col.lines.slice(-keep) : []).map((line, i) => {
+              const lineLang = detectScriptLang(line.text, col.language);
+              return (
+                <p
+                  key={`${col.language}:${i}:${line.text}`}
+                  className="cap-old"
+                  lang={lineLang}
+                  dir="auto"
+                >
+                  {renderChunkedText(wordBreakChunks(line.text, lineLang))}
+                </p>
+              );
+            })}
 
             {col.tail && (
-              <p className="cap-tail">
-                {renderTail(col)}
+              <p className="cap-tail" lang={tailLang} dir="auto">
+                {renderChunkedText(tailChunks)}
                 <span className="caret" aria-hidden="true" />
               </p>
             )}

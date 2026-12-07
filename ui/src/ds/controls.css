@@ -984,11 +984,17 @@
   }
 }
 .cap-col {
+  --cap-scale: 1;
+  --cap-lh: 1.42;
+  --cap-lh-old: 1.48;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   gap: 10px;
   min-width: 0;
+}
+.cap-col[dir="rtl"] .cap-head {
+  direction: rtl;
 }
 .cap-head {
   display: flex;
@@ -1005,20 +1011,28 @@
 }
 .cap-old {
   margin: 0;
-  font: 400 19px/1.5 var(--f-read);
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(19px * var(--cap-scale, 1));
+  line-height: var(--cap-lh-old, 1.48);
   color: var(--ink3);
+  text-wrap: pretty;
+  overflow-wrap: break-word;
 }
 .cap-tail {
   margin: 0;
   min-height: 2.9em;
-  font: 400 24px/1.45 var(--f-read);
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(24px * var(--cap-scale, 1));
+  line-height: var(--cap-lh, 1.42);
   color: var(--ink);
+  text-wrap: pretty;
+  overflow-wrap: break-word;
 }
 .caret {
   display: inline-block;
   width: 2px;
   height: 0.95em;
-  margin-left: 3px;
+  margin-inline-start: 3px;
   vertical-align: -0.12em;
   background: var(--live);
   animation: zt-caret 1s steps(2) infinite;
@@ -2013,14 +2027,22 @@
 }
 .said {
   margin: 0;
-  font: 400 17px/1.75 var(--f-read);
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(17px * var(--cap-scale, 1));
+  line-height: var(--cap-lh-read, 1.75);
   color: var(--ink);
+  text-wrap: pretty;
+  overflow-wrap: break-word;
   cursor: text;
 }
 .tr {
   margin: 2px 0 0;
-  font: 400 15px/1.7 var(--f-read);
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(15px * var(--cap-scale, 1));
+  line-height: var(--cap-lh-read, 1.7);
   color: var(--ink2);
+  text-wrap: pretty;
+  overflow-wrap: break-word;
   cursor: text;
 }
 .unclear {
@@ -2992,6 +3014,7 @@ mark.hl-noted:hover {
 }
 .cap-win.sans .caps .cap-tail,
 .cap-win.sans .caps .cap-old {
+  --f-cap: var(--f-ui);
   font-family: var(--f-ui);
 }
 .cap-canvas {
@@ -3022,23 +3045,27 @@ mark.hl-noted:hover {
   transform: none;
 }
 .cap-win:not(.rows) .caps .cap-col + .cap-col {
-  border-left: 1px solid rgba(255, 255, 255, 0.12);
-  padding-left: 16px;
+  border-inline-start: 1px solid rgba(255, 255, 255, 0.12);
+  padding-inline-start: 16px;
 }
 .cap-win.light:not(.rows) .caps .cap-col + .cap-col {
-  border-left-color: rgba(0, 0, 0, 0.1);
+  border-inline-start-color: rgba(0, 0, 0, 0.1);
 }
 .cap-win .caps .cap-col {
   gap: 6px;
 }
 .cap-win .caps .cap-tail {
   min-height: 1.34em;
-  font-size: var(--cap-font-px, 26px);
-  line-height: 1.34;
+  font-size: calc(var(--cap-font-px, 26px) * var(--cap-scale, 1));
+  line-height: var(--cap-lh, 1.38);
 }
 .cap-win .caps .cap-old {
-  font-size: calc(var(--cap-font-px, 26px) * 0.8);
-  line-height: 1.38;
+  font-size: calc(var(--cap-font-px, 26px) * var(--cap-scale, 1) * 0.8);
+  line-height: var(--cap-lh-old, 1.42);
+}
+.cap-win[data-scene="Band"] .caps .cap-tail,
+.cap-win[data-scene="Band"] .caps .cap-old {
+  text-wrap: balance;
 }
 .cap-bar-wrap {
   position: relative;
@@ -3238,14 +3265,104 @@ mark.hl-noted:hover {
 }
 .viewer-old {
   margin: 0;
-  font: 400 20px / 1.5 var(--f-read);
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(20px * var(--cap-scale, 1));
+  line-height: var(--cap-lh-old, 1.5);
   color: var(--ink3);
+  text-wrap: pretty;
+  overflow-wrap: break-word;
 }
 .viewer-tail {
   margin: 0;
   min-height: 4.3em;
-  font: 400 31px / 1.42 var(--f-read);
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(31px * var(--cap-scale, 1));
+  line-height: var(--cap-lh, 1.44);
   color: var(--ink);
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+}
+
+/* ---- per-language declarative typography & searchable language menu ---- */
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):lang(zh) {
+  --cap-scale: 0.96;
+  --cap-lh: 1.46;
+  --cap-lh-old: 1.5;
+  --f-cap: 'LXGW WenKai', 'LXGW WenKai TC', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', serif;
+  line-break: strict;
+  text-autospace: normal;
+}
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):lang(ja) {
+  --cap-scale: 0.95;
+  --cap-lh: 1.48;
+  --cap-lh-old: 1.52;
+  --f-cap: 'Hiragino Sans', 'Hiragino Mincho ProN', 'Yu Gothic UI', 'Noto Sans JP', sans-serif;
+  line-break: strict;
+  text-autospace: normal;
+}
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):lang(ko) {
+  --cap-scale: 0.96;
+  --cap-lh: 1.48;
+  --cap-lh-old: 1.52;
+  --f-cap: 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):lang(th) {
+  --cap-scale: 1.16;
+  --cap-lh: 1.66;
+  --cap-lh-old: 1.68;
+  --cap-lh-read: 1.85;
+  --f-cap: 'Sukhumvit Set', 'Thonburi', 'Leelawadee UI', 'Noto Sans Thai', sans-serif;
+  padding-block: 0.05em;
+}
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):is(:lang(ar), :lang(fa), :lang(ur), :lang(he)) {
+  --cap-scale: 1.15;
+  --cap-lh: 1.68;
+  --cap-lh-old: 1.7;
+  --cap-lh-read: 1.88;
+  --f-cap: 'SF Arabic', 'Geeza Pro', 'Arial Hebrew', 'Segoe UI', 'Noto Sans Arabic', sans-serif;
+  padding-block: 0.05em;
+}
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):is(:lang(hi), :lang(mr), :lang(bn), :lang(pa), :lang(gu), :lang(ta), :lang(te), :lang(kn), :lang(ml)) {
+  --cap-scale: 1.1;
+  --cap-lh: 1.62;
+  --cap-lh-old: 1.64;
+  --cap-lh-read: 1.84;
+  padding-block: 0.04em;
+}
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):lang(vi) {
+  --cap-scale: 1.02;
+  --cap-lh: 1.52;
+  --cap-lh-old: 1.54;
+}
+:is(.cap-col, .cap-old, .cap-tail, .viewer-focus, .viewer-old, .viewer-tail, .said, .tr):is(:lang(de), :lang(nl), :lang(fi), :lang(hu), :lang(sv), :lang(no), :lang(da), :lang(is), :lang(ru), :lang(uk), :lang(pl), :lang(cs), :lang(sk), :lang(tr)) {
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  overflow-wrap: break-word;
+}
+.lang-menu {
+  width: min(260px, calc(100vw - 32px));
+  padding: 6px;
+}
+.lang-menu-search {
+  padding: 2px 2px 6px;
+}
+.lang-menu-search .field {
+  width: 100%;
+  height: 32px;
+  font-size: 13px;
+}
+.lang-menu-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 248px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.lang-menu-list .menu-i {
+  justify-content: space-between;
+  gap: 10px;
 }
 
 /* ---- knowledge base page (`Knowledge.dc.html`) & library tags ---- */

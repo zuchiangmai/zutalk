@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { carry, reveal, upTo } from '../src/bus/reveal';
+import {
+  carry,
+  cueMaxFor,
+  detectScriptLang,
+  isRtlLang,
+  reveal,
+  revealCadence,
+  rollAudienceColumn,
+  upTo,
+  wordBreakChunks,
+} from '../src/bus/reveal';
 
 // Units as the core cuts them (core/tests/lang.rs).
 const shown = (text: string, units: number[], from: number, ms: number, rate: number) =>
@@ -51,5 +61,53 @@ describe('reveal', () => {
       at = carry(text.slice(0, upTo(units, was)), was, { speaker: '1', text, units });
     }
     expect(text.slice(0, upTo(units, at))).toBe('ผมคิดว่าเราควร'); // 1 s: five units
+  });
+
+  it('pauses naturally at clause and sentence punctuation in revealCadence', () => {
+    const plain = 'one two three';
+    const punctuated = 'one, two. three';
+    const plainUnits = [3, 7, 13];
+    const punctUnits = [4, 9, 15];
+    expect(revealCadence(plain, plainUnits, 0, 500, 4)).toBeCloseTo(2, 5);
+    expect(revealCadence(punctuated, punctUnits, 0, 500, 4)).toBeLessThan(2);
+    expect(revealCadence(punctuated, punctUnits, 0, 2000, 4)).toBe(3);
+  });
+
+  it('detects RTL and fallback scripts and splits Thai and Japanese into clean wbr chunks', () => {
+    expect(isRtlLang('ar')).toBe(true);
+    expect(isRtlLang('he-IL')).toBe(true);
+    expect(isRtlLang('th')).toBe(false);
+    expect(detectScriptLang('مرحبا بكم', 'en')).toBe('ar');
+    expect(detectScriptLang('สวัสดี', 'en')).toBe('th');
+    expect(detectScriptLang('Hello world', 'en')).toBe('en');
+
+    const thChunks = wordBreakChunks('ผมคิดว่าเราควร', 'th', [2, 5, 8, 11, 14], 8);
+    expect(thChunks).toEqual(['ผม', 'คิด', 'ว่า']);
+    expect(thChunks.join('')).not.toContain('\u200b');
+    expect(wordBreakChunks('Hello world', 'en', [5, 11])).toEqual(['Hello world']);
+  });
+
+  it('rolls overlong nonstop Audience tails into balanced two-line windows', () => {
+    const words = Array.from({ length: 34 }, (_, i) => `w${i + 1}`);
+    const text = words.join(' ');
+    const units: number[] = [];
+    let offset = 0;
+    for (let i = 0; i < words.length; i++) {
+      offset += words[i].length + (i > 0 ? 1 : 0);
+      units.push(offset);
+    }
+    const rolled = rollAudienceColumn(
+      {
+        language: 'en',
+        rate: 4,
+        lines: [],
+        tail: { speaker: '1', text, units },
+        health: { is: 'Live' },
+      },
+      cueMaxFor('en'),
+    );
+    expect(rolled.lines.length).toBeGreaterThanOrEqual(1);
+    expect(rolled.tail!.units.length).toBeLessThanOrEqual(cueMaxFor('en') * 2);
+    expect(rolled.tail!.text.endsWith('w34')).toBe(true);
   });
 });

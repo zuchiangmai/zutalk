@@ -180,7 +180,7 @@ async fn whoever_reads_late_gets_what_is_there_now() {
     let mut app = App::start(dir.path());
     let first = app.until(|_| true).await;
     assert!(first.me.is_none());
-    assert_eq!(first.languages.len(), 8);
+    assert_eq!(first.languages.len(), zutalk_core::live::lang::ALL.len());
 
     let late = app.outlet.clone();
     let (seq, now) = late.state.now();
@@ -321,7 +321,7 @@ async fn a_recording_needs_nobody_signed_in() {
     let state = until_no_sign_in_first(&mut app, |_| true).await;
     assert!(state.me.is_none());
     assert!(app.library().await.is_empty());
-    assert_eq!(state.languages.len(), 8);
+    assert_eq!(state.languages.len(), zutalk_core::live::lang::ALL.len());
     assert_eq!(state.exporters, ["markdown", "srt", "vtt", "audio"]);
 
     app.send(Command::Start);

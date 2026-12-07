@@ -116,7 +116,9 @@ export const EMPTY: State = {
     topics: [],
   },
   devices: [],
-  languages: ['en', 'fr', 'es', 'de', 'zh', 'ja', 'ko', 'th'],
+  languages: [
+    'en', 'fr', 'es', 'de', 'zh', 'ja', 'ko', 'th', 'vi', 'id', 'ms', 'pt', 'it', 'nl', 'ru', 'uk', 'pl', 'tr', 'ar', 'he', 'hi',
+  ],
   exporters: ['markdown', 'srt', 'vtt', 'audio'],
   host: { is: 'Idle' },
   unmoved: [],

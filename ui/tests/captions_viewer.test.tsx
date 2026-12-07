@@ -648,4 +648,51 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     fireEvent.mouseDown(screen.getByText('记忆里的城'), { button: 0 });
     expect(onStartDrag).toHaveBeenCalledTimes(2);
   });
+
+  it('renders_wbr_dictionary_breaks_rtl_columns_and_searchable_63_language_picker', () => {
+    const multiCols: Column[] = [
+      {
+        language: 'th',
+        rate: 5,
+        lines: [{ speaker: '1', text: 'เราเริ่มจากบทที่สาม', units: [] }],
+        tail: { speaker: '1', text: 'ผมคิดว่าเราควรเริ่มใหม่', units: [2, 5, 8, 11, 14, 19, 23] },
+        health: { is: 'Live' },
+      },
+      {
+        language: 'ar',
+        rate: 3.6,
+        lines: [],
+        tail: { speaker: '1', text: 'مرحبا بكم في القاعة', units: [5, 9, 12, 19] },
+        health: { is: 'Live' },
+      },
+    ];
+    const { container } = render(
+      <ViewerView live={multiCols} endCode={null} status="live" theme="dark" />,
+    );
+    const thCol = container.querySelector('.cap-col[lang="th"]')!;
+    const arCol = container.querySelector('.cap-col[lang="ar"]')!;
+    expect(thCol.querySelectorAll('wbr').length).toBeGreaterThan(2);
+    expect(thCol.textContent).not.toContain('\u200b');
+    expect(arCol.getAttribute('dir')).toBe('rtl');
+    expect(arCol.querySelector('.cap-tail')!.getAttribute('dir')).toBe('auto');
+
+    const manyLangs = [
+      'en', 'fr', 'es', 'de', 'zh', 'ja', 'ko', 'th', 'vi', 'id', 'ar', 'ru', 'hi', 'he',
+    ];
+    const onSetup = vi.fn();
+    render(
+      <CaptionScenesView
+        setup={{ ...EMPTY.setup, spoken: ['en', 'zh'], shown: ['en', 'zh'] }}
+        languages={manyLangs}
+        captionsOpen={false}
+        onSetup={onSetup}
+        onToggleWindow={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Language' }));
+    const searchInput = screen.getByRole('searchbox', { name: 'Language' });
+    fireEvent.change(searchInput, { target: { value: 'viet' } });
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Tiếng Việt' }));
+    expect(onSetup).toHaveBeenCalled();
+  });
 });

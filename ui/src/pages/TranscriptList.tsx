@@ -888,6 +888,7 @@ export function TranscriptList({
                   <p
                     className="said"
                     lang={said.language}
+                    dir="auto"
                     title={onEditLine ? t('correct') : undefined}
                     onClick={() => {
                       if (!onEditLine || hasActiveTextSelection()) return;
@@ -962,6 +963,7 @@ export function TranscriptList({
                       key={trLang}
                       className="tr"
                       lang={trLang}
+                      dir="auto"
                       title={onEditLine ? t('correct') : undefined}
                       onClick={() => {
                         if (!onEditLine || hasActiveTextSelection()) return;

@@ -5,6 +5,7 @@ use icu_normalizer::ComposingNormalizerBorrowed as Normalizer;
 use icu_segmenter::{GraphemeClusterSegmenter as Graphemes, WordSegmenter as Words};
 use std::ops::RangeInclusive;
 
+/// Writing systems distinguished for script-evidence attribution and translation guards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Script {
     Latin,
@@ -12,38 +13,57 @@ pub enum Script {
     Kana,
     Hangul,
     Thai,
+    Cyrillic,
+    Arabic,
+    Hebrew,
+    Greek,
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
 }
 
 /// What captions reveal, wrap and count by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
-    Word, // set apart by spaces
+    /// Set apart by spaces.
+    Word,
+    /// One extended grapheme cluster at a time.
     Char,
-    Icu, // the words of a dictionary, where a script runs them together
+    /// Dictionary-segmented words where a script runs words together.
+    Icu,
 }
 
 /// One step of setting the service's text the way people write it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Norm {
     Nfc,
-    SaraAm, // the service spells Thai SARA AM as two letters; every keyboard types one
+    /// Composes Thai NIKHAHIT + SARA AA into single-letter SARA AM in either tone order.
+    SaraAm,
+    /// Binds French double punctuation (`?`, `!`, `;`, `:`, `«`, `»`) with narrow no-break spaces.
+    FrenchSpace,
     /// Drops the service's spaces beside punctuation that brings its own. The ranges are
     /// listed: a character class would take Thai vowel signs and tone marks along.
     Punct(&'static [RangeInclusive<u32>]),
 }
 
+/// Complete declarative mechanics for one language.
 #[derive(Debug, Clone, Copy)]
 pub struct Profile {
     pub lang: &'static str,
-    pub scripts: &'static [Script], // their letters name it, if no other spoken language's do
+    pub scripts: &'static [Script],
     pub unit: Unit,
-    pub spaced: bool,        // words are set apart by spaces
-    pub reveal_per_s: f32,   // units a caption reveals each second
-    pub cue_max: u16,        // the most units in one subtitle cue
-    pub stops: &'static str, // marks that end a sentence
+    pub spaced: bool,
+    pub reveal_per_s: f32,
+    pub cue_max: u16,
+    pub stops: &'static str,
     pub norm: &'static [Norm],
-    pub prompt: &'static str, // said to the translator when translating into it
-    pub forbid: &'static [&'static str], // words a translation into it must not contain
+    pub prompt: &'static str,
+    pub forbid: &'static [&'static str],
 }
 
 const WIDE: &[RangeInclusive<u32>] =
@@ -57,17 +77,27 @@ pub const LATIN: Profile = Profile { lang: "en", scripts: &[Script::Latin], unit
 pub const HAN: Profile = Profile { lang: "zh", scripts: &[Script::Han], unit: Unit::Char,
     spaced: false, reveal_per_s: 7.0, cue_max: 22, stops: "。？！",
     norm: &[Norm::Nfc, Norm::Punct(WIDE)], ..LATIN };
+#[rustfmt::skip]
+const CYRILLIC: Profile = Profile { lang: "ru", scripts: &[Script::Cyrillic], cue_max: 12, ..LATIN };
+#[rustfmt::skip]
+const ARABIC: Profile = Profile { lang: "ar", scripts: &[Script::Arabic], reveal_per_s: 3.6,
+    cue_max: 12, stops: ".?!؟۔", ..LATIN };
+#[rustfmt::skip]
+const DEVANAGARI: Profile = Profile { lang: "hi", scripts: &[Script::Devanagari], reveal_per_s: 3.8,
+    cue_max: 13, stops: ".?!।॥", ..LATIN };
 
-/// Every language the app knows. A new one is one row: Vietnamese would be
-/// `Profile { lang: "vi", prompt: "Use tôi/bạn by default.", ..LATIN }`.
+/// Every language supported by the realtime and async speech services, ordered with primary
+/// multilingual meeting languages first.
 #[rustfmt::skip]
 pub static ALL: &[Profile] = &[
     LATIN,
-    Profile { lang: "fr", ..LATIN },
+    Profile { lang: "fr", norm: &[Norm::Nfc, Norm::FrenchSpace],
+        prompt: "Use vous unless speakers plainly use tu.", ..LATIN },
     Profile { lang: "es", ..LATIN },
     Profile { lang: "de", cue_max: 12, ..LATIN },
     HAN,
-    Profile { lang: "ja", scripts: &[Script::Kana, Script::Han], prompt: "Use です/ます form.", ..HAN },
+    Profile { lang: "ja", scripts: &[Script::Kana, Script::Han], unit: Unit::Icu,
+        reveal_per_s: 4.5, cue_max: 14, prompt: "Use です/ます form.", ..HAN },
     Profile { lang: "ko", scripts: &[Script::Hangul], reveal_per_s: 3.5, cue_max: 10,
         prompt: "Use 합쇼체.", ..LATIN },
     Profile { lang: "th", scripts: &[Script::Thai], unit: Unit::Icu, spaced: false,
@@ -75,6 +105,61 @@ pub static ALL: &[Profile] = &[
         prompt: "Polite neutral register. The speaker's gender is unknown: \
                  never use ผม, ฉัน, ดิฉัน, ครับ, ค่ะ, คะ.",
         forbid: &["ครับ", "ค่ะ", "ผม", "ดิฉัน"] },
+    Profile { lang: "vi", prompt: "Use polite neutral tôi/bạn unless kinship is explicit.", ..LATIN },
+    Profile { lang: "id", prompt: "Use polite neutral saya/Anda unless informal register is clear.", ..LATIN },
+    Profile { lang: "ms", ..LATIN },
+    Profile { lang: "tl", ..LATIN },
+    Profile { lang: "pt", ..LATIN },
+    Profile { lang: "it", ..LATIN },
+    Profile { lang: "nl", cue_max: 12, ..LATIN },
+    CYRILLIC,
+    Profile { lang: "uk", ..CYRILLIC },
+    Profile { lang: "pl", cue_max: 12, ..LATIN },
+    Profile { lang: "tr", cue_max: 11, ..LATIN },
+    ARABIC,
+    Profile { lang: "fa", ..ARABIC },
+    Profile { lang: "ur", ..ARABIC },
+    Profile { lang: "he", scripts: &[Script::Hebrew], reveal_per_s: 3.6, cue_max: 12, ..LATIN },
+    DEVANAGARI,
+    Profile { lang: "mr", ..DEVANAGARI },
+    Profile { lang: "bn", scripts: &[Script::Bengali], ..DEVANAGARI },
+    Profile { lang: "pa", scripts: &[Script::Gurmukhi], ..DEVANAGARI },
+    Profile { lang: "gu", scripts: &[Script::Gujarati], ..DEVANAGARI },
+    Profile { lang: "ta", scripts: &[Script::Tamil], cue_max: 10, ..LATIN },
+    Profile { lang: "te", scripts: &[Script::Telugu], cue_max: 11, ..LATIN },
+    Profile { lang: "kn", scripts: &[Script::Kannada], cue_max: 11, ..LATIN },
+    Profile { lang: "ml", scripts: &[Script::Malayalam], cue_max: 10, ..LATIN },
+    Profile { lang: "el", scripts: &[Script::Greek], cue_max: 12, stops: ".?!;;", ..LATIN },
+    Profile { lang: "sv", cue_max: 12, ..LATIN },
+    Profile { lang: "no", cue_max: 12, ..LATIN },
+    Profile { lang: "da", cue_max: 12, ..LATIN },
+    Profile { lang: "fi", cue_max: 10, ..LATIN },
+    Profile { lang: "cs", cue_max: 12, ..LATIN },
+    Profile { lang: "sk", cue_max: 12, ..LATIN },
+    Profile { lang: "hu", cue_max: 11, ..LATIN },
+    Profile { lang: "ro", ..LATIN },
+    Profile { lang: "bg", ..CYRILLIC },
+    Profile { lang: "be", ..CYRILLIC },
+    Profile { lang: "sr", scripts: &[Script::Cyrillic, Script::Latin], cue_max: 12, ..LATIN },
+    Profile { lang: "hr", cue_max: 12, ..LATIN },
+    Profile { lang: "bs", cue_max: 12, ..LATIN },
+    Profile { lang: "sl", cue_max: 12, ..LATIN },
+    Profile { lang: "mk", ..CYRILLIC },
+    Profile { lang: "kk", ..CYRILLIC },
+    Profile { lang: "az", cue_max: 11, ..LATIN },
+    Profile { lang: "uz", cue_max: 11, ..LATIN },
+    Profile { lang: "ca", ..LATIN },
+    Profile { lang: "gl", ..LATIN },
+    Profile { lang: "eu", cue_max: 11, ..LATIN },
+    Profile { lang: "sq", ..LATIN },
+    Profile { lang: "et", cue_max: 11, ..LATIN },
+    Profile { lang: "lv", cue_max: 12, ..LATIN },
+    Profile { lang: "lt", cue_max: 12, ..LATIN },
+    Profile { lang: "is", cue_max: 12, ..LATIN },
+    Profile { lang: "cy", ..LATIN },
+    Profile { lang: "af", cue_max: 12, ..LATIN },
+    Profile { lang: "sw", ..LATIN },
+    Profile { lang: "su", ..LATIN },
 ];
 
 /// The row for a language tag. A language without one is set like English.
@@ -86,6 +171,20 @@ pub fn profile(lang: &str) -> &'static Profile {
 fn script_of(c: char) -> Option<Script> {
     Some(match c as u32 {
         0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x1E00..=0x1EFF => Script::Latin,
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => Script::Greek,
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Script::Cyrillic,
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => Script::Hebrew,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            Script::Arabic
+        }
+        0x0900..=0x097F | 0xA8E0..=0xA8FF => Script::Devanagari,
+        0x0980..=0x09FF => Script::Bengali,
+        0x0A00..=0x0A7F => Script::Gurmukhi,
+        0x0A80..=0x0AFF => Script::Gujarati,
+        0x0B80..=0x0BFF => Script::Tamil,
+        0x0C00..=0x0C7F => Script::Telugu,
+        0x0C80..=0x0CFF => Script::Kannada,
+        0x0D00..=0x0D7F => Script::Malayalam,
         0x0E00..=0x0E7F => Script::Thai,
         0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Script::Hangul,
         0x3040..=0x30FF | 0x31F0..=0x31FF => Script::Kana,
@@ -116,6 +215,36 @@ fn sara_am(mut s: String) -> String {
     s
 }
 
+/// Replaces breakable ASCII spaces beside French double punctuation with `U+202F`.
+fn french_space(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut spaces = 0usize;
+    let mut after_guillemet = false;
+    for c in s.chars() {
+        if c == ' ' {
+            spaces += 1;
+            continue;
+        }
+        if spaces > 0 {
+            let bind_before = !out.is_empty() && matches!(c, '?' | '!' | ';' | ':' | '»');
+            if after_guillemet || bind_before {
+                out.push('\u{202f}');
+            } else {
+                for _ in 0..spaces {
+                    out.push(' ');
+                }
+            }
+            spaces = 0;
+        }
+        after_guillemet = c == '«';
+        out.push(c);
+    }
+    for _ in 0..spaces {
+        out.push(' ');
+    }
+    out
+}
+
 impl Profile {
     /// The service's text set the way people write it.
     pub fn normalize(&self, s: &str) -> String {
@@ -132,6 +261,7 @@ impl Profile {
         self.norm.iter().fold(s.to_string(), |s, step| match step {
             Norm::Nfc => Normalizer::new_nfc().normalize(&s).into_owned(),
             Norm::SaraAm => sara_am(s),
+            Norm::FrenchSpace => french_space(&s),
             Norm::Punct(wide) => {
                 let wide = |c: char| wide.iter().any(|r| r.contains(&(c as u32)));
                 let cjk = |c: char| matches!(script_of(c), Some(Script::Han | Script::Kana));
@@ -141,9 +271,6 @@ impl Profile {
                         gap.push(c);
                         continue;
                     }
-                    // A space before the first character, or beside punctuation that brings
-                    // its own, is the service's separator. Between two characters it is a
-                    // pause the service heard and did not punctuate, and it stays.
                     let noise = match out.chars().next_back() {
                         None => wide(c) || cjk(c),
                         Some(p) => wide(p) || wide(c) || seams && cjk(p) && cjk(c),

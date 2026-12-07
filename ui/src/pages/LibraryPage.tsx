@@ -146,8 +146,11 @@ export function LibraryView({
       if (base.length >= 5) break;
       if (!base.includes(l)) base.push(l);
     }
+    if (filter.language && !base.includes(filter.language)) {
+      base.push(filter.language);
+    }
     return base;
-  }, [languages]);
+  }, [languages, filter.language]);
 
   const isSearching = searchText.trim().length > 0;
   const totalCount = summary?.total ?? rows.length;

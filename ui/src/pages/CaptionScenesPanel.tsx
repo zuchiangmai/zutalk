@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useState, type CSSProperties } from 'react';
 import type { CaptionBg } from '$proto/CaptionBg';
 import type { CaptionScene } from '$proto/CaptionScene';
 import type { CaptionSize } from '$proto/CaptionSize';
@@ -28,7 +28,7 @@ import {
   updateActiveStyle,
 } from '../captions/style';
 import { Icon } from '../ds/icons';
-import { Button, Card, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
+import { Button, Card, LanguagePickerMenu, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { MAX_CAPTION_COLUMNS } from './HomePage';
 
 const PREVIEW_SAMPLE: Record<string, { old: string; tail: string }> = {
@@ -43,6 +43,18 @@ const PREVIEW_SAMPLE: Record<string, { old: string; tail: string }> = {
   th: {
     old: 'เดือนหน้า ครัวรวมอยากเปิดสัปดาห์ละห้าวัน ',
     tail: 'เราต้องการคนเข้าเวรเพิ่มอีกสี่คน',
+  },
+  ja: {
+    old: '来月から共有キッチンを週五日開けたいです。',
+    tail: 'シフトに入れる人があと四人必要です。',
+  },
+  ko: {
+    old: '다음 달부터 공유 주방을 주 5일로 운영하려고 합니다. ',
+    tail: '당번을 맡아 줄 네 분이 더 필요합니다.',
+  },
+  ar: {
+    old: 'في الشهر القادم نأمل فتح المطبخ المشترك خمسة أيام. ',
+    tail: 'نحتاج إلى أربعة أشخاص إضافيين للمناوبات.',
   },
 };
 
@@ -162,7 +174,14 @@ export function CaptionScenesView({
   const opacityPct = opacityPercent(style);
   const sliderFontPx = style.font_px ?? CAPTION_FONT_DEFAULT_PX;
 
-  const displayedLangs = languages.length > 0 ? languages : ['zh', 'en', 'th'];
+  const [moreOpen, setMoreOpen] = useState(false);
+  const allLangs = languages.length > 0 ? languages : ['zh', 'en', 'th'];
+  const displayedLangs: string[] = [...setup.shown];
+  for (const code of allLangs) {
+    if (displayedLangs.length >= 8) break;
+    if (!displayedLangs.includes(code)) displayedLangs.push(code);
+  }
+  const extraLangs = allLangs.filter((code) => !displayedLangs.includes(code));
 
   return (
     <div className="main" style={{ flex: 1 }}>
@@ -265,6 +284,29 @@ export function CaptionScenesView({
                   </Pill>
                 );
               })}
+              {extraLangs.length > 0 && setup.shown.length < MAX_CAPTION_COLUMNS && (
+                <Pill
+                  add
+                  aria-label={t('lang.add', t('s.language'))}
+                  onClick={() => setMoreOpen((prev) => !prev)}
+                >
+                  <Icon name="plus" size="s" />
+                </Pill>
+              )}
+              {moreOpen && extraLangs.length > 0 && setup.shown.length < MAX_CAPTION_COLUMNS && (
+                <LanguagePickerMenu
+                  items={extraLangs.map((code) => ({
+                    code,
+                    nativeName: langName(code, code),
+                    localizedName: langName(code),
+                  }))}
+                  searchLabel={t('s.language')}
+                  onSelect={(code) => {
+                    toggleLanguage(code);
+                    setMoreOpen(false);
+                  }}
+                />
+              )}
             </div>
           </div>
 

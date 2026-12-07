@@ -1,4 +1,4 @@
-use zutalk_core::live::lang::{ALL, LATIN, Profile, Script, Unit, profile, script, written_in};
+use zutalk_core::live::lang::{ALL, LATIN, Script, Unit, profile, script, written_in};
 
 fn spoken(languages: &[&str]) -> Vec<String> {
     languages.iter().map(|l| l.to_string()).collect()
@@ -6,41 +6,55 @@ fn spoken(languages: &[&str]) -> Vec<String> {
 
 #[test]
 fn every_language_has_a_row_and_an_unknown_one_is_set_like_english() {
-    for lang in ["en", "fr", "es", "de", "zh", "ja", "ko", "th"] {
+    assert_eq!(ALL.len(), 63);
+    for row in ALL {
+        assert_eq!(profile(row.lang).lang, row.lang);
+        assert_eq!(ALL.iter().filter(|p| p.lang == row.lang).count(), 1, "{}", row.lang);
+    }
+    for lang in ["en", "fr", "es", "de", "zh", "ja", "ko", "th", "vi", "ar", "ru", "hi", "he"] {
         assert_eq!(profile(lang).lang, lang);
-        assert_eq!(ALL.iter().filter(|p| p.lang == lang).count(), 1, "{lang}");
     }
     assert_eq!(profile("zh-Hans").lang, "zh");
     assert_eq!(profile("TH").lang, "th");
-    for unknown in ["vi", "und", "", "x-private"] {
+    for unknown in ["eo", "und", "", "x-private"] {
         assert_eq!(profile(unknown).lang, "en", "{unknown}");
     }
 }
 
-/// The table is the only place a language is named: a new one is one expression.
+/// The table is the only place a language is named: Vietnamese is now a live row in `ALL`.
 #[test]
 fn adding_vietnamese_is_one_row() {
-    let vi = Profile {
-        lang: "vi",
-        prompt: "Use tôi/bạn unless the source fixes a kinship term.",
-        ..LATIN
-    };
-    // Tone marks typed after their vowel compose into the letters people search for.
+    let vi = profile("vi");
+    assert_eq!(vi.lang, "vi");
     assert_eq!(vi.normalize("Tie\u{302}\u{301}ng Vie\u{323}\u{302}t"), "Tiếng Việt");
     assert_eq!(vi.units("Xin chào các bạn"), [3, 8, 12, 16]);
     assert_eq!(vi.key("TIẾNG VIỆT"), "tiếng việt");
-    // Until the row exists, Vietnamese is already set by the base it would start from.
-    assert_eq!(profile("vi").normalize("Tie\u{302}\u{301}ng"), "Tiếng");
 }
 
 #[test]
 fn rows_differ_only_where_the_languages_do() {
-    let (zh, ja, ko, th, de) =
-        (profile("zh"), profile("ja"), profile("ko"), profile("th"), profile("de"));
+    let (zh, ja, ko, th, de, ar, ru, hi) = (
+        profile("zh"),
+        profile("ja"),
+        profile("ko"),
+        profile("th"),
+        profile("de"),
+        profile("ar"),
+        profile("ru"),
+        profile("hi"),
+    );
     assert_eq!((zh.unit, zh.spaced), (Unit::Char, false));
-    assert_eq!((ja.unit, ja.scripts), (Unit::Char, &[Script::Kana, Script::Han][..]));
+    assert_eq!(
+        (ja.unit, ja.spaced, ja.scripts),
+        (Unit::Icu, false, &[Script::Kana, Script::Han][..])
+    );
     assert_eq!((ko.unit, ko.spaced, ko.stops), (Unit::Word, true, ".?!"));
     assert_eq!((th.unit, th.spaced, th.stops), (Unit::Icu, false, ""));
+    assert_eq!(ar.scripts, &[Script::Arabic]);
+    assert!(ar.stops.contains('؟'));
+    assert_eq!(ru.scripts, &[Script::Cyrillic]);
+    assert_eq!(hi.scripts, &[Script::Devanagari]);
+    assert!(hi.stops.contains('।'));
     assert!(de.cue_max < LATIN.cue_max, "German words are longer");
     assert!(ALL.iter().all(|p| p.reveal_per_s > 0.0 && p.cue_max > 0));
 }
@@ -67,6 +81,11 @@ fn letters_of_one_language_name_it_and_latin_letters_name_none() {
     assert_eq!(written_in("我们", &spoken(&["zh", "ja"])), None, "both write Han");
     assert_eq!(written_in("これ", &spoken(&["zh", "ja"])), Some("ja"));
     assert_eq!(written_in("안녕하세요", &spoken(&["ko", "en"])), Some("ko"));
+    assert_eq!(written_in("Привет", &spoken(&["ru", "en"])), Some("ru"));
+    assert_eq!(written_in("مرحبا", &spoken(&["ar", "en"])), Some("ar"));
+    assert_eq!(written_in("नमस्ते", &spoken(&["hi", "en"])), Some("hi"));
+    assert_eq!(written_in("שלום", &spoken(&["he", "en"])), Some("he"));
+    assert_eq!(written_in("Привет", &spoken(&["ru", "uk"])), None, "both write Cyrillic");
     assert_eq!(written_in("123 ", &three), None);
     assert_eq!(written_in("ภาษาไทย", &spoken(&["zh", "en"])), None, "nobody here writes Thai");
 }
@@ -166,6 +185,11 @@ fn spaces_between_han_are_kept() {
 #[test]
 fn letters_typed_in_pieces_compose() {
     assert_eq!(profile("fr").normalize("cafe\u{301}"), "café");
+    assert_eq!(
+        profile("fr").normalize("Bonjour ! Comment « ça va » ?"),
+        "Bonjour\u{202f}! Comment «\u{202f}ça va\u{202f}»\u{202f}?"
+    );
+    assert_eq!(profile("fr").key("Comment ça va ?"), profile("fr").key("Comment ça va\u{202f}?"));
     assert_eq!(profile("ko").normalize("\u{1112}\u{1161}\u{11AB}"), "한");
     assert_eq!(profile("ja").normalize("か\u{3099}"), "が");
 }
@@ -219,7 +243,7 @@ fn spaced_languages_count_words_and_chinese_counts_characters() {
     assert_eq!(profile("en").units(" Of course."), [3, 11]);
     assert_eq!(profile("ko").units("안녕하세요 반갑습니다"), [5, 11]);
     assert_eq!(profile("zh").units("他说 好。"), [1, 2, 4, 5]);
-    assert_eq!(profile("ja").units("これは"), [1, 2, 3]);
+    assert_eq!(profile("ja").units("これはテストです"), [2, 3, 6, 8]);
 }
 
 /// The offsets are what a web view slices a string by: UTF-16 code units.
