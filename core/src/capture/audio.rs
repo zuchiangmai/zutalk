@@ -10,6 +10,8 @@
 
 mod file;
 
+pub use file::decode_file;
+
 use crate::capture::clock::{BLOCK, Block, Clock, GapPolicy, RATE, Span, Wide, wall_ms};
 use crate::capture::codec::Format;
 use crate::rt::queue::{self, Back, Full, RecvTimeoutError, ThreadRx, ThreadTx};

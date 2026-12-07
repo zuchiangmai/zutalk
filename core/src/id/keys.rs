@@ -87,6 +87,9 @@ static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Lock-free-ish read mirror of `FILE` + cached own service keys so L1 `Chain::lease` never
 /// touches `secrets.json` or contends with `F_FULLFSYNC` inside `FILE` during live captioning.
 static OWN_CACHE: RwLock<Option<(PathBuf, [Option<Secret>; 2])>> = RwLock::new(None);
+/// Serializes first-time secret creation in [`derive`] so concurrent callers cannot overwrite
+/// a freshly generated master secret.
+static DERIVE: Mutex<()> = Mutex::new(());
 
 /// The secrets in the file, each name with its secret in base64.
 type Kept = Zeroizing<Vec<(String, String)>>;
@@ -230,12 +233,15 @@ pub fn fresh() -> Result<String, End> {
 /// its own, drawn from one secret per purpose this device keeps, so there is one secret to
 /// keep however many there are.
 pub fn derive(purpose: &str, id: &str) -> Result<[u8; 32], End> {
-    let secret = match get(purpose)? {
-        Some(secret) => secret,
-        None => {
-            let fresh = Zeroizing::new(random::<32>()?.to_vec());
-            set(purpose, Some(&fresh))?;
-            fresh
+    let secret = {
+        let _guard = DERIVE.lock().map_err(|_| End::Fatal("keys.store"))?;
+        match get(purpose)? {
+            Some(secret) => secret,
+            None => {
+                let fresh = Zeroizing::new(random::<32>()?.to_vec());
+                set(purpose, Some(&fresh))?;
+                fresh
+            }
         }
     };
     let mut key = [0; 32];

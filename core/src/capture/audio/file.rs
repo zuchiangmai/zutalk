@@ -79,6 +79,61 @@ impl Decoder {
     }
 }
 
+/// Decodes `path` synchronously into 16 kHz mono 100 ms blocks, stopping with `"cancelled"`
+/// once `stop` is raised.
+pub fn decode_file(
+    path: &Path,
+    stop: &AtomicBool,
+    mut sink: impl FnMut(Block),
+) -> Result<(), &'static str> {
+    if stop.load(Relaxed) {
+        return Err("cancelled");
+    }
+    let mut decoder = Decoder::open(path).map_err(|end| match end {
+        End::Fatal(code) | End::Retry(code) => code,
+        End::Done => "cancelled",
+    })?;
+    let mut clock = Clock::new(|_| Gap::Keep);
+    let (mut mono, mut pcm, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
+    let mut resampler: Option<(u32, Resampler)> = None;
+    loop {
+        if stop.load(Relaxed) {
+            return Err("cancelled");
+        }
+        pcm.clear();
+        let last = match decoder.next(&mut mono) {
+            Ok(Some(rate)) => {
+                if stop.load(Relaxed) {
+                    return Err("cancelled");
+                }
+                if resampler.as_ref().is_none_or(|(at, _)| *at != rate) {
+                    resampler = Resampler::new(rate).map(|resampler| (rate, resampler));
+                }
+                let Some((_, resampler)) = &mut resampler else {
+                    return Err("audio.file.format");
+                };
+                resampler.push(&mono, &mut pcm);
+                false
+            }
+            Ok(None) => {
+                pcm.resize(BLOCK - 1, 0);
+                true
+            }
+            Err(why) => return Err(why),
+        };
+        clock.push(&pcm, 0, &mut blocks);
+        for block in blocks.drain(..) {
+            if stop.load(Relaxed) {
+                return Err("cancelled");
+            }
+            sink(block);
+        }
+        if last {
+            return Ok(());
+        }
+    }
+}
+
 /// The file's reader. Paused, it waits; stopped, it leaves the rest of the file.
 pub(super) fn run(
     mut decoder: Decoder,

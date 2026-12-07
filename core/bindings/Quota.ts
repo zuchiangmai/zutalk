@@ -4,4 +4,4 @@ import type { ServiceQuota } from "./ServiceQuota";
 /**
  * Bounded per-service daily quota snapshot (always at most `Service::ALL.len()` entries).
  */
-export type Quota = { resets_at: number, services: Array<ServiceQuota>, };
+export type Quota = { resets_at: number, services: Array<ServiceQuota>, max_async_per_user?: number, };

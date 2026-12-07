@@ -450,7 +450,7 @@ async fn pol_host_imported_audio_file_transcribes_and_translates_automatically()
 
     let audio_file = dir.path().join("imported.wav");
     wav(&audio_file, 1_200);
-    app.send(Command::Import { path: audio_file.to_string_lossy().into() });
+    app.send(Command::Import { paths: vec![audio_file.to_string_lossy().into()] });
 
     let rows = app.wait_library(|rows| rows.iter().any(|r| !r.draft && !r.tags.is_empty())).await;
     let rec_id = rows[0].id.clone();

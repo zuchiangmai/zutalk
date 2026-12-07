@@ -838,7 +838,7 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
     let wav_path = data.join("clip.wav");
     hub::wav(&wav_path, 300);
     let v_before_import = app.outlet.invalidated.now().1.next;
-    app.send(Command::Import { path: wav_path.to_string_lossy().into_owned() });
+    app.send(Command::Import { paths: vec![wav_path.to_string_lossy().into_owned()] });
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let imported_id = loop {
@@ -1000,7 +1000,7 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
     let mut prog_rx = app.outlet.progress.clone();
     let watch_progress = tokio::spawn(async move {
         while let Some((_, prog)) = prog_rx.next().await {
-            if prog.refine.as_ref().is_some_and(|w| w.id == "rec_broken") {
+            if prog.refines.iter().any(|w| w.id == "rec_broken") {
                 seen_refine_flag.store(true, Ordering::Release);
             }
         }
@@ -1020,7 +1020,7 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
         if let Ok(reply) = app.core.query(Query::Recording { id: "rec_broken".into() }).await
             && let QueryValue::Recording(Some(ref view)) = reply.value
             && matches!(view.refine, RefineStatus::Failed { ref code, .. } if code == "tape")
-            && app.outlet.progress.now().1.refine.is_none()
+            && !app.outlet.progress.now().1.refines.iter().any(|w| w.id == "rec_broken")
         {
             break;
         }

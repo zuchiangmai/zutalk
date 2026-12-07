@@ -97,7 +97,7 @@ async fn session_no_sign_in_first(
 fn commands_that_need_a_person_are_listed_in_one_table() {
     let cases = [
         (Command::Start, false),
-        (Command::Import { path: "a.wav".into() }, false),
+        (Command::Import { paths: vec!["a.wav".into()] }, false),
         (Command::Pause, false),
         (Command::Resume, false),
         (Command::Stop, false),
@@ -789,7 +789,7 @@ async fn an_imported_file_is_a_recording_and_a_change_is_one_more_record() {
     app.until(|_| true).await;
     let file = dir.path().join("Board meeting.wav");
     wav(&file, 1_500);
-    app.send(Command::Import { path: file.to_string_lossy().into() });
+    app.send(Command::Import { paths: vec![file.to_string_lossy().into()] });
     let rows = app.wait_library(|rows| rows.iter().any(|r| r.length_ms > 0)).await;
     app.session(|s| s.is_none()).await;
     let row = rows[0].clone();
@@ -836,7 +836,7 @@ async fn a_file_that_holds_no_sound_leaves_nothing_behind() {
     app.until(|_| true).await;
     let file = dir.path().join("empty.wav");
     fs::write(&file, b"not a sound").expect("the file is written");
-    app.send(Command::Import { path: file.to_string_lossy().into() });
+    app.send(Command::Import { paths: vec![file.to_string_lossy().into()] });
     app.notice("audio.file.format").await;
     app.session(|s| s.is_none()).await;
     app.wait_progress(|p| p.refine.is_none()).await;
@@ -1702,7 +1702,6 @@ async fn a_long_file_waits_for_its_tape() {
     store(false);
     let dir = tempfile::tempdir().expect("a folder");
     let file = dir.path().join("Two minutes.wav");
-    // 120 seconds = 1,200 blocks (double the 600-block tape queue capacity).
     wav(&file, 120_000);
 
     let gate = Arc::new(Gate { lock: Mutex::new((true, 0)), cv: Condvar::new() });
@@ -1715,29 +1714,23 @@ async fn a_long_file_waits_for_its_tape() {
     let mut app = App::with(Config { reels, ..config(dir.path(), NOWHERE) });
     app.until(|_| true).await;
 
-    app.send(Command::Import { path: file.to_string_lossy().into() });
+    app.send(Command::Import { paths: vec![file.to_string_lossy().into()] });
 
-    // Wait until the tape writer is blocked on the gate and the file reader has filled the queue
-    // and waited for room (`Full::Wait`).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let waiting = gate.lock.lock().expect("gate lock").1 > 0;
-        let q = app.core.stats().tally().queues.into_iter().find(|r| r.name == "tape");
-        if waiting && q.as_ref().is_some_and(|r| r.full > 0) {
+        if gate.lock.lock().expect("gate lock").1 > 0 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "file reader did not block on full tape queue"
+            "file decoder did not reach gated tape writer"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // No `tape` error notice or `queue.full` event while waiting.
+    assert!(app.outlet.session.now().1.is_none());
     assert!(!app.outlet.said.now().1.codes.iter().any(|c| c == "tape"));
-    assert!(app.seen.of("queue.full").iter().all(|l| l.text("queue") != Some("tape")));
 
-    // Release the tape gate: the file import finishes cleanly with all 120,000 ms intact.
     {
         let mut guard = gate.lock.lock().expect("gate lock");
         guard.0 = false;
@@ -1745,14 +1738,14 @@ async fn a_long_file_waits_for_its_tape() {
     }
 
     let rows = app.wait_library(|rows| rows.iter().any(|r| r.length_ms > 0)).await;
-    app.wait_progress(|p| p.refine.is_none()).await;
+    app.wait_progress(|p| p.imports.is_empty() && p.refine.is_none()).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].length_ms, 120_000);
     assert!(!app.outlet.said.now().1.codes.iter().any(|c| c == "tape"));
     assert!(
-        app.seen.of("recording.end").iter().any(|l| l.text("code") == Some("done")),
+        app.seen.of("import.done").iter().any(|l| l.text("code") == Some("done")),
         "{:?}",
-        app.seen.of("recording.end")
+        app.seen.of("import.done")
     );
     assert_eq!(app.seen.refused(), 0);
 }
@@ -2349,7 +2342,7 @@ fn the_hub_boots_as_its_table_says() {
 
     let commands = [
         ("Start", Command::Start),
-        ("Import", Command::Import { path: "a.wav".into() }),
+        ("Import", Command::Import { paths: vec!["a.wav".into()] }),
         ("Pause", Command::Pause),
         ("Setup", Command::Setup { setup: Setup::default() }),
     ];
@@ -2660,7 +2653,7 @@ async fn nothing_is_recorded_while_an_update_is_being_put_in_place() {
     // responds immediately (`recording.none`), proving the hub is not blocked.
     app.send(Command::Start);
     app.notice("update.installing").await;
-    app.send(Command::Import { path: "dummy.wav".into() });
+    app.send(Command::Import { paths: vec!["dummy.wav".into()] });
     app.notice("update.installing").await;
     app.send(Command::Pause);
     app.notice("recording.none").await;

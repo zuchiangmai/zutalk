@@ -397,8 +397,14 @@ fn end_once(ended: &watch::Sender<Option<&'static str>>, why: &'static str) {
     });
 }
 
-fn clear_water(reg: &Register<Water>) {
-    reg.change(|current| (*current != Water::default()).then(Water::default));
+fn clear_water(reg: &Register<Water>, session: &Register<Option<Session>>, id: &str) {
+    reg.change(|current| {
+        if *current == Water::default() {
+            return None;
+        }
+        let active = session.read().now().1;
+        active.as_ref().as_ref().is_none_or(|s| s.id == id).then(Water::default)
+    });
 }
 
 fn emit_phase(id: &str, from: Phase, to: Phase, why: &'static str, ms: u64) {
@@ -983,7 +989,7 @@ async fn watch_task(mut args: WatchArgs) {
             }
         }
     }
-    clear_water(&args.water_reg);
+    clear_water(&args.water_reg, &args.session, &args.id);
 }
 
 /// Runs one recording from `recording.start` through `Phase::Opening`, `Recording`/`Paused`,
@@ -1439,7 +1445,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     drop(audio_fanout.take());
                     internal_mode_tx.send_replace(Mode::Stopped);
                     watch_stop_tx.send_replace(true);
-                    clear_water(&start.water);
+                    clear_water(&start.water, &start.session, &start.id);
                     if is_active(&start.session, &start.id) {
                         start.level.set(SoundLevel::default());
                     }
@@ -1488,7 +1494,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                         recording.cancel();
                     }
                     recording.wait().await;
-                    clear_water(&start.water);
+                    clear_water(&start.water, &start.session, &start.id);
                     step_done = true;
                 }
                 Effect::Seal => {

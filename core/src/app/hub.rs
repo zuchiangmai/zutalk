@@ -10,12 +10,14 @@ pub use crate::app::core::{
 };
 pub use crate::app::proto::Notices;
 use crate::app::proto::{
-    AuthFlow, Change, Command, Device, From, HostState, Level as SoundLevel, LocalShelf, Quality,
-    Quota, Session, Sound, State, Status, UpdateStatus,
+    AuthFlow, Change, Command, Device, From, HostState, IMPORT_BATCH_MAX_FILES,
+    Level as SoundLevel, LocalShelf, Quality, Quota, Session, Sound, State, Status, UpdateStatus,
 };
 pub use crate::app::recording::{DRAFT_QUEUE_LINES, TAPE_QUEUE_BLOCKS};
 pub use crate::app::work::DESK_QUEUE_JOBS;
-use crate::app::work::{BootOut, OwnKeyOut, Refreshed, SignedOut, Survey, Work};
+use crate::app::work::{
+    BootOut, ImportSpec, OwnKeyOut, Refreshed, SealTarget, SignedOut, Survey, Work,
+};
 use crate::capture::audio::Source;
 use crate::capture::clock::wall_ms;
 use crate::id::identity::{self, AuthEvent, auth_step};
@@ -34,7 +36,8 @@ use crate::rt::signal::Register;
 use crate::rt::stats::{Counter, Spread};
 use crate::rt::supervise::{End, Tree};
 use crate::rt::water::{Gauge, Water};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use tokio::sync::watch;
@@ -107,7 +110,10 @@ pub(crate) enum Msg {
     Booted(Box<BootOut>),
     Devices(Vec<Device>),
     Ended(String),
-    Wrote(String),
+    Wrote { id: String, epoch: u64 },
+    ImportSealed { id: String, epoch: u64, refine: bool, target: SealTarget },
+    ImportFailed { id: String, epoch: u64, code: &'static str },
+    ImportCancelled { id: String, epoch: u64 },
     RefineReady { id: String, from: RefineStatus },
     SignInPending { auth_gen: u64, did: String, handle: Option<String>, code: Option<String> },
     SignInFailed { auth_gen: u64, code: &'static str },
@@ -132,7 +138,7 @@ pub(crate) enum Msg {
     UpdateReported(UpdateReport),
     City(Result<Calendar, End>),
     FilingReady(String, Filing),
-    Filed(String, &'static str),
+    Filed { id: String, epoch: u64, said: Option<&'static str> },
     Claimed(Result<(), &'static str>),
     Moved(String, Result<Vec<(String, String)>, &'static str>),
     OwnKeyDone(Result<OwnKeyOut, &'static str>),
@@ -145,7 +151,10 @@ impl Msg {
             Msg::Booted(_) => "Booted",
             Msg::Devices(_) => "Devices",
             Msg::Ended(_) => "Ended",
-            Msg::Wrote(_) => "Wrote",
+            Msg::Wrote { .. } => "Wrote",
+            Msg::ImportSealed { .. } => "ImportSealed",
+            Msg::ImportFailed { .. } => "ImportFailed",
+            Msg::ImportCancelled { .. } => "ImportCancelled",
             Msg::RefineReady { .. } => "RefineReady",
             Msg::SignInPending { .. } => "SignInPending",
             Msg::SignInFailed { .. } => "SignInFailed",
@@ -170,7 +179,7 @@ impl Msg {
             Msg::UpdateReported(_) => "UpdateReported",
             Msg::City(_) => "City",
             Msg::FilingReady(_, _) => "FilingReady",
-            Msg::Filed(_, _) => "Filed",
+            Msg::Filed { .. } => "Filed",
             Msg::Claimed(_) => "Claimed",
             Msg::Moved(_, _) => "Moved",
             Msg::OwnKeyDone(_) => "OwnKeyDone",
@@ -207,9 +216,10 @@ pub(crate) struct Hub {
     boot: Boot,
     state: State,
     sent: Option<State>,
-    recording: Option<(String, watch::Sender<Mode>, watch::Sender<u64>)>,
-    refining: BTreeSet<String>,
-    filing: BTreeSet<String>,
+    recording: Option<(String, u64, watch::Sender<Mode>, watch::Sender<u64>)>,
+    importing: BTreeMap<String, u64>,
+    refining: BTreeMap<String, u64>,
+    filing: BTreeMap<String, u64>,
     moving: bool,             // the 0.8 library is being moved in
     shelf_by: Option<String>, // active shelf DID (did:zu when signed in, did:key when local)
     dirty: u64,
@@ -218,6 +228,7 @@ pub(crate) struct Hub {
     need_retain: bool,
     auth_gen: u64,
     host_gen: u64,
+    job_gen: u64,
     update_manual: bool,
     update_told_fail: bool,
 }
@@ -271,8 +282,9 @@ impl Hub {
             state,
             sent: None,
             recording: None,
-            refining: BTreeSet::new(),
-            filing: BTreeSet::new(),
+            importing: BTreeMap::new(),
+            refining: BTreeMap::new(),
+            filing: BTreeMap::new(),
             moving: false,
             shelf_by: None,
             dirty: 0,
@@ -281,6 +293,7 @@ impl Hub {
             need_retain: false,
             auth_gen: 0,
             host_gen: 0,
+            job_gen: 0,
             update_manual: false,
             update_told_fail: false,
         }
@@ -300,6 +313,12 @@ impl Hub {
         let next = self.host_gen.wrapping_add(1);
         self.host_gen = if next == 0 { 1 } else { next };
         self.host_gen
+    }
+
+    fn bump_job_gen(&mut self) -> u64 {
+        let next = self.job_gen.wrapping_add(1);
+        self.job_gen = if next == 0 { 1 } else { next };
+        self.job_gen
     }
 
     pub(crate) async fn run(mut self, mut mail: Rx<Msg>) {
@@ -432,8 +451,9 @@ impl Hub {
         let mut owed = Vec::new();
         for id in survey.writes {
             if !self.busy(&id) {
-                self.refining.insert(id.clone());
-                owed.push(id);
+                let epoch = self.bump_job_gen();
+                self.refining.insert(id.clone(), epoch);
+                owed.push((id, epoch));
             }
         }
         if survey.sweep {
@@ -496,10 +516,36 @@ impl Hub {
                 self.stop();
             }
             Msg::Ended(_) => {} // from a recording that has stopped
-            Msg::Wrote(id) => {
-                self.refining.remove(&id);
-                self.need_retain = true;
-                self.mark_dirty();
+            Msg::Wrote { id, epoch } => {
+                if self.refining.get(&id) == Some(&epoch) {
+                    self.refining.remove(&id);
+                    self.need_retain = true;
+                    self.mark_dirty();
+                }
+            }
+            Msg::ImportSealed { id, epoch, refine, target } => {
+                if self.importing.get(&id) == Some(&epoch) {
+                    self.importing.remove(&id);
+                    if refine {
+                        let refine_epoch = self.bump_job_gen();
+                        self.refining.insert(id.clone(), refine_epoch);
+                        self.work.write_imported(id, refine_epoch, target.shelf, target.keys);
+                    } else {
+                        self.need_retain = true;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            Msg::ImportFailed { id, epoch, code } => {
+                if self.importing.get(&id) == Some(&epoch) {
+                    self.importing.remove(&id);
+                    self.said.say(code);
+                }
+            }
+            Msg::ImportCancelled { id, epoch } => {
+                if self.importing.get(&id) == Some(&epoch) {
+                    self.importing.remove(&id);
+                }
             }
             Msg::RefineReady { id, from } => {
                 if self.under_way(&id) {
@@ -508,8 +554,9 @@ impl Hub {
                 if self.busy(&id) {
                     return Err("recording.writing");
                 }
-                self.refining.insert(id.clone());
-                self.work.write_manual(id, from);
+                let epoch = self.bump_job_gen();
+                self.refining.insert(id.clone(), epoch);
+                self.work.write_manual(id, epoch, from);
             }
             Msg::SignInPending { auth_gen, did, handle, code } => {
                 if auth_gen != self.auth_gen {
@@ -669,9 +716,13 @@ impl Hub {
             Msg::City(Ok(_)) => {}
             Msg::City(Err(end)) => return Err(code(end)),
             Msg::FilingReady(id, filing) => self.start_filing(id, filing)?,
-            Msg::Filed(id, said) => {
-                self.filing.remove(&id);
-                self.said.say(said);
+            Msg::Filed { id, epoch, said } => {
+                if self.filing.get(&id) == Some(&epoch) {
+                    self.filing.remove(&id);
+                    if let Some(code) = said {
+                        self.said.say(code);
+                    }
+                }
             }
             Msg::Claimed(done) => {
                 done?;
@@ -718,7 +769,7 @@ impl Hub {
                     Sound::Both => Source::Both { device },
                 })?
             }
-            Command::Import { path } => self.start(Source::File(path.into()))?,
+            Command::Import { paths } => self.import(paths)?,
             Command::Pause => self.mode(Mode::Paused)?,
             Command::Resume => self.mode(Mode::Recording)?,
             Command::Stop => self.stop(),
@@ -752,6 +803,10 @@ impl Hub {
                 if self.under_way(&id) {
                     self.stop();
                 }
+                self.importing.remove(&id);
+                self.refining.remove(&id);
+                self.filing.remove(&id);
+                self.work.cancel_recording_jobs(&id);
                 self.work.remove(id)?;
             }
             Command::Restore { id } => self.work.restore(id)?,
@@ -760,6 +815,9 @@ impl Hub {
                 match exporter.make {
                     Make::Text { .. } => self.work.export(id, exporter.id, languages, to)?,
                     Make::Audio if self.under_way(&id) => return Err("recording.under_way"),
+                    Make::Audio if self.importing.contains_key(&id) => {
+                        return Err("recording.writing");
+                    }
                     Make::Audio => self.work.export_audio(id, to.into()),
                 }
             }
@@ -885,7 +943,7 @@ impl Hub {
             Command::RefreshQuota => self.work.refresh_quota()?,
             Command::RefreshDevices => self.work.refresh_devices(),
             Command::DiscardLocal => {
-                if self.recording.is_some() {
+                if self.recording.is_some() || !self.importing.is_empty() {
                     return Err("discard.busy");
                 }
                 self.work.discard_local()?;
@@ -938,7 +996,10 @@ impl Hub {
                 if self.under_way(&id) {
                     return Err("recording.under_way");
                 }
-                let under_way = self.recording.as_ref().map(|(rec, _, _)| rec.clone());
+                if self.importing.contains_key(&id) {
+                    return Err("recording.writing");
+                }
+                let under_way = self.recording.as_ref().map(|(rec, _, _, _)| rec.clone());
                 self.work.destroy_audio(id, under_way)?;
             }
             Command::Term { said, written } => self.work.term(said, written)?,
@@ -970,8 +1031,9 @@ impl Hub {
                     self.work.request_update_check();
                 }
             }
-            // Installing relaunches the app, so never while recording.
-            Command::Update if self.recording.is_some() => return Err("update.recording"),
+            Command::Update if self.recording.is_some() || !self.importing.is_empty() => {
+                return Err("update.recording");
+            }
             Command::Update if self.boot == Boot::Installing => return Err("update.installing"),
             Command::Update => {
                 self.set_boot(BootEvent::Install, "update");
@@ -994,28 +1056,30 @@ impl Hub {
     }
 
     fn start_filing(&mut self, id: String, filing: Filing) -> Result<(), &'static str> {
-        if self.filing.contains(&id) {
+        if self.filing.contains_key(&id) {
             return Ok(()); // it is on its way
         }
-        self.work.file(id.clone(), filing)?;
-        self.filing.insert(id);
+        let epoch = self.bump_job_gen();
+        self.work.file(id.clone(), epoch, filing)?;
+        self.filing.insert(id, epoch);
         Ok(())
     }
 
     fn under_way(&self, id: &str) -> bool {
-        self.recording.as_ref().is_some_and(|(under_way, _, _)| under_way == id)
+        self.recording.as_ref().is_some_and(|(under_way, _, _, _)| under_way == id)
     }
 
     fn busy(&self, id: &str) -> bool {
-        self.under_way(id) || self.refining.contains(id)
+        self.under_way(id) || self.importing.contains_key(id) || self.refining.contains_key(id)
     }
 
     fn busy_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.refining.iter().cloned().collect();
-        if let Some((id, _, _)) = &self.recording {
-            ids.push(id.clone());
+        let mut ids: BTreeSet<String> =
+            self.importing.keys().chain(self.refining.keys()).cloned().collect();
+        if let Some((id, _, _, _)) = &self.recording {
+            ids.insert(id.clone());
         }
-        ids
+        ids.into_iter().collect()
     }
 
     fn has_key(&self, service: Service) -> bool {
@@ -1024,6 +1088,64 @@ impl Hub {
             .iter()
             .find(|(name, _)| name == service.name())
             .is_some_and(|(_, from)| *from != From::Nowhere)
+    }
+
+    fn import(&mut self, paths: Vec<String>) -> Result<(), &'static str> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if paths.len() > IMPORT_BATCH_MAX_FILES {
+            return Err("import.too_many");
+        }
+        if paths.iter().any(|p| p.trim().is_empty()) {
+            return Err("audio.file.open");
+        }
+        let started = now();
+        let setup = self.state.setup.clone();
+        let mut allocated = BTreeSet::new();
+        let mut specs = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut id = String::new();
+            for _ in 0..8 {
+                let candidate =
+                    format!("{started:011x}{:08x}", getrandom::u32().map_err(|_| "random")?);
+                if !allocated.contains(&candidate) && !self.busy(&candidate) {
+                    id = candidate;
+                    break;
+                }
+            }
+            if id.is_empty() {
+                return Err("random");
+            }
+            allocated.insert(id.clone());
+            let title = Path::new(&path)
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let title_by = if !title.trim().is_empty() { TitleBy::File } else { TitleBy::None };
+            let epoch = self.bump_job_gen();
+            specs.push(ImportSpec {
+                id,
+                epoch,
+                path,
+                about: About {
+                    started,
+                    title,
+                    title_by,
+                    spoken: setup.spoken.clone(),
+                    shown: setup.shown.clone(),
+                    source: "file".into(),
+                    topics: setup.topics.clone(),
+                    ..About::default()
+                },
+            });
+        }
+        let tracking: Vec<(String, u64)> = specs.iter().map(|s| (s.id.clone(), s.epoch)).collect();
+        self.work.start_imports(specs)?;
+        for (id, epoch) in tracking {
+            self.importing.insert(id, epoch);
+        }
+        Ok(())
     }
 
     /// A recording from the sound the person chose, or from a file: a file has no live
@@ -1070,8 +1192,10 @@ impl Hub {
         };
         let (mode, watching) = watch::channel(Mode::Recording);
         let (reconnect, reconnect_rx) = watch::channel(0u64);
+        let refine_gen = self.bump_job_gen();
         self.work.start_recording(
             id.clone(),
+            refine_gen,
             about,
             source,
             if file { Quality::default() } else { self.state.setup.quality }.format(),
@@ -1108,29 +1232,29 @@ impl Hub {
             viewers,
             event_title,
         }));
-        self.recording = Some((id, mode, reconnect));
+        self.recording = Some((id, refine_gen, mode, reconnect));
         Ok(())
     }
 
     fn mode(&self, mode: Mode) -> Result<(), &'static str> {
-        self.recording.as_ref().ok_or("recording.none")?.1.send_replace(mode);
+        self.recording.as_ref().ok_or("recording.none")?.2.send_replace(mode);
         Ok(())
     }
 
     fn reconnect(&self) -> Result<(), &'static str> {
-        self.recording.as_ref().ok_or("recording.none")?.2.send_modify(|n| *n += 1);
+        self.recording.as_ref().ok_or("recording.none")?.3.send_modify(|n| *n += 1);
         Ok(())
     }
 
     fn stop(&mut self) {
-        if let Some((id, mode, _)) = self.recording.take() {
+        if let Some((id, refine_gen, mode, _)) = self.recording.take() {
             mode.send_replace(Mode::Stopped);
             self.state.captions = false;
             self.session_reg.set(None);
             self.frame_reg.set(Frame::default());
             self.level_reg.set(SoundLevel::default());
             self.water_reg.change(|current| (*current != Water::default()).then(Water::default));
-            self.refining.insert(id);
+            self.refining.insert(id, refine_gen);
             if self.state.host.is_stoppable() {
                 let stop_gen = self.bump_host_gen();
                 let wait_gone = self.work.host_stop_room(stop_gen);

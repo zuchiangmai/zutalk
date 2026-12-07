@@ -146,6 +146,7 @@ fn quota_parsing_and_midnight_reset_rules() {
                 ServiceQuota { service: "soniox".into(), used: 40, limit: 40, remaining: 0 },
                 ServiceQuota { service: "openrouter".into(), used: 5, limit: 30, remaining: 25 },
             ],
+            max_async_per_user: None,
         }
     );
 

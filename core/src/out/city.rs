@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use zu::{Blob, Cid, Codec, Held, Path, Query, Record, Value};
 use zutalk_log::{info, warn};
@@ -491,6 +492,7 @@ impl Filer {
 #[derive(Clone, Copy)]
 pub(crate) struct FileGate<'a> {
     pub bg: &'a Arc<Semaphore>,
+    pub cancel: &'a CancellationToken,
     pub seq: u64,
     pub jobs_done: &'a Counter,
     pub jobs_failed: &'a Counter,
@@ -507,11 +509,14 @@ pub async fn file(
     filing: Filing,
     tell: impl Fn(FilingStep) + Sync,
 ) -> &'static str {
-    file_inner(tree, filer, id, filing, None, tell).await
+    let (_, said, filing) = file_inner(tree, filer, id, filing, None, tell).await;
+    let kept = filer.shelf.put("", FILING, &[(id.to_owned(), Some(filing))], wall_ms() as i64);
+    if kept.is_ok() { said } else { "shelf" }
 }
 
 /// Like [`file`], acquiring the shared background semaphore per attempt (never held across retry
-/// sleeps) and emitting `job.start` / `job.done` per attempt with the same `seq`.
+/// sleeps), stopping on `gate.cancel`, and returning the updated [`Filing`] for single-writer
+/// `desk` commit without touching `filings.jsonl` off-`desk`.
 pub(crate) async fn file_job(
     tree: &Tree,
     filer: &Filer,
@@ -519,8 +524,9 @@ pub(crate) async fn file_job(
     filing: Filing,
     gate: FileGate<'_>,
     tell: impl Fn(FilingStep) + Sync,
-) -> &'static str {
-    file_inner(tree, filer, id, filing, Some(gate), tell).await
+) -> Option<(&'static str, Filing)> {
+    let (cancelled, said, filing) = file_inner(tree, filer, id, filing, Some(gate), tell).await;
+    if cancelled { None } else { Some((said, filing)) }
 }
 
 async fn file_inner(
@@ -530,7 +536,7 @@ async fn file_inner(
     mut filing: Filing,
     gate: Option<FileGate<'_>>,
     tell: impl Fn(FilingStep) + Sync,
-) -> &'static str {
+) -> (bool, &'static str, Filing) {
     let (signed, sent) = (OnceCell::new(), AtomicUsize::new(0));
     let step = |step: &str, done: usize, of: usize| {
         tell(FilingStep { step: step.into(), done: done as u32, of: of as u32 })
@@ -541,8 +547,13 @@ async fn file_inner(
         move || async move {
             let held_permit = if let Some(gate) = gate {
                 let wait_at = tokio::time::Instant::now();
-                let Ok(permit) = gate.bg.clone().acquire_owned().await else {
-                    return Err(End::Done);
+                let permit = tokio::select! {
+                    biased;
+                    () = gate.cancel.cancelled() => return Err(End::Done),
+                    res = gate.bg.clone().acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => return Err(End::Done),
+                    },
                 };
                 let waited_ms = wait_at.elapsed().as_millis() as u64;
                 info!("job.start", kind = "file", job = gate.seq, waited_ms = waited_ms);
@@ -568,7 +579,15 @@ async fn file_inner(
                 let tell = |n| step("audio", n, named.len());
                 upload(tree, &filer.http, &origin, filer.tape(id)?, named, sent, &tell).await
             };
-            let attempt = attempt.await;
+            let attempt = if let Some(gate) = gate {
+                tokio::select! {
+                    biased;
+                    () = gate.cancel.cancelled() => Err(End::Done),
+                    res = attempt => res,
+                }
+            } else {
+                attempt.await
+            };
             if let Err(End::Retry(code)) = attempt {
                 step(code, 0, 0); // what it waits for
             }
@@ -578,6 +597,15 @@ async fn file_inner(
                     Ok(()) => {
                         info!("job.done", kind = "file", job = gate.seq, code = "ok", ms = ms);
                         gate.jobs_done.add(1);
+                    }
+                    Err(End::Done) if gate.cancel.is_cancelled() => {
+                        info!(
+                            "job.done",
+                            kind = "file",
+                            job = gate.seq,
+                            code = "cancelled",
+                            ms = ms
+                        );
                     }
                     Err(end) => {
                         let c = match *end {
@@ -599,15 +627,25 @@ async fn file_inner(
             let _ = slot_ref.lock().unwrap_or_else(PoisonError::into_inner).take(); // dropped: release gate before sleeping
         },
     );
-    let said = match filed.await {
-        Ok(()) | Err(End::Done) => "city.filed",
-        Err(End::Retry(code) | End::Fatal(code)) => code,
+    let (cancelled, said) = if let Some(gate) = gate {
+        tokio::select! {
+            biased;
+            () = gate.cancel.cancelled() => (true, "cancelled"),
+            res = filed => match res {
+                Ok(()) | Err(End::Done) => (gate.cancel.is_cancelled(), "city.filed"),
+                Err(End::Retry(code) | End::Fatal(code)) => (false, code),
+            },
+        }
+    } else {
+        match filed.await {
+            Ok(()) | Err(End::Done) => (false, "city.filed"),
+            Err(End::Retry(code) | End::Fatal(code)) => (false, code),
+        }
     };
     // Audio went only if there was some to go.
     filing.audio &= signed.get().is_none_or(|(_, named)| !named.is_empty());
     filing.state = said.into();
-    let kept = filer.shelf.put("", FILING, &[(id.to_owned(), Some(filing))], wall_ms() as i64);
-    if kept.is_ok() { said } else { "shelf" }
+    (cancelled, said, filing)
 }
 
 /// Whether the event at `path` is still in the calendar: its record is there, not removed.

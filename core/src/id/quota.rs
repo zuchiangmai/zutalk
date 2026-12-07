@@ -26,6 +26,9 @@ pub struct Quota {
     #[ts(type = "number")]
     pub resets_at: i64,
     pub services: Vec<ServiceQuota>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_async_per_user: Option<u32>,
 }
 
 /// Pure parser for a `{ "resets_at", "services": { "soniox": ..., "openrouter": ... } }` object.
@@ -45,7 +48,9 @@ pub fn parse_quota(json: &Json) -> Option<Quota> {
     if services.is_empty() {
         return None;
     }
-    Some(Quota { resets_at, services })
+    let max_async_per_user =
+        json.get("max_async_per_user").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
+    Some(Quota { resets_at, services, max_async_per_user })
 }
 
 /// Pure parser for a `POST /quota` response `{ "left", "resets_at", "services": ... }`.
@@ -72,7 +77,7 @@ pub fn is_exhausted(quota: &Quota, service: Service, now_ms: i64) -> bool {
         .services
         .iter()
         .find(|entry| entry.service == service.name())
-        .is_some_and(|entry| entry.remaining == 0)
+        .is_some_and(|entry| entry.limit > 0 && entry.remaining == 0)
 }
 
 fn drisl_i64(map: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
@@ -97,6 +102,7 @@ pub fn parse_zu_svc(value: &Value) -> Option<(u64, Quota)> {
     let soniox_limit = drisl_u32(map, "sonioxLimit")?;
     let ai_used = drisl_u32(map, "aiUsed")?;
     let ai_limit = drisl_u32(map, "aiLimit")?;
+    let max_async_per_user = drisl_u32(map, "maxAsyncPerUser");
     let services = vec![
         ServiceQuota {
             service: Service::Soniox.name().to_owned(),
@@ -111,7 +117,7 @@ pub fn parse_zu_svc(value: &Value) -> Option<(u64, Quota)> {
             remaining: ai_limit.saturating_sub(ai_used),
         },
     ];
-    Some((left, Quota { resets_at, services }))
+    Some((left, Quota { resets_at, services, max_async_per_user }))
 }
 
 /// Fetches the signed-in resident's balance and daily quota using `backend` (`zu-svc` first,

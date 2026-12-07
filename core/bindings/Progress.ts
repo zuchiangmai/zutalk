@@ -4,4 +4,4 @@ import type { Writing } from "./Writing";
 /**
  * Latest progress of each bounded background job class (`P2.md` §3.6.1, `PLAN.md` §2.3).
  */
-export type Progress = { refine: Writing | null, file: Writing | null, move_old: Writing | null, title: Writing | null, };
+export type Progress = { imports: Array<Writing>, refines: Array<Writing>, files: Array<Writing>, queued_imports: number, queued_refines: number, queued_files: number, move_old: Writing | null, title: Writing | null, refine: Writing | null, file: Writing | null, };

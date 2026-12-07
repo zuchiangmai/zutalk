@@ -2,13 +2,14 @@
 
 use super::{IndexSync, now};
 use crate::app::hub::Msg;
-use crate::app::proto::{Progress, Writing};
+use crate::app::proto::{PROGRESS_MAX_ROWS, Progress, Writing};
 use crate::record::adopt;
 use crate::record::shelf::Shelf;
 use crate::rt::queue::Tx;
 use crate::rt::signal::Register;
 use crate::rt::stats::Counter;
 use crate::rt::supervise::Tree;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,89 +22,134 @@ pub(super) struct DeferredAdopt {
     pub exclude: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ProgressLane {
+    Import,
+    Refine,
+    File,
+    Title,
+}
+
+#[derive(Default)]
+struct LaneState {
+    active: Vec<Writing>,
+    waiting: BTreeSet<String>,
+}
+
+impl LaneState {
+    fn queue(&mut self, id: &str) {
+        if !self.active.iter().any(|w| w.id == id) {
+            self.waiting.insert(id.to_owned());
+        }
+    }
+
+    fn set(&mut self, writing: Writing) {
+        self.waiting.remove(&writing.id);
+        if let Some(existing) = self.active.iter_mut().find(|w| w.id == writing.id) {
+            *existing = writing;
+        } else {
+            self.active.push(writing);
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.waiting.remove(id);
+        self.active.retain(|w| w.id != id);
+    }
+
+    fn project(&self) -> (Vec<Writing>, u32) {
+        let visible: Vec<Writing> = self.active.iter().take(PROGRESS_MAX_ROWS).cloned().collect();
+        let overflow = self.active.len().saturating_sub(PROGRESS_MAX_ROWS);
+        let queued = (self.waiting.len() + overflow).min(u32::MAX as usize) as u32;
+        (visible, queued)
+    }
+}
+
+#[derive(Default)]
+struct BookState {
+    import: LaneState,
+    refine: LaneState,
+    file: LaneState,
+    title: LaneState,
+    move_old: Option<Writing>,
+}
+
+impl BookState {
+    fn lane_mut(&mut self, lane: ProgressLane) -> &mut LaneState {
+        match lane {
+            ProgressLane::Import => &mut self.import,
+            ProgressLane::Refine => &mut self.refine,
+            ProgressLane::File => &mut self.file,
+            ProgressLane::Title => &mut self.title,
+        }
+    }
+
+    fn snapshot(&self) -> Progress {
+        let (imports, queued_imports) = self.import.project();
+        let (refines, queued_refines) = self.refine.project();
+        let (files, queued_files) = self.file.project();
+        let refine = refines.first().cloned();
+        let file = files.first().cloned();
+        let title = self.title.active.first().cloned();
+        Progress {
+            imports,
+            refines,
+            files,
+            queued_imports,
+            queued_refines,
+            queued_files,
+            move_old: self.move_old.clone(),
+            title,
+            refine,
+            file,
+        }
+    }
+}
+
+/// Synchronized writer over [`Register<Progress>`] tracking concurrent per-lane active rows and
+/// bounded queue depths while keeping every published snapshot `O(1)` capped at `PROGRESS_MAX_ROWS`.
+pub(super) struct ProgressBook {
+    reg: Register<Progress>,
+    state: Mutex<BookState>,
+}
+
+impl ProgressBook {
+    pub(super) fn new(reg: Register<Progress>) -> Arc<Self> {
+        Arc::new(Self { reg, state: Mutex::new(BookState::default()) })
+    }
+
+    fn publish_locked(&self, state: &BookState) {
+        let next = state.snapshot();
+        self.reg.change(|cur| (cur != &next).then_some(next));
+    }
+
+    pub(super) fn queue(&self, lane: ProgressLane, id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.lane_mut(lane).queue(id);
+        self.publish_locked(&state);
+    }
+
+    pub(super) fn set(&self, lane: ProgressLane, writing: Writing) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.lane_mut(lane).set(writing);
+        self.publish_locked(&state);
+    }
+
+    pub(super) fn remove(&self, lane: ProgressLane, id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.lane_mut(lane).remove(id);
+        self.publish_locked(&state);
+    }
+
+    pub(super) fn set_move(&self, value: Option<Writing>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.move_old = value;
+        self.publish_locked(&state);
+    }
+}
+
 pub(super) fn writing(id: &str, step: &str) -> Writing {
     Writing { id: id.into(), step: step.into(), done: 0, of: 0 }
-}
-
-pub(super) fn set_refine_progress(
-    reg: &Register<Progress>,
-    value: Option<Writing>,
-    only_id: Option<&str>,
-) {
-    reg.change(|cur| {
-        let next = match (&value, only_id) {
-            (Some(w), _) => Some(w.clone()),
-            (None, Some(target)) => {
-                if cur.refine.as_ref().is_some_and(|w| w.id == target) {
-                    None
-                } else {
-                    return None;
-                }
-            }
-            (None, None) => None,
-        };
-        if cur.refine == next {
-            return None;
-        }
-        Some(Progress { refine: next, ..cur.clone() })
-    });
-}
-
-pub(super) fn set_file_progress(
-    reg: &Register<Progress>,
-    value: Option<Writing>,
-    only_id: Option<&str>,
-) {
-    reg.change(|cur| {
-        let next = match (&value, only_id) {
-            (Some(w), _) => Some(w.clone()),
-            (None, Some(target)) => {
-                if cur.file.as_ref().is_some_and(|w| w.id == target) {
-                    None
-                } else {
-                    return None;
-                }
-            }
-            (None, None) => None,
-        };
-        if cur.file == next {
-            return None;
-        }
-        Some(Progress { file: next, ..cur.clone() })
-    });
-}
-
-pub(super) fn set_move_progress(reg: &Register<Progress>, value: Option<Writing>) {
-    reg.change(|cur| {
-        if cur.move_old == value {
-            return None;
-        }
-        Some(Progress { move_old: value.clone(), ..cur.clone() })
-    });
-}
-
-pub(super) fn set_title_progress(
-    reg: &Register<Progress>,
-    value: Option<Writing>,
-    only_id: Option<&str>,
-) {
-    reg.change(|cur| {
-        let next = match (&value, only_id) {
-            (Some(w), _) => Some(w.clone()),
-            (None, Some(target)) => {
-                if cur.title.as_ref().is_some_and(|w| w.id == target) {
-                    None
-                } else {
-                    return None;
-                }
-            }
-            (None, None) => None,
-        };
-        if cur.title == next {
-            return None;
-        }
-        Some(Progress { title: next, ..cur.clone() })
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -116,7 +162,7 @@ pub(super) fn spawn_adopt(
     jobs_failed: &Counter,
     data: PathBuf,
     task: DeferredAdopt,
-    progress_reg: Register<Progress>,
+    progress: Arc<ProgressBook>,
     index_sync: IndexSync,
     results: Tx<Msg>,
 ) {
@@ -132,7 +178,7 @@ pub(super) fn spawn_adopt(
         let waited_ms = wait_at.elapsed().as_millis() as u64;
         info!("job.start", kind = "adopt", job = seq, waited_ms = waited_ms);
         let started = std::time::Instant::now();
-        let reg_cb = progress_reg.clone();
+        let progress_cb = progress.clone();
         let data_run = data.clone();
         let local_run = task.local.clone();
         let person_run = task.person.clone();
@@ -150,14 +196,14 @@ pub(super) fn spawn_adopt(
                     |done, of, id| {
                         let writing =
                             Writing { id: id.to_owned(), step: "moving".into(), done, of };
-                        set_move_progress(&reg_cb, Some(writing));
+                        progress_cb.set_move(Some(writing));
                     },
                 );
                 let status = adopt::status(&data_run, Some(&local_run), Some(person_run.by()));
                 (res, status)
             })
             .await;
-        set_move_progress(&progress_reg, None);
+        progress.set_move(None);
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok((Ok(sum), status)) => {

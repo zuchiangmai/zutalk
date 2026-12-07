@@ -80,14 +80,25 @@ pub struct Writing {
     pub of: u32,
 }
 
+/// Maximum number of file paths accepted in a single [`Command::Import`] batch.
+pub const IMPORT_BATCH_MAX_FILES: usize = 64;
+/// Maximum number of active rows retained in [`Progress`] per snapshot (`P1.md` §3.3).
+pub const PROGRESS_MAX_ROWS: usize = 16;
+
 /// Latest progress of each bounded background job class (`P2.md` §3.6.1, `PLAN.md` §2.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct Progress {
-    pub refine: Option<Writing>,
-    pub file: Option<Writing>,
+    pub imports: Vec<Writing>,
+    pub refines: Vec<Writing>,
+    pub files: Vec<Writing>,
+    pub queued_imports: u32,
+    pub queued_refines: u32,
+    pub queued_files: u32,
     pub move_old: Option<Writing>,
     pub title: Option<Writing>,
+    pub refine: Option<Writing>,
+    pub file: Option<Writing>,
 }
 
 /// How the next recording keeps its sound, a row of `capture::codec::FORMATS`; a recording
@@ -553,42 +564,112 @@ pub enum Change {
     Note { text: String },
 }
 
-/// What the interface asks. `Import` records a file; `Export` writes a recording out in the
-/// languages asked for (none: as spoken); `Share` gives a room to one recording, or (none) to
-/// the live captions; `OwnKey` sets or clears the person's own key for a service;
-/// `RotationSaved` says the rotation key of the identity made here is saved elsewhere, and
-/// `CopyRotation` puts it on the clipboard to be saved: from the secrets, never through here.
-/// `Update` installs the newer version that is ready and relaunches the app, never while
-/// recording. `DestroyAudio` deletes a recording's audio for good and keeps its text; `Term`
-/// puts a term in the glossary, or (none) takes it out. `City` reads the calendar of the city at
-/// an address; `File` files a recording to one of its events, with its audio unless `audio` is
-/// false or none is left.
+fn deserialize_import_paths<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct PathsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PathsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a path string or a list of path strings")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Vec<String>, E> {
+            Ok(vec![v.to_owned()])
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Vec<String>, E> {
+            Ok(vec![v])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<String>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(item) = seq.next_element::<String>()? {
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(PathsVisitor)
+}
+
+/// What the interface asks. `Import` records one or more audio files in the background;
+/// `Export` writes a recording out in the languages asked for (none: as spoken); `Share` gives a
+/// room to one recording, or (none) to the live captions; `OwnKey` sets or clears the person's
+/// own key for a service; `RotationSaved` says the rotation key of the identity made here is saved
+/// elsewhere, and `CopyRotation` puts it on the clipboard to be saved: from the secrets, never
+/// through here. `Update` installs the newer version that is ready and relaunches the app, never
+/// while recording or importing. `DestroyAudio` deletes a recording's audio for good and keeps its
+/// text; `Term` puts a term in the glossary, or (none) takes it out. `City` reads the calendar of
+/// the city at an address; `File` files a recording to one of its events, with its audio unless
+/// `audio` is false or none is left.
 #[derive(Clone, PartialEq, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "do")]
 pub enum Command {
     Start,
-    Import { path: String },
+    Import {
+        #[serde(alias = "path", deserialize_with = "deserialize_import_paths")]
+        paths: Vec<String>,
+    },
     Pause,
     Resume,
     Stop,
     Reconnect,
-    Setup { setup: Setup },
-    Change { id: String, change: Change },
-    Note { id: String, op: NoteOp },
-    Refine { id: String },
-    Remove { id: String },
-    Restore { id: String },
-    Export { id: String, exporter: String, languages: Vec<String>, to: String },
-    CopyTranscript { id: String, take: Option<u32>, languages: Vec<String> },
-    HostArm { event: Option<HostEvent>, captions: bool },
+    Setup {
+        setup: Setup,
+    },
+    Change {
+        id: String,
+        change: Change,
+    },
+    Note {
+        id: String,
+        op: NoteOp,
+    },
+    Refine {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    Restore {
+        id: String,
+    },
+    Export {
+        id: String,
+        exporter: String,
+        languages: Vec<String>,
+        to: String,
+    },
+    CopyTranscript {
+        id: String,
+        take: Option<u32>,
+        languages: Vec<String>,
+    },
+    HostArm {
+        event: Option<HostEvent>,
+        captions: bool,
+    },
     HostCancel,
     StopOutbound,
     SignIn,
     ConfirmSignIn,
     CancelSignIn,
-    CreateIdentity { handle: Option<String> },
-    RecoverIdentity { did: String, key: String },
+    CreateIdentity {
+        handle: Option<String>,
+    },
+    RecoverIdentity {
+        did: String,
+        key: String,
+    },
     RefreshQuota,
     RefreshDevices,
     DiscardLocal,
@@ -597,19 +678,55 @@ pub enum Command {
     CopyRotation,
     CheckUpdate,
     Update,
-    OwnKey { service: String, key: Option<String> },
-    Captions { show: bool },
-    CaptionGeometry { scene: CaptionScene, rect: WindowRect },
-    DestroyAudio { id: String },
-    Term { said: String, written: Option<BTreeMap<String, String>> },
-    SaveTopic { topic: Topic },
-    RemoveTopic { id: String },
-    ImportTopicFile { id: String, path: String },
-    RememberTerm { topic_id: String, said: String, written: BTreeMap<String, String> },
-    GenerateTitle { id: String },
-    PickTitle { id: String, title: String, by: TitleBy },
-    City { address: String },
-    File { id: String, event: String, audio: bool },
+    OwnKey {
+        service: String,
+        key: Option<String>,
+    },
+    Captions {
+        show: bool,
+    },
+    CaptionGeometry {
+        scene: CaptionScene,
+        rect: WindowRect,
+    },
+    DestroyAudio {
+        id: String,
+    },
+    Term {
+        said: String,
+        written: Option<BTreeMap<String, String>>,
+    },
+    SaveTopic {
+        topic: Topic,
+    },
+    RemoveTopic {
+        id: String,
+    },
+    ImportTopicFile {
+        id: String,
+        path: String,
+    },
+    RememberTerm {
+        topic_id: String,
+        said: String,
+        written: BTreeMap<String, String>,
+    },
+    GenerateTitle {
+        id: String,
+    },
+    PickTitle {
+        id: String,
+        title: String,
+        by: TitleBy,
+    },
+    City {
+        address: String,
+    },
+    File {
+        id: String,
+        event: String,
+        audio: bool,
+    },
     Diagnose,
 }
 
@@ -619,7 +736,9 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Command::Start => f.write_str("Start"),
-            Command::Import { path } => f.debug_struct("Import").field("path", path).finish(),
+            Command::Import { paths } => {
+                f.debug_struct("Import").field("count", &paths.len()).finish()
+            }
             Command::Pause => f.write_str("Pause"),
             Command::Resume => f.write_str("Resume"),
             Command::Stop => f.write_str("Stop"),

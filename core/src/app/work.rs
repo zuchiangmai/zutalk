@@ -1,24 +1,28 @@
 //! Off-hub work: the sequential `desk` queue for local data/settings/key-store IO, plus dedicated
-//! supervised tasks on the `work` subtree with isolated concurrency gates (`local_bg` for local
-//! shelf adoption/migration, `cloud_bg` for whole-recording transcription and city filing, and
-//! `title_bg` for AI title/tag generation) (`P1.md` §3.6–§3.8, `P1-19`, `P1-20`).
+//! supervised tasks on the `work` subtree with isolated concurrency gates (`import_bg`, `refine_bg`,
+//! `file_bg`, `title_bg`, and `local_bg`) (`P1.md` §3.6–§3.8, `P1-19`, `P1-20`, `PARALLEL.md`).
 
 mod cloud;
 mod desk;
 mod local;
 
+pub use self::cloud::refine_limit_for;
 use self::cloud::{
-    TitleTask, WriteCtx, spawn_claim_net, spawn_create_net, spawn_host_recover, spawn_host_slot,
-    spawn_profile_net, spawn_quota_net, spawn_titles_task,
+    RefineGate, TitleTask, WriteCtx, spawn_claim_net, spawn_create_net, spawn_host_recover,
+    spawn_host_slot, spawn_profile_net, spawn_quota_net, spawn_titles_task, sync_refine_limit,
 };
-use self::desk::{DeskEnv, DeskOut, Job, run_desk_job};
-use self::local::{set_file_progress, set_move_progress, spawn_adopt, spawn_export_write, writing};
-use crate::ai::write;
+use self::desk::{DeskEnv, DeskOut, ImportOpenItem, Job, run_desk_job};
+use self::local::{ProgressBook, ProgressLane, spawn_adopt, spawn_export_write, writing};
+use crate::ai::write::{self, CommitTake};
 use crate::app::core::{Config, Voice};
 use crate::app::hub::Msg;
-use crate::app::proto::{Change, From, LocalShelf, NoteOp, Progress, Quota, Setup, Sound, Writing};
+use crate::app::proto::{
+    Change, From, LocalShelf, NoteOp, Progress, Quality, Quota, Setup, Sound, Writing,
+};
 use crate::app::recording;
+use crate::capture::audio;
 use crate::capture::clock::wall_ms;
+use crate::capture::tape::{self, BLOCK_MS};
 use crate::id::identity::{self, PendingSignIn};
 use crate::id::keys::{self, Chain, Ours, SIGN_IN_WAIT_MS, Secret, Service, SignIn, Who};
 use crate::knowledge::topic::{self, Topic};
@@ -35,29 +39,36 @@ use crate::rt::supervise::{End, Tree};
 use crate::rt::water::Water;
 use crate::view::query::{ViewEngine, ViewKind};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
-use zutalk_log::{info, warn};
+use zutalk_log::{Id, info, warn};
 
 /// Jobs buffered for the desk worker: a burst of clicks or edits is dozens of jobs; full means
 /// disk is stuck and the person must be told (`P1.md` §3.7).
 pub const DESK_QUEUE_JOBS: usize = 64;
-/// Cloud background jobs (whole-recording transcription, city filing) run one at a time on their
-/// own lane so slow uploads/transcriptions never block local migration or adoption (`K1`).
-pub const CLOUD_AT_ONCE_JOBS: usize = 1;
-/// Backward-compatible alias for single-concurrency background lane sizing.
-pub const BACKGROUND_AT_ONCE_JOBS: usize = CLOUD_AT_ONCE_JOBS;
+/// Concurrent background file-decode workers (`import_bg`) capped below `TREE_MOST_TASKS`.
+pub const IMPORT_AT_ONCE_JOBS: usize = 2;
+/// Concurrent city archive upload workers (`file_bg`), ordered through single-writer `desk`.
+pub const FILE_AT_ONCE_JOBS: usize = 4;
+/// Independent concurrent semaphore for background AI title/tag generation (`title_bg`).
+pub const TITLE_AT_ONCE_JOBS: usize = 2;
 /// Local disk background jobs (0.8 migration, deferred local-shelf adoption) run one at a time
-/// independently of `cloud_bg` (`K1`).
+/// independently of cloud/import pools (`K1`).
 pub const LOCAL_AT_ONCE_JOBS: usize = 1;
-/// Independent single-concurrency semaphore for background AI title/tag generation so it never
-/// blocks recording, refining, or city filing (`P6.md` §3.4).
-pub const TITLE_AT_ONCE_JOBS: usize = 1;
+/// Concurrent Soniox async refinements allowed when using the user's own API key (`refine_bg`).
+pub const REFINE_OWN_JOBS: usize = 8;
+/// Default concurrent Soniox async refinements allowed under city-granted quota when the server
+/// does not specify `maxAsyncPerUser`.
+pub const REFINE_CITY_DEFAULT_JOBS: usize = 5;
+/// Hard upper clamp on dynamic `refine_bg` concurrency regardless of server quota values.
+pub const REFINE_MAX_JOBS: usize = 16;
+/// Decode progress cadence in 100 ms blocks so long imports update UI without signal floods.
+const IMPORT_PROGRESS_BLOCKS: u64 = 10;
 /// Diagnose bundles retained under `<data>/diagnose/`: each copies at most 2 log files (16 MB),
 /// so 3 bundles stay under 50 MB (`P1-22-diagnose.md`).
 pub const DIAGNOSE_KEPT_DIRS: usize = 3;
@@ -260,18 +271,25 @@ pub(crate) struct SealTarget {
     pub keys: Arc<Chain>,
 }
 
+pub(super) enum ImportSealOutcome {
+    Gone,
+    Active(SealTarget),
+    Background,
+}
+
 pub(super) enum SyncKind {
     RecordingOpened { id: String },
     RecordingSealed { id: String, started_by: String },
-    Refined { id: String, shelf_by: String },
+    ImportSealed { id: String, started_shelf: Arc<Shelf>, length_ms: u32 },
+    ImportFailed { id: String, shelf: Arc<Shelf> },
     RefineFailed { id: String, shelf_by: String, failure: RefineFailure },
-    FilingUpdated { id: String, state: String },
+    FilingUpdated { id: String, shelf: Arc<Shelf>, filing: Filing },
     Migrated { by: String },
     Adopted { by: String },
 }
 
-/// Ordered handle allowing background tasks (recording, refine, file, migrate, adopt) to sync the
-/// single-writer SQLite index through `desk` and wait until both index and invalidations commit.
+/// Ordered handle allowing background tasks (recording, import, refine, file, migrate, adopt) to
+/// serialize pack metadata and SQLite index updates through `desk`.
 #[derive(Clone)]
 pub(crate) struct IndexSync {
     tree: Tree,
@@ -327,15 +345,32 @@ impl IndexSync {
         let (tx, rx) = oneshot::channel();
         let kind = SyncKind::RecordingSealed { id, started_by };
         if self.desk.send(Job::IndexSync { kind, done: tx }).await.is_ok() {
-            rx.await.ok().flatten()
+            match rx.await.ok() {
+                Some(ImportSealOutcome::Active(target)) => Some(target),
+                _ => None,
+            }
         } else {
             None
         }
     }
 
-    pub(crate) async fn refined(&self, id: String, shelf_by: String) {
-        self.views.set_active_refine(id.clone(), None);
-        self.run(SyncKind::Refined { id, shelf_by }).await;
+    pub(super) async fn import_sealed(
+        &self,
+        id: String,
+        started_shelf: Arc<Shelf>,
+        length_ms: u32,
+    ) -> ImportSealOutcome {
+        let (tx, rx) = oneshot::channel();
+        let kind = SyncKind::ImportSealed { id, started_shelf, length_ms };
+        if self.desk.send(Job::IndexSync { kind, done: tx }).await.is_ok() {
+            rx.await.unwrap_or(ImportSealOutcome::Gone)
+        } else {
+            ImportSealOutcome::Gone
+        }
+    }
+
+    pub(super) async fn import_failed(&self, id: String, shelf: Arc<Shelf>) {
+        self.run(SyncKind::ImportFailed { id, shelf }).await;
     }
 
     pub(crate) async fn refine_failed(&self, id: String, shelf_by: String, failure: RefineFailure) {
@@ -343,8 +378,21 @@ impl IndexSync {
         self.run(SyncKind::RefineFailed { id, shelf_by, failure }).await;
     }
 
-    pub(crate) async fn filing_updated(&self, id: String, state: String) {
-        self.run(SyncKind::FilingUpdated { id, state }).await;
+    pub(crate) async fn commit_take(
+        &self,
+        id: String,
+        shelf: Arc<Shelf>,
+        commit: CommitTake,
+    ) -> Result<(), End> {
+        let (tx, rx) = oneshot::channel();
+        if self.desk.send(Job::CommitTake { id, shelf, commit, done: tx }).await.is_err() {
+            return Err(End::Done);
+        }
+        rx.await.unwrap_or(Err(End::Done))
+    }
+
+    pub(crate) async fn filing_updated(&self, id: String, shelf: Arc<Shelf>, filing: Filing) {
+        self.run(SyncKind::FilingUpdated { id, shelf, filing }).await;
     }
 
     pub(crate) async fn migrated(&self, by: String) {
@@ -354,6 +402,373 @@ impl IndexSync {
     pub(crate) async fn adopted(&self, by: String) {
         self.run(SyncKind::Adopted { by }).await;
     }
+}
+
+type ImportCancelMap = Arc<Mutex<BTreeMap<String, (u64, CancellationToken, Arc<AtomicBool>)>>>;
+
+pub(crate) struct ImportSpec {
+    pub id: String,
+    pub epoch: u64,
+    pub path: String,
+    pub about: About,
+}
+
+struct ImportJob {
+    id: String,
+    epoch: u64,
+    seq: u64,
+    queued_at: tokio::time::Instant,
+    path: String,
+    started_keys: Arc<Chain>,
+    open_rx: watch::Receiver<Option<Result<Arc<Shelf>, &'static str>>>,
+    cancel: CancellationToken,
+    stop: Arc<AtomicBool>,
+    config: Arc<Config>,
+    tree: Tree,
+    progress: Arc<ProgressBook>,
+    index_sync: IndexSync,
+    results: Tx<Msg>,
+    import_cancels: ImportCancelMap,
+    jobs_done: Counter,
+    jobs_failed: Counter,
+}
+
+struct ImportPoolState {
+    active: usize,
+    queue: VecDeque<ImportJob>,
+}
+
+struct ImportPool {
+    limit: usize,
+    state: Mutex<ImportPoolState>,
+}
+
+impl ImportPool {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            state: Mutex::new(ImportPoolState { active: 0, queue: VecDeque::new() }),
+        })
+    }
+
+    fn enqueue(self: &Arc<Self>, jobs: Vec<ImportJob>) {
+        let mut to_spawn = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.queue.extend(jobs);
+            while state.active < self.limit {
+                let Some(job) = state.queue.pop_front() else {
+                    break;
+                };
+                state.active += 1;
+                to_spawn.push(job);
+            }
+        }
+        for job in to_spawn {
+            spawn_import_task(self.clone(), job);
+        }
+    }
+
+    fn release_and_pump(self: &Arc<Self>) {
+        let mut to_spawn = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.active = state.active.saturating_sub(1);
+            while state.active < self.limit {
+                let Some(job) = state.queue.pop_front() else {
+                    break;
+                };
+                state.active += 1;
+                to_spawn.push(job);
+            }
+        }
+        for job in to_spawn {
+            spawn_import_task(self.clone(), job);
+        }
+    }
+}
+
+struct ImportSlotGuard {
+    pool: Arc<ImportPool>,
+    id: String,
+    epoch: u64,
+    cancels: ImportCancelMap,
+    progress: Arc<ProgressBook>,
+}
+
+impl Drop for ImportSlotGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.cancels.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.get(&self.id).is_some_and(|(e, _, _)| *e == self.epoch) {
+                guard.remove(&self.id);
+            }
+        }
+        self.progress.remove(ProgressLane::Import, &self.id);
+        self.pool.release_and_pump();
+    }
+}
+
+struct FileGuard {
+    id: String,
+    epoch: u64,
+    cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    progress: Arc<ProgressBook>,
+}
+
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.cancels.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.get(&self.id).is_some_and(|(e, _)| *e == self.epoch) {
+                guard.remove(&self.id);
+            }
+        }
+        self.progress.remove(ProgressLane::File, &self.id);
+    }
+}
+
+async fn wait_open(
+    open_rx: &watch::Receiver<Option<Result<Arc<Shelf>, &'static str>>>,
+) -> Result<Arc<Shelf>, &'static str> {
+    let mut rx = open_rx.clone();
+    loop {
+        if let Some(res) = rx.borrow_and_update().clone() {
+            return res;
+        }
+        if rx.changed().await.is_err() {
+            return Err("desk");
+        }
+    }
+}
+
+fn spawn_import_task(pool: Arc<ImportPool>, job: ImportJob) {
+    let tree = job.tree.clone();
+    tree.spawn("job.import", async move {
+        let _slot = ImportSlotGuard {
+            pool,
+            id: job.id.clone(),
+            epoch: job.epoch,
+            cancels: job.import_cancels.clone(),
+            progress: job.progress.clone(),
+        };
+        let waited_ms = job.queued_at.elapsed().as_millis() as u64;
+        if job.cancel.is_cancelled() {
+            let tape_dir = job.config.tapes().join(&job.id);
+            let _ = job.tree.blocking("tape.destroy", move || tape::destroy(&tape_dir)).await; // dropped: best-effort cleanup of cancelled import tape
+            if let Ok(shelf) = wait_open(&job.open_rx).await {
+                job.index_sync.import_failed(job.id.clone(), shelf).await;
+            }
+            job.progress.remove(ProgressLane::Import, &job.id);
+            let sent = job
+                .results
+                .send(Msg::ImportCancelled { id: job.id.clone(), epoch: job.epoch })
+                .await;
+            let _ = sent; // dropped: the hub has ended
+            return;
+        }
+        info!("job.start", kind = "import", job = job.seq, waited_ms = waited_ms);
+        info!("import.start", rec = Id(&job.id));
+        let started = std::time::Instant::now();
+        job.progress.set(ProgressLane::Import, writing(&job.id, "decoding"));
+        let key = match keys::derive("tape", &job.id) {
+            Ok(key) => key,
+            Err(end) => {
+                let c = code(end);
+                if let Ok(shelf) = wait_open(&job.open_rx).await {
+                    job.index_sync.import_failed(job.id.clone(), shelf).await;
+                }
+                let ms = started.elapsed().as_millis() as u64;
+                warn!("job.done", kind = "import", job = job.seq, code = c, ms = ms);
+                warn!("import.done", rec = Id(&job.id), code = c, blocks = 0u64, ms = ms);
+                job.jobs_failed.add(1);
+                job.progress.remove(ProgressLane::Import, &job.id);
+                let sent = job
+                    .results
+                    .send(Msg::ImportFailed { id: job.id.clone(), epoch: job.epoch, code: c })
+                    .await;
+                let _ = sent; // dropped: the hub has ended
+                return;
+            }
+        };
+        let tape_dir = job.config.tapes().join(&job.id);
+        let decode_dir = tape_dir.clone();
+        let decode_path = job.path.clone();
+        let decode_reels = job.config.reels.clone();
+        let decode_stop = job.stop.clone();
+        let decode_progress = job.progress.clone();
+        let decode_id = job.id.clone();
+        let decode_outcome = job
+            .tree
+            .blocking("import.decode", move || {
+                let mut reel = (decode_reels)(&decode_dir, &key, Quality::default().format())
+                    .map_err(|_| "tape")?;
+                let mut blocks: u64 = 0;
+                let mut tape_failed = false;
+                let res = audio::decode_file(Path::new(&decode_path), &decode_stop, |block| {
+                    if tape_failed {
+                        return;
+                    }
+                    if reel.append(&block).is_err() {
+                        tape_failed = true;
+                        decode_stop.store(true, Ordering::Release);
+                        return;
+                    }
+                    blocks += 1;
+                    if blocks == 1 || blocks.is_multiple_of(IMPORT_PROGRESS_BLOCKS) {
+                        let done = (blocks * u64::from(BLOCK_MS)).min(u64::from(u32::MAX)) as u32;
+                        decode_progress.set(
+                            ProgressLane::Import,
+                            Writing { id: decode_id.clone(), step: "decoding".into(), done, of: 0 },
+                        );
+                    }
+                });
+                if tape_failed {
+                    return Err("tape");
+                }
+                res?;
+                if blocks == 0 {
+                    return Err("audio.file.format");
+                }
+                reel.sync().map_err(|_| "tape")?;
+                drop(reel);
+                let length_ms = tape::recover(&decode_dir, &key).map_err(|_| "tape")?;
+                if length_ms == 0 {
+                    return Err("audio.file.format");
+                }
+                Ok::<_, &'static str>((blocks, length_ms))
+            })
+            .await;
+
+        let open_res = wait_open(&job.open_rx).await;
+        let ms = started.elapsed().as_millis() as u64;
+        if job.cancel.is_cancelled() {
+            let rm_dir = tape_dir.clone();
+            let _ = job.tree.blocking("tape.destroy", move || tape::destroy(&rm_dir)).await; // dropped: best-effort cleanup of cancelled import tape
+            if let Ok(shelf) = open_res {
+                job.index_sync.import_failed(job.id.clone(), shelf).await;
+            }
+            info!("job.done", kind = "import", job = job.seq, code = "cancelled", ms = ms);
+            info!("import.done", rec = Id(&job.id), code = "cancelled", blocks = 0u64, ms = ms);
+            job.progress.remove(ProgressLane::Import, &job.id);
+            let sent = job
+                .results
+                .send(Msg::ImportCancelled { id: job.id.clone(), epoch: job.epoch })
+                .await;
+            let _ = sent; // dropped: the hub has ended
+            return;
+        }
+
+        let (blocks, length_ms) = match (decode_outcome, open_res) {
+            (Ok(Ok(ok)), Ok(opened_shelf)) => {
+                job.progress.set(ProgressLane::Import, writing(&job.id, "sealing"));
+                let seal_out =
+                    job.index_sync.import_sealed(job.id.clone(), opened_shelf.clone(), ok.1).await;
+                let (target_shelf, target_keys) = match seal_out {
+                    ImportSealOutcome::Active(target) => (target.shelf, target.keys),
+                    ImportSealOutcome::Background => (opened_shelf, job.started_keys),
+                    ImportSealOutcome::Gone => {
+                        let rm_dir = tape_dir.clone();
+                        let destroyed =
+                            job.tree.blocking("tape.destroy", move || tape::destroy(&rm_dir)).await;
+                        let _ = destroyed; // dropped: best-effort cleanup of deleted import tape
+                        let ms = started.elapsed().as_millis() as u64;
+                        info!(
+                            "job.done",
+                            kind = "import",
+                            job = job.seq,
+                            code = "cancelled",
+                            ms = ms
+                        );
+                        info!(
+                            "import.done",
+                            rec = Id(&job.id),
+                            code = "cancelled",
+                            blocks = 0u64,
+                            ms = ms
+                        );
+                        job.progress.remove(ProgressLane::Import, &job.id);
+                        let sent = job
+                            .results
+                            .send(Msg::ImportCancelled { id: job.id.clone(), epoch: job.epoch })
+                            .await;
+                        let _ = sent; // dropped: the hub has ended
+                        return;
+                    }
+                };
+                if job.cancel.is_cancelled() {
+                    let rm_dir = tape_dir.clone();
+                    let destroyed =
+                        job.tree.blocking("tape.destroy", move || tape::destroy(&rm_dir)).await;
+                    let _ = destroyed; // dropped: best-effort cleanup of cancelled import tape
+                    job.index_sync.import_failed(job.id.clone(), target_shelf).await;
+                    let ms = started.elapsed().as_millis() as u64;
+                    info!("job.done", kind = "import", job = job.seq, code = "cancelled", ms = ms);
+                    info!(
+                        "import.done",
+                        rec = Id(&job.id),
+                        code = "cancelled",
+                        blocks = 0u64,
+                        ms = ms
+                    );
+                    job.progress.remove(ProgressLane::Import, &job.id);
+                    let sent = job
+                        .results
+                        .send(Msg::ImportCancelled { id: job.id.clone(), epoch: job.epoch })
+                        .await;
+                    let _ = sent; // dropped: the hub has ended
+                    return;
+                }
+                let owed = write::owed_for(
+                    true,
+                    true,
+                    false,
+                    target_keys.from(Service::Soniox),
+                    target_keys.is_zu_svc(),
+                    false,
+                );
+                if let write::Owed::Waits(why) = owed {
+                    info!("write.skipped", n = 1usize, why = why);
+                }
+                let refine = matches!(owed, write::Owed::Yes);
+                let ms = started.elapsed().as_millis() as u64;
+                info!("job.done", kind = "import", job = job.seq, code = "ok", ms = ms);
+                info!("import.done", rec = Id(&job.id), code = "done", blocks = ok.0, ms = ms);
+                job.jobs_done.add(1);
+                job.progress.remove(ProgressLane::Import, &job.id);
+                let sent = job
+                    .results
+                    .send(Msg::ImportSealed {
+                        id: job.id.clone(),
+                        epoch: job.epoch,
+                        refine,
+                        target: SealTarget { shelf: target_shelf, keys: target_keys },
+                    })
+                    .await;
+                let _ = sent; // dropped: the hub has ended
+                return;
+            }
+            (Ok(Err(c)), open_res) => (c, open_res),
+            (Err(_), _) if job.tree.is_cancelled() => return,
+            (Err(_), open_res) => ("panic", open_res),
+            (Ok(Ok(_)), Err(c)) => (c, Err(c)),
+        };
+
+        let _ = job.tree.blocking("tape.destroy", move || tape::destroy(&tape_dir)).await; // dropped: best-effort cleanup of failed import tape
+        if let Ok(shelf) = length_ms {
+            job.index_sync.import_failed(job.id.clone(), shelf).await;
+        }
+        let ms = started.elapsed().as_millis() as u64;
+        warn!("job.done", kind = "import", job = job.seq, code = blocks, ms = ms);
+        warn!("import.done", rec = Id(&job.id), code = blocks, blocks = 0u64, ms = ms);
+        job.jobs_failed.add(1);
+        job.progress.remove(ProgressLane::Import, &job.id);
+        let sent = job
+            .results
+            .send(Msg::ImportFailed { id: job.id.clone(), epoch: job.epoch, code: blocks })
+            .await;
+        let _ = sent; // dropped: the hub has ended
+    });
 }
 
 /// In-memory active hosted room session: the 32-byte key lives only here (`Zeroizing`) and is
@@ -373,7 +788,7 @@ pub(crate) struct Work {
     config: Arc<Config>,
     http: reqwest::Client,
     results: Tx<Msg>,
-    progress_reg: Register<Progress>,
+    progress: Arc<ProgressBook>,
     views: Arc<ViewEngine>,
     topics: Arc<Mutex<Vec<Topic>>>,
     said: Voice,
@@ -385,10 +800,15 @@ pub(crate) struct Work {
     pending_signin: Arc<Mutex<Option<PendingSignIn>>>,
     keep_hint: Arc<Mutex<Option<u32>>>,
     desk: Desk<Job>,
-    cloud_bg: Arc<Semaphore>,
+    import_bg: Arc<ImportPool>,
+    refine_bg: Arc<RefineGate>,
+    file_bg: Arc<Semaphore>,
     local_bg: Arc<Semaphore>,
     title_bg: Arc<Semaphore>,
     titling: Arc<Mutex<BTreeSet<String>>>,
+    import_cancels: ImportCancelMap,
+    refine_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    file_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
     next_seq: Arc<AtomicU64>,
     host_live: Arc<Mutex<Option<ActiveHost>>>,
     host_busy: Register<bool>,
@@ -419,11 +839,17 @@ impl Work {
         let jobs_done = stats.counter("jobs.done");
         let jobs_failed = stats.counter("jobs.failed");
         let next_seq = Arc::new(AtomicU64::new(1));
-        let cloud_bg = Arc::new(Semaphore::new(CLOUD_AT_ONCE_JOBS));
+        let progress = ProgressBook::new(progress_reg);
+        let import_bg = ImportPool::new(IMPORT_AT_ONCE_JOBS);
+        let refine_bg = RefineGate::new(REFINE_CITY_DEFAULT_JOBS);
+        let file_bg = Arc::new(Semaphore::new(FILE_AT_ONCE_JOBS));
         let local_bg = Arc::new(Semaphore::new(LOCAL_AT_ONCE_JOBS));
         let local_shelf_lock = Arc::new(Mutex::new(()));
         let title_bg = Arc::new(Semaphore::new(TITLE_AT_ONCE_JOBS));
         let titling: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let import_cancels = Arc::new(Mutex::new(BTreeMap::new()));
+        let refine_cancels = Arc::new(Mutex::new(BTreeMap::new()));
+        let file_cancels = Arc::new(Mutex::new(BTreeMap::new()));
         let identity = Arc::new(Mutex::new(Identity::starting()));
         let topics: Arc<Mutex<Vec<Topic>>> = Arc::new(Mutex::new(Vec::new()));
         let invite: Arc<Mutex<Option<Secret>>> = Arc::new(Mutex::new(None));
@@ -467,8 +893,9 @@ impl Work {
         let deliver_confirm_gen = confirm_gen;
         let deliver_keep = keep_hint.clone();
         let deliver_local_bg = local_bg.clone();
+        let deliver_refine_bg = refine_bg.clone();
         let deliver_local_lock = local_shelf_lock.clone();
-        let deliver_progress = progress_reg.clone();
+        let deliver_progress = progress.clone();
         let deliver_views = views.clone();
 
         let desk_tx_holder: Arc<Mutex<Option<Desk<Job>>>> = Arc::new(Mutex::new(None));
@@ -493,8 +920,9 @@ impl Work {
                 let confirm_gen = deliver_confirm_gen.clone();
                 let keep_hint = deliver_keep.clone();
                 let local_bg = deliver_local_bg.clone();
+                let refine_bg = deliver_refine_bg.clone();
                 let local_lock = deliver_local_lock.clone();
-                let progress_reg = deliver_progress.clone();
+                let progress = deliver_progress.clone();
                 let views = deliver_views.clone();
                 let desk_holder = deliver_desk.clone();
                 async move {
@@ -523,6 +951,7 @@ impl Work {
                             deferred_adopt,
                         }) => {
                             let snap = snapshot(&identity);
+                            sync_refine_limit(&refine_bg, &snap.keys);
                             if let Some(adopt_task) = deferred_adopt {
                                 let desk = desk_holder
                                     .lock()
@@ -538,7 +967,7 @@ impl Work {
                                         &jobs_failed,
                                         config.data.clone(),
                                         adopt_task,
-                                        progress_reg.clone(),
+                                        progress.clone(),
                                         IndexSync::new(tree.clone(), desk, views),
                                         results.clone(),
                                     );
@@ -588,6 +1017,7 @@ impl Work {
                                     &jobs_done,
                                     &jobs_failed,
                                     snap.keys.clone(),
+                                    refine_bg.clone(),
                                     token,
                                     results.clone(),
                                 );
@@ -599,6 +1029,7 @@ impl Work {
                                     &jobs_failed,
                                     ours,
                                     snap.keys.clone(),
+                                    refine_bg.clone(),
                                     results.clone(),
                                     false,
                                 );
@@ -620,6 +1051,7 @@ impl Work {
                         }
                         Ok(DeskOut::Signed { out, start_claim, recover_host, deferred_adopt }) => {
                             let snap = snapshot(&identity);
+                            sync_refine_limit(&refine_bg, &snap.keys);
                             if let Some(adopt_task) = deferred_adopt {
                                 let desk = desk_holder
                                     .lock()
@@ -635,7 +1067,7 @@ impl Work {
                                         &jobs_failed,
                                         config.data.clone(),
                                         adopt_task,
-                                        progress_reg.clone(),
+                                        progress.clone(),
                                         IndexSync::new(tree.clone(), desk, views),
                                         results.clone(),
                                     );
@@ -666,6 +1098,7 @@ impl Work {
                                     &jobs_done,
                                     &jobs_failed,
                                     snap.keys.clone(),
+                                    refine_bg.clone(),
                                     token,
                                     results.clone(),
                                 );
@@ -677,6 +1110,7 @@ impl Work {
                                     &jobs_failed,
                                     ours,
                                     snap.keys.clone(),
+                                    refine_bg.clone(),
                                     results.clone(),
                                     false,
                                 );
@@ -717,6 +1151,8 @@ impl Work {
                             let _ = results.send(Msg::RefineReady { id, from }).await; // dropped: the hub has ended
                         }
                         Ok(DeskOut::OwnKey(out)) => {
+                            let snap = snapshot(&identity);
+                            sync_refine_limit(&refine_bg, &snap.keys);
                             let _ = results.send(Msg::OwnKeyDone(Ok(out))).await; // dropped: the hub has ended
                         }
                         Ok(DeskOut::LocalShelf(local_shelf)) => {
@@ -749,7 +1185,7 @@ impl Work {
             config,
             http,
             results,
-            progress_reg,
+            progress,
             views,
             topics,
             said,
@@ -761,10 +1197,15 @@ impl Work {
             pending_signin,
             keep_hint,
             desk,
-            cloud_bg,
+            import_bg,
+            refine_bg,
+            file_bg,
             local_bg,
             title_bg,
             titling,
+            import_cancels,
+            refine_cancels,
+            file_cancels,
             next_seq,
             host_live,
             host_busy,
@@ -1061,6 +1502,7 @@ impl Work {
             &self.jobs_failed,
             ours,
             snap.keys,
+            self.refine_bg.clone(),
             self.results.clone(),
             true,
         );
@@ -1229,7 +1671,7 @@ impl Work {
             openrouter: self.config.openrouter.clone(),
             work_tree: self.tree.clone(),
             desk: self.desk.clone(),
-            progress_reg: self.progress_reg.clone(),
+            progress: self.progress.clone(),
             said: self.said.clone(),
             title_bg: self.title_bg.clone(),
             titling: self.titling.clone(),
@@ -1502,12 +1944,103 @@ impl Work {
         self.desk.offer(Job::Diagnose { spoken, shown, sound, captions }).map(|_| ())
     }
 
+    fn register_refine_cancel(&self, id: &str, epoch: u64) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let mut guard = self.refine_cancels.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, old)) = guard.insert(id.to_owned(), (epoch, cancel.clone())) {
+            old.cancel();
+        }
+        cancel
+    }
+
+    pub(crate) fn cancel_recording_jobs(&self, id: &str) {
+        if let Some((_, cancel, stop)) =
+            self.import_cancels.lock().unwrap_or_else(PoisonError::into_inner).remove(id)
+        {
+            stop.store(true, Ordering::Release);
+            cancel.cancel();
+        }
+        self.progress.remove(ProgressLane::Import, id);
+        if let Some((_, cancel)) =
+            self.refine_cancels.lock().unwrap_or_else(PoisonError::into_inner).remove(id)
+        {
+            cancel.cancel();
+        }
+        self.progress.remove(ProgressLane::Refine, id);
+        if let Some((_, cancel)) =
+            self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner).remove(id)
+        {
+            cancel.cancel();
+        }
+        self.progress.remove(ProgressLane::File, id);
+    }
+
+    /// Opens a batch of imported recording placeholders on `desk` and enqueues background file
+    /// decoding on the bounded `import_bg` pool.
+    pub(crate) fn start_imports(&self, specs: Vec<ImportSpec>) -> Result<(), &'static str> {
+        if specs.is_empty() {
+            return Ok(());
+        }
+        let snap = snapshot(&self.identity);
+        snap.shelf?;
+        let (open_tx, open_rx) = watch::channel(None);
+        let mut open_items = Vec::with_capacity(specs.len());
+        let mut cancel_entries = Vec::with_capacity(specs.len());
+        let mut jobs = Vec::with_capacity(specs.len());
+        let queued_at = tokio::time::Instant::now();
+        for spec in specs {
+            let cancel = CancellationToken::new();
+            let stop = Arc::new(AtomicBool::new(false));
+            open_items.push(ImportOpenItem {
+                id: spec.id.clone(),
+                about: spec.about,
+                cancel: cancel.clone(),
+            });
+            cancel_entries.push((spec.id.clone(), spec.epoch, cancel.clone(), stop.clone()));
+            jobs.push(ImportJob {
+                id: spec.id,
+                epoch: spec.epoch,
+                seq: self.alloc_seq(),
+                queued_at,
+                path: spec.path,
+                started_keys: snap.keys.clone(),
+                open_rx: open_rx.clone(),
+                cancel,
+                stop,
+                config: self.config.clone(),
+                tree: self.tree.clone(),
+                progress: self.progress.clone(),
+                index_sync: self.index_sync(),
+                results: self.results.clone(),
+                import_cancels: self.import_cancels.clone(),
+                jobs_done: self.jobs_done.clone(),
+                jobs_failed: self.jobs_failed.clone(),
+            });
+        }
+        self.desk.offer(Job::ImportOpenBatch { items: open_items, ready: open_tx }).map(|_| ())?;
+        {
+            let mut guard = self.import_cancels.lock().unwrap_or_else(PoisonError::into_inner);
+            for (id, epoch, cancel, stop) in cancel_entries {
+                if let Some((_, old_cancel, old_stop)) =
+                    guard.insert(id.clone(), (epoch, cancel, stop))
+                {
+                    old_stop.store(true, Ordering::Release);
+                    old_cancel.cancel();
+                }
+                self.progress.queue(ProgressLane::Import, &id);
+            }
+        }
+        self.import_bg.enqueue(jobs);
+        Ok(())
+    }
+
     /// Starts a recording task on the root tree with `Work`'s current shelf and key chain,
     /// followed by post-seal transcription on the `work` subtree.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_recording(
         &self,
         id: String,
+        refine_epoch: u64,
         about: About,
         source: crate::capture::audio::Source,
         format: &'static crate::capture::codec::Format,
@@ -1528,6 +2061,7 @@ impl Work {
         let topics = self.current_topics();
         let context = topic::assemble_context(&topics, &about.topics, &about.title);
         let index_sync = self.index_sync();
+        let cancel = self.register_refine_cancel(&id, refine_epoch);
         let rec_start = recording::Start {
             id: id.clone(),
             about,
@@ -1554,18 +2088,21 @@ impl Work {
         };
         let post = WriteCtx {
             id,
+            epoch: refine_epoch,
             started_by: shelf.by().to_owned(),
             shelf,
             keys,
             config: self.config.clone(),
             results: self.results.clone(),
-            progress_reg: self.progress_reg.clone(),
+            progress: self.progress.clone(),
             views: self.views.clone(),
             index_sync,
             said: self.said.clone(),
             work_tree: self.tree.clone(),
             root: self.root.clone(),
-            cloud_bg: self.cloud_bg.clone(),
+            refine_bg: self.refine_bg.clone(),
+            cancel,
+            refine_cancels: self.refine_cancels.clone(),
             http: self.http.clone(),
             desk: self.desk.clone(),
             title_bg: self.title_bg.clone(),
@@ -1584,29 +2121,38 @@ impl Work {
     }
 
     /// Sweeps any orphaned remote files and starts `job.write` tasks for owed drafts.
-    pub(crate) fn write_recovered(&self, ids: Vec<String>) {
+    pub(crate) fn write_recovered(&self, ids: Vec<(String, u64)>) {
         let snap = snapshot(&self.identity);
         let Ok(shelf) = snap.shelf else { return };
         let keys = snap.keys;
+        sync_refine_limit(&self.refine_bg, &keys);
         let tapes = self.config.tapes();
         let soniox = self.config.soniox.clone();
         let said = self.said.clone();
         let work_tree = self.tree.clone();
         let root = self.root.clone();
-        let cloud_bg = self.cloud_bg.clone();
+        let refine_bg = self.refine_bg.clone();
+        let refine_cancels = self.refine_cancels.clone();
         let http = self.http.clone();
         let desk = self.desk.clone();
         let title_bg = self.title_bg.clone();
         let titling = self.titling.clone();
         let config = self.config.clone();
         let results = self.results.clone();
-        let progress_reg = self.progress_reg.clone();
+        let progress = self.progress.clone();
         let views = self.views.clone();
         let index_sync = self.index_sync();
         let next_seq = self.next_seq.clone();
         let jobs_done = self.jobs_done.clone();
         let jobs_failed = self.jobs_failed.clone();
         let sweep_seq = self.alloc_seq();
+        let entries: Vec<_> = ids
+            .into_iter()
+            .map(|(id, epoch)| {
+                let cancel = self.register_refine_cancel(&id, epoch);
+                (id, epoch, cancel)
+            })
+            .collect();
         self.tree.spawn("job.sweep", async move {
             info!("job.start", kind = "sweep", job = sweep_seq, waited_ms = 0u64);
             let started = std::time::Instant::now();
@@ -1623,21 +2169,24 @@ impl Work {
                     said.say(c);
                 }
             }
-            for id in ids {
+            for (id, epoch, cancel) in entries {
                 let ctx = WriteCtx {
                     id,
+                    epoch,
                     started_by: shelf.by().to_owned(),
                     shelf: shelf.clone(),
                     keys: keys.clone(),
                     config: config.clone(),
                     results: results.clone(),
-                    progress_reg: progress_reg.clone(),
+                    progress: progress.clone(),
                     views: views.clone(),
                     index_sync: index_sync.clone(),
                     said: said.clone(),
                     work_tree: work_tree.clone(),
                     root: root.clone(),
-                    cloud_bg: cloud_bg.clone(),
+                    refine_bg: refine_bg.clone(),
+                    cancel,
+                    refine_cancels: refine_cancels.clone(),
                     http: http.clone(),
                     desk: desk.clone(),
                     title_bg: title_bg.clone(),
@@ -1655,30 +2204,78 @@ impl Work {
         });
     }
 
-    /// Starts a manual whole-recording refinement on the `work` subtree (`Command::Refine`).
-    pub(crate) fn write_manual(&self, id: String, from: RefineStatus) {
-        let snap = snapshot(&self.identity);
-        let Ok(shelf) = snap.shelf else {
-            let results = self.results.clone();
-            self.tree.spawn("job.write", async move {
-                let _ = results.send(Msg::Wrote(id)).await; // dropped: the hub has ended
-            });
-            return;
-        };
+    /// Starts transcription/refinement on `refine_bg` for an imported recording using the sealed
+    /// shelf and keys.
+    pub(crate) fn write_imported(
+        &self,
+        id: String,
+        epoch: u64,
+        shelf: Arc<Shelf>,
+        keys: Arc<Chain>,
+    ) {
+        let cancel = self.register_refine_cancel(&id, epoch);
         let ctx = WriteCtx {
             id,
+            epoch,
             started_by: shelf.by().to_owned(),
             shelf,
-            keys: snap.keys,
+            keys,
             config: self.config.clone(),
             results: self.results.clone(),
-            progress_reg: self.progress_reg.clone(),
+            progress: self.progress.clone(),
             views: self.views.clone(),
             index_sync: self.index_sync(),
             said: self.said.clone(),
             work_tree: self.tree.clone(),
             root: self.root.clone(),
-            cloud_bg: self.cloud_bg.clone(),
+            refine_bg: self.refine_bg.clone(),
+            cancel,
+            refine_cancels: self.refine_cancels.clone(),
+            http: self.http.clone(),
+            desk: self.desk.clone(),
+            title_bg: self.title_bg.clone(),
+            titling: self.titling.clone(),
+            next_seq: self.next_seq.clone(),
+            jobs_done: self.jobs_done.clone(),
+            jobs_failed: self.jobs_failed.clone(),
+            manual: false,
+            from_state: RefineStatus::Draft { why: None },
+        };
+        self.tree.spawn("job.write", async move {
+            ctx.write_job().await;
+            let sent = ctx.results.send(Msg::Wrote { id: ctx.id.clone(), epoch: ctx.epoch }).await;
+            let _ = sent; // dropped: the hub has ended
+        });
+    }
+
+    /// Starts a manual whole-recording refinement on the `work` subtree (`Command::Refine`).
+    pub(crate) fn write_manual(&self, id: String, epoch: u64, from: RefineStatus) {
+        let snap = snapshot(&self.identity);
+        let Ok(shelf) = snap.shelf else {
+            let results = self.results.clone();
+            self.tree.spawn("job.write", async move {
+                let _ = results.send(Msg::Wrote { id, epoch }).await; // dropped: the hub has ended
+            });
+            return;
+        };
+        let cancel = self.register_refine_cancel(&id, epoch);
+        let ctx = WriteCtx {
+            id,
+            epoch,
+            started_by: shelf.by().to_owned(),
+            shelf,
+            keys: snap.keys,
+            config: self.config.clone(),
+            results: self.results.clone(),
+            progress: self.progress.clone(),
+            views: self.views.clone(),
+            index_sync: self.index_sync(),
+            said: self.said.clone(),
+            work_tree: self.tree.clone(),
+            root: self.root.clone(),
+            refine_bg: self.refine_bg.clone(),
+            cancel,
+            refine_cancels: self.refine_cancels.clone(),
             http: self.http.clone(),
             desk: self.desk.clone(),
             title_bg: self.title_bg.clone(),
@@ -1691,37 +2288,66 @@ impl Work {
         };
         self.tree.spawn("job.write", async move {
             ctx.write_job().await;
-            let _ = ctx.results.send(Msg::Wrote(ctx.id.clone())).await; // dropped: the hub has ended
+            let sent = ctx.results.send(Msg::Wrote { id: ctx.id.clone(), epoch: ctx.epoch }).await;
+            let _ = sent; // dropped: the hub has ended
         });
     }
 
-    /// Files one recording to a city on the `work` subtree (`job.file`), gated on `cloud_bg`.
-    pub(crate) fn file(&self, id: String, filing: Filing) -> Result<(), &'static str> {
+    /// Files one recording to a city on the `work` subtree (`job.file`), gated on `file_bg`.
+    pub(crate) fn file(&self, id: String, epoch: u64, filing: Filing) -> Result<(), &'static str> {
         let snap = snapshot(&self.identity);
         let me = snap.ours.ok_or("sign_in.first")?.me;
         let shelf = snap.shelf?;
         let filer = Filer { http: self.http.clone(), me, shelf, tapes: self.config.tapes() };
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, old)) = guard.insert(id.clone(), (epoch, cancel.clone())) {
+                old.cancel();
+            }
+        }
+        self.progress.queue(ProgressLane::File, &id);
         let results = self.results.clone();
-        let progress_reg = self.progress_reg.clone();
+        let progress = self.progress.clone();
+        let file_cancels = self.file_cancels.clone();
         let index_sync = self.index_sync();
         let tree = self.tree.clone();
-        let cloud_bg = self.cloud_bg.clone();
+        let file_bg = self.file_bg.clone();
         let seq = self.alloc_seq();
         let jobs_done = self.jobs_done.clone();
         let jobs_failed = self.jobs_failed.clone();
         self.tree.spawn("job.file", async move {
-            set_file_progress(&progress_reg, Some(writing(&id, "filing")), None);
-            let gate =
-                FileGate { bg: &cloud_bg, seq, jobs_done: &jobs_done, jobs_failed: &jobs_failed };
+            let _guard = FileGuard {
+                id: id.clone(),
+                epoch,
+                cancels: file_cancels,
+                progress: progress.clone(),
+            };
+            let gate = FileGate {
+                bg: &file_bg,
+                cancel: &cancel,
+                seq,
+                jobs_done: &jobs_done,
+                jobs_failed: &jobs_failed,
+            };
             let file_id = id.clone();
-            let said = city::file_job(&tree, &filer, &id, filing, gate, |s| {
+            let progress_cb = progress.clone();
+            let outcome = city::file_job(&tree, &filer, &id, filing, gate, |s| {
                 let w = Writing { id: file_id.clone(), step: s.step, done: s.done, of: s.of };
-                set_file_progress(&progress_reg, Some(w), None);
+                progress_cb.set(ProgressLane::File, w);
             })
             .await;
-            index_sync.filing_updated(id.clone(), said.into()).await;
-            set_file_progress(&progress_reg, None, Some(&id));
-            let _ = results.send(Msg::Filed(id, said)).await; // dropped: the hub has ended
+            let said = match outcome {
+                Some((said, updated_filing)) => {
+                    index_sync
+                        .filing_updated(id.clone(), filer.shelf.clone(), updated_filing)
+                        .await;
+                    Some(said)
+                }
+                None => None,
+            };
+            progress.remove(ProgressLane::File, &id);
+            let _ = results.send(Msg::Filed { id, epoch, said }).await; // dropped: the hub has ended
         });
         Ok(())
     }
@@ -1737,7 +2363,7 @@ impl Work {
         let data = self.config.data.clone();
         let helper = self.config.handover_helper.clone();
         let results = self.results.clone();
-        let progress_reg = self.progress_reg.clone();
+        let progress = self.progress.clone();
         let index_sync = self.index_sync();
         let tree = self.tree.clone();
         let local_bg = self.local_bg.clone();
@@ -1752,14 +2378,14 @@ impl Work {
             let waited_ms = wait_at.elapsed().as_millis() as u64;
             info!("job.start", kind = "move", job = seq, waited_ms = waited_ms);
             let started = std::time::Instant::now();
-            let reg_cb = progress_reg.clone();
+            let progress_cb = progress.clone();
             let me_run = me.clone();
             let outcome = tree
                 .blocking("job.move", move || {
-                    let progress = |p: migrate::Progress| {
+                    let progress_step = |p: migrate::Progress| {
                         let writing =
                             Writing { id: p.id, step: p.step.into(), done: p.done, of: p.of };
-                        set_move_progress(&reg_cb, Some(writing));
+                        progress_cb.set_move(Some(writing));
                     };
                     migrate::run_report_with_helper(
                         (&old, &data),
@@ -1767,7 +2393,7 @@ impl Work {
                         &shelf,
                         &me_run,
                         now,
-                        progress,
+                        progress_step,
                     )
                 })
                 .await;
@@ -1813,7 +2439,7 @@ impl Work {
                 }
                 Err(_) => {
                     if tree.is_cancelled() {
-                        set_move_progress(&progress_reg, None);
+                        progress.set_move(None);
                         return;
                     }
                     warn!("job.done", kind = "move", job = seq, code = "panic", ms = ms);
@@ -1832,7 +2458,7 @@ impl Work {
             if moved.is_ok() {
                 index_sync.migrated(me.clone()).await;
             }
-            set_move_progress(&progress_reg, None);
+            progress.set_move(None);
             let _ = results.send(Msg::Moved(me, moved)).await; // dropped: the hub has ended
         });
         true

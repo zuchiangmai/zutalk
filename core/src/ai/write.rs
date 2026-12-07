@@ -116,12 +116,29 @@ const CAP_CHARS: usize = 240;
 const CLOSERS: [char; 10] = ['"', '\'', '”', '’', '」', '』', ')', '）', ']', '】'];
 const BATCH: usize = 40; // lines in one request to a translator
 const CONTEXT: usize = 20; // lines said before them, to understand them by
-const POLL_MS: u64 = 2_000; // how often a whole-session job is asked if it is done: as 0.8 did
+/// Initial Soniox async poll interval (first 2 polls) for fast completion on short clips.
+pub const POLL_INITIAL_MS: u64 = 1_500;
+/// Intermediate Soniox async poll interval (polls 2..6).
+pub const POLL_MID_MS: u64 = 3_000;
+/// Steady-state Soniox async poll interval (polls 6+) keeping long jobs around 12 RPM.
+pub const POLL_MAX_MS: u64 = 5_000;
 const UNCLEAR: &str = "unclear";
 const OFFLINE: End = End::Retry("offline");
 const BAD_REPLY: End = End::Retry("bad-reply");
 const OFF_FORM: End = End::Retry("off-form"); // a translator answered, not in the schema's form
 const DISK: End = End::Retry("disk");
+
+/// Progressive Soniox async poll interval (`1.5 s` -> `3 s` -> `5 s`), clamped to `remaining_ms`.
+pub fn poll_wait_ms(poll: u32, remaining_ms: u64) -> u64 {
+    let base_ms = if poll < 2 {
+        POLL_INITIAL_MS
+    } else if poll < 6 {
+        POLL_MID_MS
+    } else {
+        POLL_MAX_MS
+    };
+    base_ms.min(remaining_ms)
+}
 
 /// Whether `line`, still open, ends before `next`. Only a long silence cuts inside a word:
 /// a sentence end and the cap wait for the next place where words part.
@@ -739,15 +756,20 @@ impl<'a, K: Keys> Port<'a, K> {
         let job = self.make((dir, journal), "transcriptions", |r| r.json(&asked)).await?;
         let job = format!("transcriptions/{job}");
         let poll_started = tokio::time::Instant::now();
-        // Nobody is waiting by the second: it is asked until it is done or hits the wall budget.
+        let mut poll = 0u32;
         loop {
             match self.ask(self.to(Method::GET, &job)).await?["status"].as_str() {
                 Some("completed") => break,
                 Some("error") => return Err(End::Retry("transcription-failed")),
-                _ if poll_started.elapsed().as_millis() as u64 >= max_poll_ms => {
-                    return Err(End::Retry("transcription-timeout"));
+                _ => {
+                    let elapsed_ms = poll_started.elapsed().as_millis() as u64;
+                    if elapsed_ms >= max_poll_ms {
+                        return Err(End::Retry("transcription-timeout"));
+                    }
+                    let wait_ms = poll_wait_ms(poll, max_poll_ms.saturating_sub(elapsed_ms));
+                    poll = poll.saturating_add(1);
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
-                _ => tokio::time::sleep(Duration::from_millis(POLL_MS)).await,
             }
         }
         let transcript = self.ask(self.to(Method::GET, &format!("{job}/transcript"))).await?;
@@ -977,6 +999,7 @@ async fn transcribe_via_city(
     };
 
     let poll_started = tokio::time::Instant::now();
+    let mut poll = 0u32;
     loop {
         let poll_args = BTreeMap::from([("job".into(), zu::Value::Str(final_id.clone()))]);
         let Some(reply) = ours.call_zu_svc("job", zu::Value::Map(poll_args), backend).await? else {
@@ -997,10 +1020,13 @@ async fn transcribe_via_city(
             };
             return Ok(Some((model, parse_city_tokens(raw_tokens))));
         }
-        if poll_started.elapsed().as_millis() as u64 >= max_poll_ms {
+        let elapsed_ms = poll_started.elapsed().as_millis() as u64;
+        if elapsed_ms >= max_poll_ms {
             return Err(End::Retry("transcription-timeout"));
         }
-        tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+        let wait_ms = poll_wait_ms(poll, max_poll_ms.saturating_sub(elapsed_ms));
+        poll = poll.saturating_add(1);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
 }
 
@@ -1130,9 +1156,18 @@ async fn translate_via_city(
     Ok(Some(remaining))
 }
 
-/// Writes the recording's next take using a caller-supplied bounded `Client` and poll budget.
+/// Staged take metadata passed to the single-writer commit closure at the end of [`write_with_commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommitTake {
+    pub take: u32,
+    pub length_ms: u32,
+    pub preview: String,
+    pub at: i64,
+}
+
+/// Writes the recording's next take and commits the `RECORDING` `About` switch through `commit`.
 #[allow(clippy::too_many_arguments)]
-pub async fn write_with(
+pub(crate) async fn write_with_commit<C, Fut>(
     http: &Client,
     max_poll_ms: u64,
     tree: &Tree,
@@ -1142,7 +1177,12 @@ pub async fn write_with(
     keys: &impl Keys,
     now: impl Fn() -> i64,
     mut progress: impl FnMut(&'static str, usize, usize),
-) -> End {
+    mut commit: C,
+) -> End
+where
+    C: FnMut(CommitTake) -> Fut,
+    Fut: Future<Output = Result<(), End>>,
+{
     let attempt = async {
         let (dir, shelved) = (tape.0, |_| End::Retry("shelf"));
         let expects_translation = !plan.into.is_empty()
@@ -1252,16 +1292,46 @@ pub async fn write_with(
         let key = |n: usize| format!("{}.{take}.{n:05}", plan.id);
         let keyed: Vec<_> = said.into_iter().enumerate().map(|(n, s)| (key(n), Some(s))).collect();
         shelf.put(&plan.id, LINE, &keyed, now()).map_err(shelved)?;
-        // This record is the switch: from here on the new take is the recording's text.
-        let about = About { take, length_ms, preview, ..about.about };
-        shelf
-            .put(&plan.id, RECORDING, &[(plan.id.clone(), Some(about))], now())
-            .map_err(shelved)?;
+        commit(CommitTake { take, length_ms, preview, at: now() }).await?;
         // Nothing is owed: a journal left behind would only name a take already used.
         let _ = fs::remove_file(dir.join(Journal::FILE)); // dropped: left behind if removal fails; the take is already recorded
         Ok(())
     };
     attempt.await.err().unwrap_or(End::Done)
+}
+
+/// Writes the recording's next take using a caller-supplied bounded `Client` and poll budget.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_with(
+    http: &Client,
+    max_poll_ms: u64,
+    tree: &Tree,
+    shelf: &Shelf,
+    tape: (&Path, &[u8; 32]),
+    plan: &Plan,
+    keys: &impl Keys,
+    now: impl Fn() -> i64,
+    progress: impl FnMut(&'static str, usize, usize),
+) -> End {
+    let commit_id = plan.id.clone();
+    write_with_commit(http, max_poll_ms, tree, shelf, tape, plan, keys, &now, progress, |staged| {
+        let commit_id = commit_id.clone();
+        async move {
+            let shelved = |_| End::Retry("shelf");
+            let about =
+                shelf.about(&commit_id).map_err(shelved)?.ok_or(End::Fatal("no-recording"))?;
+            let about = About {
+                take: staged.take,
+                length_ms: staged.length_ms,
+                preview: staged.preview,
+                ..about.about
+            };
+            shelf
+                .put(&commit_id, RECORDING, &[(commit_id.clone(), Some(about))], staged.at)
+                .map_err(shelved)
+        }
+    })
+    .await
 }
 
 /// Writes the recording's next take. Whatever it returns but `Done`, nothing has changed:

@@ -134,9 +134,11 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `command.refused` | warn | `Core::send` 遇到 hub 邮箱满或已关闭，命令未能入队时发出 | `kind` `code`（`busy`） |
 | `hub.turn.slow` | warn | hub 单次消息处理超过预算 `HUB_TURN_BUDGET_US`（1000 µs）时发出 | `kind` `took_us` |
 | `notice.said` | info | 核心通过 `Voice::say` 向界面发出一条稳定提示代码时发出 | `code` |
-| `job.start` | info | `desk` 或 `Work` 的一件异步/阻塞活开始执行时发出 | `kind`（`boot`、`settings`、`sign`、`confirm_signin`、`signout`、`discard_local`、`signin`、`create`、`recover`、`quota`、`profile`、`claim`、`clip`、`rotation_saved`、`calendar`、`install`、`refresh`、`change`、`note`、`refine.prepare`、`remove`、`restore`、`term`、`topic.save`、`topic.remove`、`topic.import`、`topic.remember`、`title.pick`、`titles`、`destroy`、`export`、`export.write`、`host.make`、`host.slot`、`host.gone`、`host.recover`、`file.begin`、`file`、`own_key`、`diagnose`、`index.sync`、`sweep`、`write`、`move`） `job`（递增序号） `waited_ms` |
+| `job.start` | info | `desk` 或 `Work` 的一件异步/阻塞活开始执行时发出 | `kind`（`boot`、`settings`、`sign`、`confirm_signin`、`signout`、`discard_local`、`signin`、`create`、`recover`、`quota`、`profile`、`claim`、`clip`、`rotation_saved`、`calendar`、`install`、`refresh`、`change`、`note`、`refine.prepare`、`remove`、`restore`、`term`、`topic.save`、`topic.remove`、`topic.import`、`topic.remember`、`title.pick`、`titles`、`destroy`、`export`、`export.write`、`export.audio`、`host.make`、`host.slot`、`host.gone`、`host.recover`、`file.begin`、`file`、`import.open`、`import`、`write.commit`、`own_key`、`diagnose`、`index.sync`、`sweep`、`write`、`move`） `job`（递增序号） `waited_ms` |
 | `job.done` | info；`code != "ok"` 时 warn | `desk` 或 `Work` 的一件活结束时发出 | `kind`（同上） `job` `code`（`ok` / `stale` / `cancelled` / `panic` 或失败码） `ms` |
 | `job.again` | warn | 后台或重试任务（`write`、`file`、`create`、`claim`）遇可恢复失败，退避等待下一次重试时发出 | `kind` `why` `wait_ms` `n` |
+| `import.start` | info | 后台文件导入池开始解码一条音频文件时发出 | `rec` |
+| `import.done` | info；失败时 warn | 后台文件导入结束（封盘完成、取消或失败并清理）时发出 | `rec` `code`（`done` / `cancelled` 或失败码） `blocks` `ms` |
 | `topic.saved` | info；失败时 warn | 保存、删除、从文件提取、记词入主题或迁移旧词表到 `talk/topic` 完成时发出 | `op`（`save` / `remove` / `import` / `remember` / `migrate`） `pinned` `terms` `code` |
 | `topic.context` | info | 现场开录或整场精修起动前装配固定与选中主题上下文时发出（只记数量与字符数，不含内容） | `rec` `where`（`live` / `refine`） `topics` `terms` `pairs` `text_chars` |
 | `titles.done` | info；失败时 warn | 后台 AI 标题与话题生成完成、跳过、因录音已删放弃或失败时发出（绝不含标题或话题内容） | `rec` `code`（`ok` / `skipped` / `gone` / 失败码） `applied` `tags` `ms` |

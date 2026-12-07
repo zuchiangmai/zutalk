@@ -2,13 +2,16 @@
 //! refresh, invite claim, identity creation, and hosted room slot publishing).
 
 use super::desk::Job;
-use super::local::{set_refine_progress, set_title_progress, writing};
-use super::{Desk, IndexSync, code, now, replace_signing};
+use super::local::{ProgressBook, ProgressLane, writing};
+use super::{
+    Desk, IndexSync, REFINE_CITY_DEFAULT_JOBS, REFINE_MAX_JOBS, REFINE_OWN_JOBS, code, now,
+    replace_signing,
+};
 use crate::ai::titles::{self, TitleAction, TitleInput};
 use crate::ai::write::{self, MAX_TRANSCRIBE_WAIT_MS};
 use crate::app::core::{Config, Voice};
 use crate::app::hub::Msg;
-use crate::app::proto::{From, Progress, Writing};
+use crate::app::proto::{From, Quota, Writing};
 use crate::app::recording;
 use crate::capture::tape;
 use crate::id::identity;
@@ -21,21 +24,109 @@ use crate::out::host::{self, HOST_ARM_POLL_MS, HOST_KEEPALIVE_MS, HOST_SLOT_MS, 
 use crate::record::shelf::{About, Shelf, TitleBy};
 use crate::record::takes::{self, RefineEvent, RefineFailure, RefineStatus, refine_step};
 use crate::rt::queue::Tx;
-use crate::rt::signal::{Reading, Register};
+use crate::rt::signal::Reading;
 use crate::rt::stats::Counter;
 use crate::rt::supervise::{End, Tree, again};
 use crate::view::query::ViewEngine;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 use zutalk_log::{Id, info, warn};
 
 const WHOLE: &str = "stt-async-v6";
+
+/// Computes the target concurrent `refine_bg` slot limit from the active Soniox key source and
+/// cached server quota (`maxAsyncPerUser`, clamped to `1..=REFINE_MAX_JOBS`).
+pub fn refine_limit_for(from: From, quota: Option<&Quota>) -> usize {
+    match from {
+        From::Own => REFINE_OWN_JOBS,
+        From::Granted | From::Nowhere => quota
+            .and_then(|q| q.max_async_per_user)
+            .unwrap_or(REFINE_CITY_DEFAULT_JOBS as u32)
+            .clamp(1, REFINE_MAX_JOBS as u32) as usize,
+    }
+}
+
+struct RefineGateState {
+    in_flight: usize,
+    limit: usize,
+}
+
+/// Elastic concurrency gate for background transcription/refinement (`refine_bg`).
+pub(super) struct RefineGate {
+    state: Mutex<RefineGateState>,
+    notify: Notify,
+}
+
+impl RefineGate {
+    pub(super) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RefineGateState { in_flight: 0, limit: limit.max(1) }),
+            notify: Notify::new(),
+        })
+    }
+
+    pub(super) fn set_limit(&self, next: usize) {
+        let clamped = next.clamp(1, REFINE_MAX_JOBS);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.limit == clamped {
+                return;
+            }
+            guard.limit = clamped;
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub(super) async fn acquire(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+    ) -> Option<RefinePermit> {
+        loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.in_flight < guard.limit {
+                    guard.in_flight += 1;
+                    return Some(RefinePermit { gate: self.clone() });
+                }
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = &mut notified => {}
+            }
+        }
+    }
+}
+
+pub(super) struct RefinePermit {
+    gate: Arc<RefineGate>,
+}
+
+impl Drop for RefinePermit {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+        }
+        self.gate.notify.notify_waiters();
+    }
+}
+
+pub(super) fn sync_refine_limit(gate: &RefineGate, keys: &Chain) {
+    gate.set_limit(refine_limit_for(keys.from(Service::Soniox), keys.quota().as_ref()));
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_create_net(
@@ -100,6 +191,7 @@ pub(super) fn spawn_quota_net(
     jobs_failed: &Counter,
     ours: Ours,
     chain: Arc<Chain>,
+    refine_bg: Arc<RefineGate>,
     results: Tx<Msg>,
     notify: bool,
 ) {
@@ -118,6 +210,7 @@ pub(super) fn spawn_quota_net(
         match outcome {
             Ok((left, quota_info)) => {
                 chain.set_quota(left, quota_info.clone());
+                sync_refine_limit(&refine_bg, &chain);
                 let now_ms = now();
                 let soniox_left =
                     quota::remaining_for(&quota_info, Service::Soniox, now_ms).unwrap_or(0);
@@ -198,6 +291,7 @@ pub(super) fn spawn_claim_net(
     jobs_done: &Counter,
     jobs_failed: &Counter,
     chain: Arc<Chain>,
+    refine_bg: Arc<RefineGate>,
     token: Secret,
     results: Tx<Msg>,
 ) {
@@ -225,6 +319,7 @@ pub(super) fn spawn_claim_net(
         *invite.lock().unwrap_or_else(PoisonError::into_inner) = None;
         match done {
             Ok(()) => {
+                sync_refine_limit(&refine_bg, &chain);
                 info!("job.done", kind = "claim", job = seq, code = "ok", ms = ms);
                 jobs_done.add(1);
             }
@@ -408,7 +503,7 @@ pub(super) struct TitleTask {
     pub openrouter: String,
     pub work_tree: Tree,
     pub desk: Desk<Job>,
-    pub progress_reg: Register<Progress>,
+    pub progress: Arc<ProgressBook>,
     pub said: Voice,
     pub title_bg: Arc<Semaphore>,
     pub titling: Arc<Mutex<BTreeSet<String>>>,
@@ -420,13 +515,13 @@ pub(super) struct TitleTask {
 struct TitlingGuard {
     id: String,
     titling: Arc<Mutex<BTreeSet<String>>>,
-    progress_reg: Register<Progress>,
+    progress: Arc<ProgressBook>,
 }
 
 impl Drop for TitlingGuard {
     fn drop(&mut self) {
         self.titling.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
-        set_title_progress(&self.progress_reg, None, Some(&self.id));
+        self.progress.remove(ProgressLane::Title, &self.id);
     }
 }
 
@@ -437,12 +532,13 @@ pub(super) fn spawn_titles_task(task: TitleTask) {
             return;
         }
     }
+    task.progress.queue(ProgressLane::Title, &task.id);
     let work_tree = task.work_tree.clone();
     work_tree.spawn("job.titles", async move {
         let _guard = TitlingGuard {
             id: task.id.clone(),
             titling: task.titling.clone(),
-            progress_reg: task.progress_reg.clone(),
+            progress: task.progress.clone(),
         };
         let wait_at = tokio::time::Instant::now();
         let Ok(_permit) = task.title_bg.clone().acquire_owned().await else {
@@ -506,10 +602,9 @@ pub(super) fn spawn_titles_task(task: TitleTask) {
 
         let seq = task.next_seq.fetch_add(1, Ordering::Relaxed);
         info!("job.start", kind = "titles", job = seq, waited_ms = waited_ms);
-        set_title_progress(
-            &task.progress_reg,
-            Some(Writing { id: task.id.clone(), step: "titling".into(), done: 0, of: 1 }),
-            None,
+        task.progress.set(
+            ProgressLane::Title,
+            Writing { id: task.id.clone(), step: "titling".into(), done: 0, of: 1 },
         );
 
         let line_refs: Vec<&Line> = rec.lines.iter().map(|(_, s)| &s.line).collect();
@@ -589,18 +684,21 @@ pub(super) fn spawn_titles_task(task: TitleTask) {
 
 pub(super) struct WriteCtx {
     pub id: String,
+    pub epoch: u64,
     pub started_by: String,
     pub shelf: Arc<Shelf>,
     pub keys: Arc<Chain>,
     pub config: Arc<Config>,
     pub results: Tx<Msg>,
-    pub progress_reg: Register<Progress>,
+    pub progress: Arc<ProgressBook>,
     pub views: Arc<ViewEngine>,
     pub index_sync: IndexSync,
     pub said: Voice,
     pub work_tree: Tree,
     pub root: Tree,
-    pub cloud_bg: Arc<Semaphore>,
+    pub refine_bg: Arc<RefineGate>,
+    pub cancel: CancellationToken,
+    pub refine_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
     pub http: reqwest::Client,
     pub desk: Desk<Job>,
     pub title_bg: Arc<Semaphore>,
@@ -612,7 +710,35 @@ pub(super) struct WriteCtx {
     pub from_state: RefineStatus,
 }
 
+struct RefineGuard {
+    id: String,
+    epoch: u64,
+    cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    progress: Arc<ProgressBook>,
+    views: Arc<ViewEngine>,
+}
+
+impl Drop for RefineGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.cancels.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.get(&self.id).is_some_and(|(e, _)| *e == self.epoch) {
+                guard.remove(&self.id);
+            }
+        }
+        self.progress.remove(ProgressLane::Refine, &self.id);
+        self.views.set_active_refine(self.id.clone(), None);
+    }
+}
+
 impl WriteCtx {
+    fn clear_cancel_slot(&self) {
+        let mut guard = self.refine_cancels.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.get(&self.id).is_some_and(|(e, _)| *e == self.epoch) {
+            guard.remove(&self.id);
+        }
+    }
+
     fn spawn_auto_titles(&self) {
         if self.keys.from(Service::OpenRouter) == From::Nowhere {
             return;
@@ -626,7 +752,7 @@ impl WriteCtx {
             openrouter: self.config.openrouter.clone(),
             work_tree: self.work_tree.clone(),
             desk: self.desk.clone(),
-            progress_reg: self.progress_reg.clone(),
+            progress: self.progress.clone(),
             said: self.said.clone(),
             title_bg: self.title_bg.clone(),
             titling: self.titling.clone(),
@@ -663,6 +789,17 @@ impl WriteCtx {
         sealed: Result<Option<About>, &'static str>,
         on_write_task: bool,
     ) {
+        if self.cancel.is_cancelled() {
+            if !on_write_task {
+                let used_s = self.keys.live_sent_seconds();
+                self.keys.settle_live(used_s).await;
+            }
+            self.clear_cancel_slot();
+            let sent =
+                self.results.send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch }).await;
+            let _ = sent; // dropped: the hub has ended
+            return;
+        }
         match sealed {
             Ok(Some(about)) if about.length_ms == 0 => {
                 if !on_write_task {
@@ -718,6 +855,15 @@ impl WriteCtx {
                         .await
                         .unwrap_or(has_draft_lines);
                 }
+                if self.cancel.is_cancelled() {
+                    self.clear_cancel_slot();
+                    let sent = self
+                        .results
+                        .send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch })
+                        .await;
+                    let _ = sent; // dropped: the hub has ended
+                    return;
+                }
                 let soniox_from = self.keys.from(Service::Soniox);
                 match write::owed_for(
                     about.take == 0,
@@ -734,7 +880,11 @@ impl WriteCtx {
                             let work_tree = self.work_tree.clone();
                             work_tree.spawn("job.write", async move {
                                 self.write_job().await;
-                                let _ = self.results.send(Msg::Wrote(self.id.clone())).await; // dropped: the hub has ended
+                                let sent = self
+                                    .results
+                                    .send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch })
+                                    .await;
+                                let _ = sent; // dropped: the hub has ended
                             });
                             return;
                         }
@@ -771,27 +921,43 @@ impl WriteCtx {
                 let _ = target; // dropped: seal failed, no refinement will run
             }
         }
-        let _ = self.results.send(Msg::Wrote(self.id.clone())).await; // dropped: the hub has ended
+        self.clear_cancel_slot();
+        let _ = self.results.send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch }).await; // dropped: the hub has ended
     }
 
     pub(super) async fn write_job(&self) {
+        let _guard = RefineGuard {
+            id: self.id.clone(),
+            epoch: self.epoch,
+            cancels: self.refine_cancels.clone(),
+            progress: self.progress.clone(),
+            views: self.views.clone(),
+        };
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        sync_refine_limit(&self.refine_bg, &self.keys);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let slot: Mutex<Option<OwnedSemaphorePermit>> = Mutex::new(None);
+        let slot: Mutex<Option<RefinePermit>> = Mutex::new(None);
         let slot_ref = &slot;
         let state: Mutex<RefineStatus> = Mutex::new(self.from_state.clone());
         let state_ref = &state;
         let entered = AtomicBool::new(false);
         let entered_ref = &entered;
-        let written = again(
+        self.progress.queue(ProgressLane::Refine, &self.id);
+        let retry_fut = again(
             || async {
                 let wait_at = tokio::time::Instant::now();
-                let Ok(permit) = self.cloud_bg.clone().acquire_owned().await else {
+                let Some(permit) = self.refine_bg.acquire(&self.cancel).await else {
                     return Err(End::Done);
                 };
                 let waited_ms = wait_at.elapsed().as_millis() as u64;
                 info!("job.start", kind = "write", job = seq, waited_ms = waited_ms);
                 let started = std::time::Instant::now();
                 let outcome = async {
+                    if self.cancel.is_cancelled() {
+                        return Err(End::Done);
+                    }
                     let about = match self.shelf.about(&self.id) {
                         Ok(Some(read))
                             if (self.manual || read.about.take == 0)
@@ -817,6 +983,7 @@ impl WriteCtx {
                                 && let Ok((left, q)) = quota::fetch_with(&ours, &backend).await
                             {
                                 self.keys.set_quota(left, q);
+                                sync_refine_limit(&self.refine_bg, &self.keys);
                             }
                             if self.keys.is_zu_svc() {
                                 self.spawn_auto_titles();
@@ -838,7 +1005,7 @@ impl WriteCtx {
                         );
                         *cur = next;
                         let init = writing(&self.id, "closing");
-                        set_refine_progress(&self.progress_reg, Some(init), None);
+                        self.progress.set(ProgressLane::Refine, init);
                         self.views
                             .set_active_refine(self.id.clone(), Some(("closing".into(), 0, 0)));
                     }
@@ -876,27 +1043,40 @@ impl WriteCtx {
                     let progress = |step: &str, done: usize, of: usize| {
                         let (done, of) = (done as u32, of as u32);
                         let w = Writing { done, of, ..writing(&self.id, step) };
-                        set_refine_progress(&self.progress_reg, Some(w.clone()), None);
+                        self.progress.set(ProgressLane::Refine, w.clone());
                         self.views.set_active_refine(self.id.clone(), Some((w.step, done, of)));
                     };
+                    let commit = |staged: write::CommitTake| {
+                        let index_sync = self.index_sync.clone();
+                        let id = self.id.clone();
+                        let shelf = self.shelf.clone();
+                        async move { index_sync.commit_take(id, shelf, staged).await }
+                    };
                     let tape = (self.tape(), key);
-                    match write::write_with(
-                        &self.http,
-                        MAX_TRANSCRIBE_WAIT_MS,
-                        &self.work_tree,
-                        &self.shelf,
-                        (&tape.0, &tape.1),
-                        &plan,
-                        &*self.keys,
-                        now,
-                        progress,
-                    )
-                    .await
-                    {
+                    let write_end = tokio::select! {
+                        biased;
+                        () = self.cancel.cancelled() => End::Done,
+                        res = write::write_with_commit(
+                            &self.http,
+                            MAX_TRANSCRIBE_WAIT_MS,
+                            &self.work_tree,
+                            &self.shelf,
+                            (&tape.0, &tape.1),
+                            &plan,
+                            &*self.keys,
+                            now,
+                            progress,
+                            commit,
+                        ) => res,
+                    };
+                    if self.cancel.is_cancelled() {
+                        return Err(End::Done);
+                    }
+                    match write_end {
                         End::Done => Ok(()),
                         End::Retry(c) => {
                             let w = writing(&self.id, c);
-                            set_refine_progress(&self.progress_reg, Some(w), None);
+                            self.progress.set(ProgressLane::Refine, w);
                             self.views.set_active_refine(self.id.clone(), Some((c.into(), 0, 0)));
                             Err(End::Retry(c))
                         }
@@ -909,6 +1089,9 @@ impl WriteCtx {
                     Ok(()) => {
                         info!("job.done", kind = "write", job = seq, code = "ok", ms = ms);
                         self.jobs_done.add(1);
+                    }
+                    Err(End::Done) if self.cancel.is_cancelled() => {
+                        info!("job.done", kind = "write", job = seq, code = "cancelled", ms = ms);
                     }
                     Err(end) => {
                         let c = code(*end);
@@ -925,8 +1108,15 @@ impl WriteCtx {
                 warn!("job.again", kind = "write", why = why, wait_ms = wait_ms, n = n);
                 let _ = slot_ref.lock().unwrap_or_else(PoisonError::into_inner).take(); // dropped: release gate before sleeping
             },
-        )
-        .await;
+        );
+        let written = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(End::Done),
+            res = retry_fut => res,
+        };
+        if self.cancel.is_cancelled() {
+            return;
+        }
         match written {
             Ok(()) if entered.load(Ordering::Acquire) => {
                 let new_take =
@@ -945,12 +1135,9 @@ impl WriteCtx {
                     );
                     *cur = next;
                 }
-                self.index_sync.refined(self.id.clone(), self.shelf.by().to_owned()).await;
                 self.spawn_auto_titles();
             }
-            Ok(()) => {
-                self.views.set_active_refine(self.id.clone(), None);
-            }
+            Ok(()) => {}
             Err(end) => {
                 let raw = code(end);
                 let failed_at = now();
@@ -984,12 +1171,9 @@ impl WriteCtx {
                         )
                         .await;
                     self.spawn_auto_titles();
-                } else {
-                    self.views.set_active_refine(self.id.clone(), None);
                 }
                 self.said.say(mapped);
             }
         }
-        set_refine_progress(&self.progress_reg, None, Some(&self.id));
     }
 }

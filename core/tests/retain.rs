@@ -206,7 +206,7 @@ async fn once_the_record_is_written_audio_kept_only_until_then_goes() {
     app.send(Command::Setup { setup });
     let file = data.join("Planning.wav");
     wav(&file, 1_500);
-    app.send(Command::Import { path: file.to_string_lossy().into() });
+    app.send(Command::Import { paths: vec![file.to_string_lossy().into()] });
     // Once its tape is sealed the audio stays until it is written; then it goes, and the
     // transcript is the text.
     let gone = |rows: &[LibraryRow]| {
@@ -240,14 +240,14 @@ fn owed_local_draft(data: &Path, id: &str, started: i64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn transcripts_are_written_one_at_a_time() {
+async fn transcripts_run_in_parallel_within_slot_bound() {
     use serde_json::json;
-    use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zutalk_core::app::work::REFINE_OWN_JOBS;
 
     let _store = STORE.lock().await;
     hub::nobody();
@@ -263,14 +263,11 @@ async fn transcripts_are_written_one_at_a_time() {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let next_file = Arc::new(AtomicUsize::new(0));
-    let started_at: Arc<Mutex<BTreeMap<String, Instant>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let spans: Arc<Mutex<Vec<(Instant, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
 
     {
         let active = active.clone();
         let peak = peak.clone();
         let next_file = next_file.clone();
-        let started_at = started_at.clone();
         Mock::given(method("POST"))
             .and(path("/v1/files"))
             .respond_with(move |_req: &Request| {
@@ -278,7 +275,6 @@ async fn transcripts_are_written_one_at_a_time() {
                 peak.fetch_max(now_active, Ordering::SeqCst);
                 let n = next_file.fetch_add(1, Ordering::SeqCst) + 1;
                 let file_id = format!("file-{n}");
-                started_at.lock().unwrap().insert(file_id.clone(), Instant::now());
                 ResponseTemplate::new(201)
                     .set_body_json(json!({ "id": file_id }))
                     .set_delay(Duration::from_millis(200))
@@ -317,15 +313,9 @@ async fn transcripts_are_written_one_at_a_time() {
     }
     {
         let active = active.clone();
-        let started_at = started_at.clone();
-        let spans = spans.clone();
         Mock::given(method("DELETE"))
             .and(path_regex("^/v1/files/"))
-            .respond_with(move |req: &Request| {
-                let id = req.url.path().trim_start_matches("/v1/files/").to_string();
-                if let Some(t0) = started_at.lock().unwrap().remove(&id) {
-                    spans.lock().unwrap().push((t0, Instant::now()));
-                }
+            .respond_with(move |_req: &Request| {
                 active.fetch_sub(1, Ordering::SeqCst);
                 ResponseTemplate::new(204)
             })
@@ -345,36 +335,22 @@ async fn transcripts_are_written_one_at_a_time() {
     app.wait_library(|rows| ids.iter().all(|id| rows.iter().any(|r| r.id == *id && !r.draft)))
         .await;
 
-    assert_eq!(peak.load(Ordering::SeqCst), 1, "writes must never overlap");
-    let spans = spans.lock().unwrap().clone();
-    assert_eq!(spans.len(), 3, "expected 3 upload spans, got {spans:?}");
-    for pair in spans.windows(2) {
-        assert!(pair[1].0 >= pair[0].1, "spans overlapped: {pair:?}");
-    }
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        (2..=REFINE_OWN_JOBS).contains(&observed_peak),
+        "expected concurrent refine writes within 2..={REFINE_OWN_JOBS}, got {observed_peak}"
+    );
 
-    let write_events: Vec<_> = app
+    let starts: Vec<_> =
+        app.seen.of("job.start").into_iter().filter(|l| l.text("kind") == Some("write")).collect();
+    let dones: Vec<_> = app
         .seen
-        .all()
+        .of("job.done")
         .into_iter()
-        .filter(|l| matches!(l.code, "job.start" | "job.done") && l.text("kind") == Some("write"))
+        .filter(|l| l.text("kind") == Some("write") && l.text("code") == Some("ok"))
         .collect();
-    assert_eq!(write_events.len(), 6, "expected 3 start/done pairs, got {write_events:?}");
-    for pair in write_events.chunks_exact(2) {
-        assert_eq!(pair[0].code, "job.start", "{write_events:?}");
-        assert_eq!(pair[1].code, "job.done", "{write_events:?}");
-        assert_eq!(pair[1].text("code"), Some("ok"), "{write_events:?}");
-        assert_eq!(pair[0].u64("job"), pair[1].u64("job"), "{write_events:?}");
-    }
-    assert!(
-        write_events[2].u64("waited_ms").unwrap_or(0) > 0,
-        "2nd write should have waited for the 1st: {:?}",
-        write_events[2]
-    );
-    assert!(
-        write_events[4].u64("waited_ms").unwrap_or(0) > 0,
-        "3rd write should have waited for the 2nd: {:?}",
-        write_events[4]
-    );
+    assert_eq!(starts.len(), 3, "expected 3 write starts, got {starts:?}");
+    assert_eq!(dones.len(), 3, "expected 3 write ok dones, got {dones:?}");
     assert_eq!(app.seen.refused(), 0);
 }
 
@@ -513,17 +489,15 @@ async fn one_that_waits_to_try_again_does_not_hold_up_the_next() {
         .unwrap_or_else(|| {
             panic!("expected job.again(write, n=1, wait_ms={AGAIN_MS}) in {events:?}")
         });
-    let second_start = events
+    let ok_done = events
         .iter()
-        .enumerate()
-        .find(|(i, l)| *i > again_idx && l.code == "job.start")
-        .map(|(i, _)| i)
-        .unwrap_or_else(|| panic!("expected second job.start after job.again in {events:?}"));
-    assert!(done_busy < again_idx && again_idx < second_start, "{events:?}");
+        .position(|l| l.code == "job.done" && l.text("code") == Some("ok"))
+        .unwrap_or_else(|| panic!("expected job.done(write, ok) in {events:?}"));
+    assert!(done_busy < again_idx, "{events:?}");
     assert!(
-        events[second_start].u64("waited_ms").unwrap_or(AGAIN_MS) < AGAIN_MS / 2,
-        "second write must not wait AGAIN_MS: {:?}",
-        events[second_start]
+        events[ok_done].u64("ms").unwrap_or(AGAIN_MS) < AGAIN_MS / 2,
+        "second write must finish without waiting AGAIN_MS: {:?}",
+        events[ok_done]
     );
     assert_eq!(app.seen.refused(), 0);
 }
