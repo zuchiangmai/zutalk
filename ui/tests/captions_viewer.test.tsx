@@ -28,6 +28,7 @@ import {
   sizeScale,
   updateActiveStyle,
 } from '../src/captions/style';
+import { LiveCaptions } from '../src/pages/LiveCaptions';
 import { CaptionScenesView } from '../src/pages/CaptionScenesPanel';
 import { ViewerView } from '../src/viewer/ViewerPage';
 import { installDomMocks } from './dom';
@@ -214,10 +215,9 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     fireEvent.click(zhBtn);
     expect(onSetup).not.toHaveBeenCalled();
 
-    // Adding English updates BOTH spoken and shown (Plan B).
     fireEvent.click(screen.getByRole('button', { name: 'English' }));
     expect(onSetup).toHaveBeenCalledWith(
-      expect.objectContaining({ spoken: ['zh', 'en'], shown: ['zh', 'en'] }),
+      expect.objectContaining({ spoken: ['zh'], shown: ['zh', 'en'] }),
     );
 
     // Switching to Band scene updates caption.scene -> 'Band'.
@@ -276,11 +276,25 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
       expect.objectContaining({
         caption: expect.objectContaining({
           scenes: expect.objectContaining({
-            band: expect.objectContaining({ fullscreen: true }),
+            band: expect.objectContaining({ fullscreen: true, click_through: false }),
           }),
         }),
       }),
     );
+
+    rerender(
+      <CaptionScenesView
+        setup={{
+          ...bandSetup,
+          caption: { ...structuredClone(DEFAULT_CAPTION_PREFS), scene: 'Stage' },
+        }}
+        languages={['zh', 'en', 'th']}
+        captionsOpen={true}
+        onSetup={onSetup}
+        onToggleWindow={onToggleWindow}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Lock (click-through)' })).toBeNull();
   });
 
   it('CaptionsWindow_supports_recording_controls_font_pin_more_menu_shortcuts_and_zero_queries', () => {
@@ -351,6 +365,8 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     expect(sent).toContainEqual({ do: 'Pause' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(sent).not.toContainEqual({ do: 'Stop' });
+    fireEvent.click(screen.getByRole('button', { name: 'Stop?' }));
     expect(sent).toContainEqual({ do: 'Stop' });
 
     // Pin toggle updates always_on_top on active scene.
@@ -417,6 +433,8 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
           scene: 'Band',
           scenes: expect.objectContaining({
             band: expect.objectContaining({
+              top: true,
+              fullscreen: false,
               click_through: false,
               geometry: null,
             }),
@@ -523,7 +541,11 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     });
     expect(root.getAttribute('data-quiet')).toBe('true');
 
-    // New frame wakes immediately.
+    fireEvent.mouseEnter(root);
+    expect(root.getAttribute('data-quiet')).toBe('false');
+    fireEvent.mouseLeave(root);
+    expect(root.getAttribute('data-quiet')).toBe('true');
+
     const frame2: Frame = {
       t_audio: 15_000,
       columns: [
@@ -559,9 +581,13 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     // Waiting state before host starts speaking.
     expect(screen.getAllByText('Waiting to start').length).toBeGreaterThan(0);
 
-    // Live state with multiple languages -> switching to English focuses single mobile column.
     rerender(<ViewerView live={columns} endCode={null} status="live" theme="dark" />);
     expect(screen.getByText('Live captions')).toBeTruthy();
+    expect(container.querySelector('.viewer-focus')).toBeTruthy();
+    expect(screen.getByText('city in memory')).toBeTruthy();
+    expect(screen.queryByText('记忆里的城')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'All' }));
     expect(container.querySelectorAll('.cap-col')).toHaveLength(3);
 
     fireEvent.click(screen.getByRole('button', { name: 'English' }));
@@ -569,7 +595,10 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     expect(screen.getByText('city in memory')).toBeTruthy();
     expect(screen.queryByText('记忆里的城')).toBeNull();
 
-    // Ended state (`gone`): clears live text immediately and shows ended lock screen.
+    rerender(<ViewerView live={columns} endCode="room.gone" status="ended" theme="dark" />);
+    expect(screen.getByText('Captions ended')).toBeTruthy();
+    expect(screen.getByText('city in memory')).toBeTruthy();
+
     rerender(<ViewerView live={[]} endCode="room.gone" status="ended" theme="dark" />);
     expect(screen.queryByText('city in memory')).toBeNull();
     const endedStatus = screen.getByRole('status');
@@ -674,7 +703,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     expect(thCol.querySelectorAll('wbr').length).toBeGreaterThan(2);
     expect(thCol.textContent).not.toContain('\u200b');
     expect(arCol.getAttribute('dir')).toBe('rtl');
-    expect(arCol.querySelector('.cap-tail')!.getAttribute('dir')).toBe('auto');
+    expect(arCol.querySelector('.cap-tail')!.getAttribute('dir')).toBe('rtl');
 
     const manyLangs = [
       'en', 'fr', 'es', 'de', 'zh', 'ja', 'ko', 'th', 'vi', 'id', 'ar', 'ru', 'hi', 'he',
@@ -694,5 +723,200 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     fireEvent.change(searchInput, { target: { value: 'viet' } });
     fireEvent.click(screen.getByRole('menuitem', { name: 'Tiếng Việt' }));
     expect(onSetup).toHaveBeenCalled();
+  });
+
+  it('LiveCaptions keeps line 2 intact when rollAudienceColumn rolls and stops idle rAF loop', () => {
+    restoreDom();
+    restoreDom = installDomMocks({ reducedMotion: false });
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    let nowMs = 1_000;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 0;
+
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      const id = ++nextRafId;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id);
+    };
+    const stepFrame = (deltaMs: number) => {
+      nowMs += deltaMs;
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(nowMs);
+    };
+
+    try {
+      const makeSeries = (count: number) => {
+        const words = Array.from({ length: count }, (_, i) => `w${i + 1}`);
+        const text = words.join(' ');
+        const units: number[] = [];
+        let offset = 0;
+        for (let i = 0; i < words.length; i++) {
+          offset += words[i].length + (i > 0 ? 1 : 0);
+          units.push(offset);
+        }
+        return { speaker: '1', text, units };
+      };
+
+      const col28: Column = {
+        language: 'en',
+        rate: 10,
+        lines: [],
+        tail: makeSeries(28),
+        health: { is: 'Live' },
+      };
+
+      const { container, rerender } = render(
+        <LiveCaptions columns={[col28]} layout="Audience" />,
+      );
+      expect(rafQueue.size).toBe(1);
+
+      act(() => {
+        stepFrame(2_000);
+      });
+      const shownBeforeRoll = container.querySelector('.cap-tail')!.textContent!;
+      expect(shownBeforeRoll).toContain('w15');
+      expect(shownBeforeRoll).toContain('w26');
+
+      const col29: Column = {
+        ...col28,
+        tail: makeSeries(29),
+      };
+      rerender(<LiveCaptions columns={[col29]} layout="Audience" />);
+
+      const shownImmediatelyAfterRoll = container.querySelector('.cap-tail')!.textContent!;
+      expect(shownImmediatelyAfterRoll).toContain('w15');
+      expect(shownImmediatelyAfterRoll).toContain('w26');
+
+      for (let i = 0; i < 40 && rafQueue.size > 0; i++) {
+        act(() => {
+          stepFrame(250);
+        });
+      }
+      expect(container.querySelector('.cap-tail')!.textContent).toContain('w29');
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+    }
+  });
+
+  it('LiveCaptions renders rtl for Latin-prefixed Arabic and shows speaker pills for multi-speaker dialogue', () => {
+    const cols: Column[] = [
+      {
+        language: 'ar',
+        rate: 0,
+        lines: [{ speaker: '1', text: 'AI مرحبا بكم', units: [] }],
+        tail: { speaker: '2', text: 'ZuTalk أهلا وسهلا', units: [] },
+        health: { is: 'Live' },
+      },
+    ];
+    const { container } = render(<LiveCaptions columns={cols} layout="Reading" />);
+    expect(container.querySelector('.cap-old')!.getAttribute('dir')).toBe('rtl');
+    expect(container.querySelector('.cap-tail')!.getAttribute('dir')).toBe('rtl');
+    expect(screen.getByText('Speaker 1')).toBeTruthy();
+    expect(screen.getByText('Speaker 2')).toBeTruthy();
+  });
+
+  it('CaptionsWindow shows truthful idle text, flips Conversation, resets Stop after 3s, and ViewerView supports wakeLock, zoom, theme, and reconnect', async () => {
+    vi.useFakeTimers();
+    const onStop = vi.fn();
+    const { container, rerender, unmount } = render(
+      <CaptionsWindowView
+        frame={null}
+        session={null}
+        mode="Conversation"
+        prefs={structuredClone(DEFAULT_CAPTION_PREFS)}
+        outbound={false}
+        onToggleMode={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onStop={onStop}
+      />,
+    );
+    expect(screen.getAllByText('Nothing is being recorded').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('Listening for speech…')).toBeNull();
+
+    rerender(
+      <CaptionsWindowView
+        frame={{ t_audio: 1_000, columns: makeColumns(false).slice(0, 2) }}
+        session={makeSession(false)}
+        mode="Conversation"
+        prefs={structuredClone(DEFAULT_CAPTION_PREFS)}
+        outbound={false}
+        onToggleMode={vi.fn()}
+        onClose={vi.fn()}
+        onReconnect={vi.fn()}
+        onStop={onStop}
+      />,
+    );
+    expect(container.querySelector('[data-window="captions"]')!.getAttribute('data-mode')).toBe('Conversation');
+    expect(container.querySelectorAll('.cap-col').length).toBe(2);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(screen.getByRole('button', { name: 'Stop?' })).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+    expect(onStop).not.toHaveBeenCalled();
+    unmount();
+
+    const releaseSpy = vi.fn().mockResolvedValue(undefined);
+    const requestSpy = vi.fn().mockResolvedValue({ release: releaseSpy });
+    const origWakeLock = (navigator as { wakeLock?: unknown }).wakeLock;
+    const origLang = Object.getOwnPropertyDescriptor(navigator, 'language');
+    const origLangs = Object.getOwnPropertyDescriptor(navigator, 'languages');
+    Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request: requestSpy } });
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'zh-CN' });
+    Object.defineProperty(navigator, 'languages', { configurable: true, value: ['zh-CN', 'en-US'] });
+
+    const onReconnect = vi.fn();
+    try {
+      const cols = makeColumns(false);
+      const { container: vContainer, rerender: vRerender } = render(
+        <ViewerView
+          live={cols}
+          endCode={null}
+          status="live"
+          disconnected={true}
+          theme="dark"
+          onReconnect={onReconnect}
+        />,
+      );
+      expect(requestSpy).toHaveBeenCalledWith('screen');
+      expect(vContainer.querySelector('.viewer-focus')).toBeTruthy();
+      expect(screen.getByText('记忆里的城')).toBeTruthy();
+      expect(screen.queryByText('city in memory')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Larger caption text' }));
+      expect(vContainer.querySelector('.viewer-shell')!.getAttribute('style')).toContain('35px');
+      fireEvent.click(screen.getByRole('button', { name: 'Smaller caption text' }));
+      expect(vContainer.querySelector('.viewer-shell')!.getAttribute('style')).toContain('32px');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+      expect(vContainer.querySelector('.viewer-shell')!.getAttribute('data-theme')).toBe('light');
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      vRerender(<ViewerView live={[]} endCode="room.gone" status="ended" theme="dark" />);
+      expect(releaseSpy).toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: origWakeLock });
+      if (origLang) Object.defineProperty(navigator, 'language', origLang);
+      if (origLangs) Object.defineProperty(navigator, 'languages', origLangs);
+      localStorage.removeItem('zutalk.viewer.fontPx');
+      localStorage.removeItem('zutalk.viewer.theme');
+    }
   });
 });

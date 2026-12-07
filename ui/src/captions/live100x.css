@@ -1,0 +1,424 @@
+.cap-tail,
+.viewer-tail,
+.cap-win .caps .cap-tail,
+.cap-win[data-scene="Band"] .caps .cap-tail {
+  text-wrap: wrap;
+}
+
+.cap-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cap-speaker {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--ink2);
+  font: 600 11px/1.3 var(--f-ui);
+  letter-spacing: 0.02em;
+}
+
+.cap-win .cap-speaker {
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(244, 247, 245, 0.86);
+}
+
+.cap-win.light .cap-speaker {
+  background: rgba(0, 0, 0, 0.08);
+  color: rgba(10, 10, 10, 0.72);
+}
+
+.home-key-guard {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  width: 100%;
+  max-width: 520px;
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  color: var(--ink);
+  font: 500 14px/1.35 var(--f-ui);
+}
+
+.home-key-guard-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.home-key-guard-btn {
+  min-height: 44px;
+  height: 44px;
+  padding: 0 18px;
+}
+
+.live-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.live-stage .caps {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.live-stage .caps.live-stacked {
+  flex: 0 0 auto;
+  grid-auto-flow: row;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 4px 0 0;
+  align-items: stretch;
+}
+
+.live-stage .caps.live-stacked .cap-col {
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+}
+
+.live-stage .caps .cap-tail {
+  min-height: 1.5em;
+  font-size: calc(var(--live-font-px, 26px) * var(--cap-scale, 1));
+}
+
+.live-stage .caps .cap-old {
+  font-size: calc(var(--live-font-px, 26px) * 0.82 * var(--cap-scale, 1));
+}
+
+.live-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 28px 20px;
+}
+
+.live-scroll-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: auto;
+  width: 100%;
+}
+
+.live-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.live-paired-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+}
+
+.live-paired-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 12px/1.2 var(--f-ui);
+  color: var(--ink3);
+}
+
+.live-paired-said {
+  --cap-scale: 1;
+  --cap-lh-old: 1.48;
+  margin: 0;
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(var(--live-font-px, 26px) * 0.84 * var(--cap-scale, 1));
+  line-height: var(--cap-lh-old, 1.48);
+  color: var(--ink2);
+  overflow-wrap: break-word;
+}
+
+.live-paired-tr {
+  --cap-scale: 1;
+  --cap-lh: 1.44;
+  margin: 0;
+  font-family: var(--f-cap, var(--f-read));
+  font-size: calc(var(--live-font-px, 26px) * var(--cap-scale, 1));
+  line-height: var(--cap-lh, 1.44);
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: break-word;
+}
+
+.live-paired-tr-lang {
+  display: inline-block;
+  margin-inline-end: 8px;
+  font: 600 11px/1 var(--f-ui);
+  letter-spacing: 0.04em;
+  color: var(--ink3);
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.live-health-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 28px 0;
+}
+
+.live-health-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-font-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.live-font-btn {
+  min-width: 40px;
+  min-height: 40px;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--raise);
+  color: var(--ink);
+  font: 700 14px/1 var(--f-ui);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.live-font-btn:hover:not(:disabled) {
+  background: var(--soft);
+}
+
+.live-font-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.live-font-readout {
+  min-width: 38px;
+  text-align: center;
+  font: 600 12px/1 var(--f-num);
+  color: var(--ink2);
+}
+
+.live-follow-btn {
+  position: absolute;
+  right: 24px;
+  bottom: 18px;
+  z-index: 15;
+  min-height: 44px;
+  height: 44px;
+  padding: 0 18px;
+  box-shadow: var(--shadow);
+}
+
+.live-audio-only {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 26px 24px;
+  max-width: 460px;
+  text-align: center;
+  border-radius: 16px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+}
+
+.live-audio-only-text {
+  margin: 0;
+  font: 600 18px/1.45 var(--f-ui);
+  color: var(--ink);
+}
+
+.live-audio-only-btn {
+  min-height: 44px;
+  height: 44px;
+  padding: 0 20px;
+}
+
+.cap-win:hover,
+.cap-win.chrome-on {
+  opacity: 1 !important;
+}
+
+.cap-win .cap-more-menu {
+  max-height: calc(100vh - 54px);
+  overflow-y: auto;
+}
+
+.cap-win .cap-btn {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 9px;
+}
+
+.cap-win .cap-stop-btn {
+  margin-inline-start: 10px;
+}
+
+.cap-win .cap-btn.danger-armed,
+.cap-win.light .cap-btn.danger-armed {
+  background: var(--danger);
+  color: #fff;
+}
+
+.cap-win[data-mode="Conversation"] .caps.Conversation .cap-col:first-child:not(:only-child) {
+  transform: rotate(180deg);
+}
+
+.viewer-shell .viewer-focus {
+  -webkit-mask-image: none;
+  mask-image: none;
+  padding: 8px 20px 40px;
+}
+
+.viewer-shell .viewer-focus .viewer-tail {
+  font-size: calc(var(--viewer-font-px, 32px) * var(--cap-scale, 1));
+}
+
+.viewer-shell .viewer-focus .viewer-old {
+  font-size: calc(var(--viewer-font-px, 32px) * 0.68 * var(--cap-scale, 1));
+}
+
+.viewer-shell .caps .cap-tail {
+  font-size: calc(var(--viewer-font-px, 32px) * 0.82 * var(--cap-scale, 1));
+}
+
+.viewer-shell .caps .cap-old {
+  font-size: calc(var(--viewer-font-px, 32px) * 0.62 * var(--cap-scale, 1));
+}
+
+.viewer-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.viewer-ctrl-btn {
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--raise);
+  color: var(--ink);
+  font: 700 15px/1 var(--f-ui);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.viewer-ctrl-btn:hover:not(:disabled) {
+  background: var(--soft);
+}
+
+.viewer-ctrl-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.viewer-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 20px 10px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  color: var(--ink);
+}
+
+.viewer-banner.ended {
+  background: var(--sunk);
+  border-color: var(--line2);
+}
+
+.viewer-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.viewer-reconnect-btn {
+  min-height: 44px;
+  height: 44px;
+}
+
+:is(.live-paired-said, .live-paired-tr):lang(zh) {
+  --cap-scale: 0.96;
+  --cap-lh: 1.46;
+  --cap-lh-old: 1.5;
+  --f-cap: 'LXGW WenKai', 'LXGW WenKai TC', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', serif;
+  line-break: strict;
+}
+
+:is(.live-paired-said, .live-paired-tr):lang(ja) {
+  --cap-scale: 0.95;
+  --cap-lh: 1.48;
+  --cap-lh-old: 1.52;
+  --f-cap: 'Hiragino Sans', 'Hiragino Mincho ProN', 'Yu Gothic UI', 'Noto Sans JP', sans-serif;
+  line-break: strict;
+}
+
+:is(.live-paired-said, .live-paired-tr):lang(ko) {
+  --cap-scale: 0.96;
+  --cap-lh: 1.48;
+  --cap-lh-old: 1.52;
+  --f-cap: 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif;
+  word-break: keep-all;
+}
+
+:is(.live-paired-said, .live-paired-tr):lang(th) {
+  --cap-scale: 1.16;
+  --cap-lh: 1.66;
+  --cap-lh-old: 1.68;
+  --f-cap: 'Sukhumvit Set', 'Thonburi', 'Leelawadee UI', 'Noto Sans Thai', sans-serif;
+  padding-block: 0.05em;
+}
+
+:is(.live-paired-said, .live-paired-tr):is(:lang(ar), :lang(fa), :lang(ur), :lang(he)) {
+  --cap-scale: 1.15;
+  --cap-lh: 1.68;
+  --cap-lh-old: 1.72;
+}

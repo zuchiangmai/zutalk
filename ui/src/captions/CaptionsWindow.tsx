@@ -32,6 +32,7 @@ import { Icon } from '../ds/icons';
 import { Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { sessionStatusView } from '../ds/stateView';
 import { LiveCaptions } from '../pages/LiveCaptions';
+import './live100x.css';
 import {
   activeStyle,
   CAPTION_AUTO_HIDE_TICK_MS,
@@ -40,6 +41,7 @@ import {
   CAPTION_FONT_STEP_PX,
   CAPTION_OPACITY_MAX_PCT,
   CAPTION_OPACITY_MIN_PCT,
+  CAPTION_STOP_CONFIRM_MS,
   clampFontPx,
   computeAdaptiveColumns,
   effectiveBgAlpha,
@@ -155,6 +157,8 @@ export function CaptionsWindowView({
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [markedFlash, setMarkedFlash] = useState(false);
+  const [stopArmed, setStopArmed] = useState(false);
+  const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [following, setFollowing] = useState(true);
 
   const [lastFrameAtMs, setLastFrameAtMs] = useState<number | null>(() =>
@@ -225,6 +229,22 @@ export function CaptionsWindowView({
     }
   }, []);
 
+  useEffect(() => {
+    if (!session) {
+      setStopArmed(false);
+      if (stopTimerRef.current) {
+        clearTimeout(stopTimerRef.current);
+        stopTimerRef.current = null;
+      }
+    }
+    return () => {
+      if (stopTimerRef.current) {
+        clearTimeout(stopTimerRef.current);
+        stopTimerRef.current = null;
+      }
+    };
+  }, [session]);
+
   const toggleBanner = useCallback(() => {
     setMenuOpen(false);
     if (!onSelectScene) return;
@@ -233,7 +253,8 @@ export function CaptionsWindowView({
       return;
     }
     onSelectScene('Band');
-  }, [onSelectScene, scene]);
+    onPatchStyle?.({ top: true, fullscreen: false });
+  }, [onPatchStyle, onSelectScene, scene]);
 
   const restoreWindow = useCallback(() => {
     setMenuOpen(false);
@@ -284,7 +305,8 @@ export function CaptionsWindowView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isPresentation, menuOpen, onClose, restoreWindow, toggleBanner, toggleFilled]);
 
-  const quiet = isCaptionQuiet(lastFrameAtMs, nowMs, style.auto_hide);
+  const chromeVisible = hovering || focused || menuOpen;
+  const quiet = !chromeVisible && isCaptionQuiet(lastFrameAtMs, nowMs, style.auto_hide);
   const columns = frame?.columns ?? [];
   const langCount = Math.max(columns.length, 1);
 
@@ -356,20 +378,38 @@ export function CaptionsWindowView({
     onStartDrag?.();
   };
 
+  const handleStopClick = () => {
+    if (!onStop) return;
+    if (stopArmed) {
+      if (stopTimerRef.current) {
+        clearTimeout(stopTimerRef.current);
+        stopTimerRef.current = null;
+      }
+      setStopArmed(false);
+      onStop();
+      return;
+    }
+    setStopArmed(true);
+    if (stopTimerRef.current) clearTimeout(stopTimerRef.current);
+    stopTimerRef.current = setTimeout(() => {
+      stopTimerRef.current = null;
+      setStopArmed(false);
+    }, CAPTION_STOP_CONFIRM_MS);
+  };
+
   const sView = session ? sessionStatusView(session.status) : null;
   const isPaused = session?.status.is === 'Paused';
   const statusText = sView
     ? sView.detailCode
       ? `${t(sView.labelKey)} · ${word('code', sView.detailCode)}`
       : t(sView.labelKey)
-    : t('listening');
+    : t('code.recording.none');
   const statusDotTone = !session
     ? 'idle'
     : degradedLangs.length > 0 || isPaused || session.status.is === 'Behind' || session.status.is === 'AudioOnly'
       ? 'warn'
       : 'live';
 
-  const chromeVisible = hovering || focused || menuOpen;
   const winClasses = [
     'zt',
     'cap-win',
@@ -511,10 +551,19 @@ export function CaptionsWindowView({
                 </button>
                 <button
                   type="button"
-                  className="cap-btn danger"
-                  aria-label={t('stop')}
-                  title={t('stop')}
-                  onClick={onStop}
+                  className={`cap-btn danger cap-stop-btn${stopArmed ? ' danger-armed' : ''}`}
+                  aria-label={stopArmed ? t('confirm', t('stop')) : t('stop')}
+                  title={stopArmed ? t('confirm', t('stop')) : t('stop')}
+                  onClick={handleStopClick}
+                  onBlur={() => {
+                    if (stopArmed) {
+                      if (stopTimerRef.current) {
+                        clearTimeout(stopTimerRef.current);
+                        stopTimerRef.current = null;
+                      }
+                      setStopArmed(false);
+                    }
+                  }}
                 >
                   <Icon name="stop" size="s" />
                 </button>
@@ -628,6 +677,7 @@ export function CaptionsWindowView({
           columns={trimmedColumns}
           layout={mode}
           keepLines={maxLines}
+          emptyText={session ? t('listening') : t('code.recording.none')}
           onReconnect={onReconnect}
         />
       </div>
@@ -649,6 +699,9 @@ export function CaptionsWindow() {
   useSource(resolvedThemeSource);
   useSource(langSource);
 
+  const latestSetupRef = useRef(state?.setup ?? null);
+  latestSetupRef.current = state?.setup ?? null;
+
   const mode: Mode = state?.setup.mode ?? 'Audience';
   const prefs = state?.setup.caption;
   const host = state?.host;
@@ -658,17 +711,21 @@ export function CaptionsWindow() {
       (host?.is === 'Live' && host.outbound),
   );
 
+  const sendSetup = (nextSetup: NonNullable<typeof state>['setup']) => {
+    latestSetupRef.current = nextSetup;
+    void send({ do: 'Setup', setup: nextSetup });
+  };
+
   const handleSelectMode = (nextMode: Mode) => {
-    if (!state) return;
-    void send({
-      do: 'Setup',
-      setup: { ...state.setup, mode: nextMode },
-    });
+    const cur = latestSetupRef.current;
+    if (!cur) return;
+    sendSetup({ ...cur, mode: nextMode });
   };
 
   const handleSelectScene = (nextScene: CaptionScene, bannerRect?: WindowRect) => {
-    if (!state) return;
-    let nextCaption: CaptionPrefs = { ...state.setup.caption, scene: nextScene };
+    const cur = latestSetupRef.current;
+    if (!cur) return;
+    let nextCaption: CaptionPrefs = { ...cur.caption, scene: nextScene };
     if (nextScene === 'SelfView') {
       nextCaption = {
         ...nextCaption,
@@ -687,9 +744,10 @@ export function CaptionsWindow() {
           ...nextCaption.scenes,
           band: {
             ...nextCaption.scenes.band,
+            top: true,
             click_through: false,
             fullscreen: false,
-            ...(bannerRect ? { geometry: bannerRect } : {}),
+            geometry: bannerRect ?? null,
           },
         },
       };
@@ -707,20 +765,20 @@ export function CaptionsWindow() {
         },
       };
     }
-    void send({
-      do: 'Setup',
-      setup: { ...state.setup, caption: nextCaption },
-    });
+    sendSetup({ ...cur, caption: nextCaption });
   };
 
   const handlePatchStyle = (patch: Partial<SceneStyle>) => {
-    if (!state) return;
-    void send({
-      do: 'Setup',
-      setup: {
-        ...state.setup,
-        caption: updateActiveStyle(state.setup.caption, patch),
-      },
+    const cur = latestSetupRef.current;
+    if (!cur) return;
+    const prevStyle = activeStyle(cur.caption);
+    const changed = (Object.keys(patch) as (keyof SceneStyle)[]).some(
+      (k) => prevStyle[k] !== patch[k],
+    );
+    if (!changed) return;
+    sendSetup({
+      ...cur,
+      caption: updateActiveStyle(cur.caption, patch),
     });
   };
 

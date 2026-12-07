@@ -6,11 +6,12 @@ import {
   detectScriptLang,
   isRtlLang,
   revealCadence,
-  rollAudienceColumn,
+  rollAudienceColumnMeta,
   upTo,
   wordBreakChunks,
 } from '../bus/reveal';
 import { langName, t, word } from '../bus/words';
+import '../captions/live100x.css';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
 import { healthView } from '../ds/stateView';
@@ -25,10 +26,18 @@ export const KEEP_LINES_BY_LAYOUT = {
 export type CaptionLayout = keyof typeof KEEP_LINES_BY_LAYOUT;
 
 type RevealMark = {
+  rawTail: Caption;
   tail: Caption;
+  rolledUnits: number;
   from: number;
   at: number;
   rate: number;
+};
+
+type ColumnPair = {
+  rawCol: Column;
+  col: Column;
+  rolledUnits: number;
 };
 
 function revealPos(mark: RevealMark, now: number): number {
@@ -55,11 +64,21 @@ function renderChunkedText(chunks: readonly string[]) {
   );
 }
 
+function collectMultiSpeakers(lines: readonly Caption[], tail: Caption | null): boolean {
+  const speakers = new Set<string>();
+  for (const line of lines) {
+    if (line.speaker) speakers.add(line.speaker);
+  }
+  if (tail?.speaker) speakers.add(tail.speaker);
+  return speakers.size > 1;
+}
+
 export type LiveCaptionsProps = {
   columns: readonly Column[];
   layout: CaptionLayout;
   keepLines?: number;
-  variant?: 'columns' | 'focus';
+  variant?: 'columns' | 'focus' | 'stacked';
+  emptyText?: string;
   onReconnect?: () => void;
 };
 
@@ -69,47 +88,100 @@ export function LiveCaptions({
   layout,
   keepLines,
   variant = 'columns',
+  emptyText,
   onReconnect,
 }: LiveCaptionsProps) {
   const reduced = prefersReducedMotion();
   const lastMarksRef = useRef<Map<string, RevealMark>>(new Map());
   const [now, setNow] = useState<number>(() => performance.now());
 
-  const effectiveColumns = useMemo(
-    () => (layout === 'Audience' ? columns.map((col) => rollAudienceColumn(col)) : columns),
+  const pairedColumns = useMemo<ColumnPair[]>(
+    () =>
+      columns.map((rawCol) => {
+        if (layout === 'Audience') {
+          const rolled = rollAudienceColumnMeta(rawCol);
+          return { rawCol, col: rolled.column, rolledUnits: rolled.rolledUnits };
+        }
+        return { rawCol, col: rawCol, rolledUnits: 0 };
+      }),
     [columns, layout],
+  );
+
+  const effectiveColumns = useMemo(
+    () => pairedColumns.map((pair) => pair.col),
+    [pairedColumns],
   );
 
   const marks = useMemo(() => {
     const at = performance.now();
     const next = new Map<string, RevealMark>();
-    for (const col of effectiveColumns) {
-      if (!col.tail) continue;
+    for (const { rawCol, col, rolledUnits } of pairedColumns) {
+      if (!col.tail || !rawCol.tail) continue;
       const prev = lastMarksRef.current.get(col.language);
-      const pos = prev ? revealPos(prev, at) : 0;
-      const from = prev
-        ? carry(prev.tail.text.slice(0, upTo(prev.tail.units, pos)), pos, col.tail)
+      const tailPos = prev ? revealPos(prev, at) : 0;
+      const rawPos = prev ? prev.rolledUnits + tailPos : 0;
+      const rawFrom = prev
+        ? Math.max(
+            0,
+            carry(
+              prev.rawTail.text.slice(0, upTo(prev.rawTail.units, rawPos)),
+              rawPos,
+              rawCol.tail,
+            ) - rolledUnits,
+          )
         : 0;
-      next.set(col.language, { tail: col.tail, from, at, rate: col.rate });
+      const tailFrom =
+        prev && prev.rolledUnits === rolledUnits
+          ? carry(
+              prev.tail.text.slice(0, upTo(prev.tail.units, tailPos)),
+              tailPos,
+              col.tail,
+            )
+          : 0;
+      const from = Math.min(col.tail.units.length, Math.max(rawFrom, tailFrom));
+      next.set(col.language, {
+        rawTail: rawCol.tail,
+        tail: col.tail,
+        rolledUnits,
+        from,
+        at,
+        rate: col.rate,
+      });
     }
     lastMarksRef.current = next;
     return next;
-  }, [effectiveColumns]);
-
-  const hasAnimatedTail = effectiveColumns.some(
-    (c) => c.tail && c.tail.units.length > 0 && c.rate > 0,
-  );
+  }, [pairedColumns]);
 
   useEffect(() => {
-    if (reduced || !hasAnimatedTail || typeof globalThis.requestAnimationFrame !== 'function') return;
+    if (reduced || typeof globalThis.requestAnimationFrame !== 'function') return;
+    const anyPending = (tNow: number): boolean => {
+      for (const mark of marks.values()) {
+        if (
+          mark.rate > 0 &&
+          mark.tail.units.length > 0 &&
+          revealPos(mark, tNow) < mark.tail.units.length
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!anyPending(performance.now())) return;
     let id = 0;
-    const tick = (at: number) => {
-      setNow(at);
-      id = globalThis.requestAnimationFrame(tick);
+    const tick = (rafTs: number) => {
+      const frameNow = Math.max(rafTs, performance.now());
+      setNow(frameNow);
+      if (anyPending(frameNow)) {
+        id = globalThis.requestAnimationFrame(tick);
+      } else {
+        id = 0;
+      }
     };
     id = globalThis.requestAnimationFrame(tick);
-    return () => globalThis.cancelAnimationFrame(id);
-  }, [reduced, hasAnimatedTail]);
+    return () => {
+      if (id) globalThis.cancelAnimationFrame(id);
+    };
+  }, [reduced, marks]);
 
   const tailSliceEnd = (col: Column): number => {
     if (!col.tail) return 0;
@@ -121,8 +193,8 @@ export function LiveCaptions({
 
   if (effectiveColumns.length === 0) {
     return (
-      <section className={`caps ${layout}`}>
-        <p className="k">{t('listening')}</p>
+      <section className={`caps ${layout}${variant === 'stacked' ? ' live-stacked' : ''}`}>
+        <p className="k">{emptyText ?? t('listening')}</p>
       </section>
     );
   }
@@ -131,43 +203,70 @@ export function LiveCaptions({
 
   if (variant === 'focus') {
     const col = effectiveColumns[0];
+    const visibleLines = keep > 0 ? col.lines.slice(-keep) : [];
+    const showSpeakers = collectMultiSpeakers(visibleLines, col.tail);
     const tailLang = col.tail ? detectScriptLang(col.tail.text, col.language) : col.language;
     const tailChunks = col.tail
       ? wordBreakChunks(col.tail.text, tailLang, col.tail.units, tailSliceEnd(col))
       : [];
+    const lastLineSpeaker = visibleLines.at(-1)?.speaker ?? '';
+    const showTailSpeaker =
+      showSpeakers &&
+      Boolean(col.tail?.speaker) &&
+      (visibleLines.length === 0 || col.tail?.speaker !== lastLineSpeaker);
     return (
       <section
         className="viewer-focus"
         lang={col.language}
         dir={isRtlLang(col.language) ? 'rtl' : undefined}
       >
-        {(keep > 0 ? col.lines.slice(-keep) : []).map((line, idx) => {
+        {visibleLines.map((line, idx) => {
           const lineLang = detectScriptLang(line.text, col.language);
+          const prevSpeaker = idx > 0 ? visibleLines[idx - 1].speaker : '';
+          const showLineSpeaker = showSpeakers && Boolean(line.speaker) && line.speaker !== prevSpeaker;
           return (
-            <p key={idx} className="viewer-old" lang={lineLang} dir="auto">
-              {renderChunkedText(wordBreakChunks(line.text, lineLang))}
-            </p>
+            <div key={idx} className="cap-item">
+              {showLineSpeaker && <span className="cap-speaker">{t('speaker', line.speaker)}</span>}
+              <p className="viewer-old" lang={lineLang} dir={isRtlLang(lineLang) ? 'rtl' : 'auto'}>
+                {renderChunkedText(wordBreakChunks(line.text, lineLang))}
+              </p>
+            </div>
           );
         })}
-        <p className="viewer-tail" lang={tailLang} dir="auto">
-          {renderChunkedText(tailChunks)}
-          {col.tail && <span className="caret" aria-hidden="true" />}
-        </p>
+        <div className="cap-item">
+          {showTailSpeaker && col.tail && (
+            <span className="cap-speaker">{t('speaker', col.tail.speaker)}</span>
+          )}
+          <p className="viewer-tail" lang={tailLang} dir={isRtlLang(tailLang) ? 'rtl' : 'auto'}>
+            {renderChunkedText(tailChunks)}
+            {col.tail && <span className="caret" aria-hidden="true" />}
+          </p>
+        </div>
       </section>
     );
   }
 
   return (
-    <section className={`caps ${layout}`}>
+    <section className={`caps ${layout}${variant === 'stacked' ? ' live-stacked' : ''}`}>
       {effectiveColumns.map((col) => {
         const health = healthView(col.health);
         const showBadge = col.health.is !== 'Live';
         const reason = health.whyCode ? word('code', health.whyCode) : '';
         const rtl = isRtlLang(col.language);
+        const visibleLines = keep > 0 ? col.lines.slice(-keep) : [];
+        if (variant === 'stacked' && visibleLines.length === 0 && !col.tail && !showBadge) {
+          return null;
+        }
+        const showSpeakers = collectMultiSpeakers(visibleLines, col.tail);
         const tailLang = col.tail ? detectScriptLang(col.tail.text, col.language) : col.language;
         const tailChunks = col.tail
           ? wordBreakChunks(col.tail.text, tailLang, col.tail.units, tailSliceEnd(col))
           : [];
+        const lastLineSpeaker = visibleLines.at(-1)?.speaker ?? '';
+        const showTailSpeaker =
+          showSpeakers &&
+          Boolean(col.tail?.speaker) &&
+          (visibleLines.length === 0 || col.tail?.speaker !== lastLineSpeaker);
         return (
           <div
             key={col.language}
@@ -192,25 +291,38 @@ export function LiveCaptions({
               )}
             </div>
 
-            {(keep > 0 ? col.lines.slice(-keep) : []).map((line, i) => {
+            {visibleLines.map((line, i) => {
               const lineLang = detectScriptLang(line.text, col.language);
+              const prevSpeaker = i > 0 ? visibleLines[i - 1].speaker : '';
+              const showLineSpeaker = showSpeakers && Boolean(line.speaker) && line.speaker !== prevSpeaker;
               return (
-                <p
-                  key={`${col.language}:${i}:${line.text}`}
-                  className="cap-old"
-                  lang={lineLang}
-                  dir="auto"
-                >
-                  {renderChunkedText(wordBreakChunks(line.text, lineLang))}
-                </p>
+                <div key={`${col.language}:${i}:${line.text}`} className="cap-item">
+                  {showLineSpeaker && <span className="cap-speaker">{t('speaker', line.speaker)}</span>}
+                  <p
+                    className="cap-old"
+                    lang={lineLang}
+                    dir={isRtlLang(lineLang) ? 'rtl' : 'auto'}
+                  >
+                    {renderChunkedText(wordBreakChunks(line.text, lineLang))}
+                  </p>
+                </div>
               );
             })}
 
             {col.tail && (
-              <p className="cap-tail" lang={tailLang} dir="auto">
-                {renderChunkedText(tailChunks)}
-                <span className="caret" aria-hidden="true" />
-              </p>
+              <div className="cap-item">
+                {showTailSpeaker && (
+                  <span className="cap-speaker">{t('speaker', col.tail.speaker)}</span>
+                )}
+                <p
+                  className="cap-tail"
+                  lang={tailLang}
+                  dir={isRtlLang(tailLang) ? 'rtl' : 'auto'}
+                >
+                  {renderChunkedText(tailChunks)}
+                  <span className="caret" aria-hidden="true" />
+                </p>
+              </div>
             )}
           </div>
         );

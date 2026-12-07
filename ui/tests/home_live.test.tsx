@@ -9,16 +9,22 @@ import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import type { Status } from '$proto/Status';
 import { EMPTY } from '../dev/mock';
-import { resetChannel } from '../src/bus/channel';
+import { resetChannel, startBus, type Bus } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
 import { HomeView } from '../src/pages/HomePage';
 import { LiveCaptions } from '../src/pages/LiveCaptions';
 import {
   LEVEL_BARS_COUNT,
   levelBarHeights,
+  LIVE_FONT_DEFAULT_PX,
+  LIVE_FONT_STORAGE_KEY,
+  LivePage,
   LiveView,
   resolveLiveAnchor,
 } from '../src/pages/LivePage';
+import type { Query } from '$proto/Query';
+import type { QueryReply } from '$proto/QueryReply';
+import type { Said } from '$proto/Said';
 import { installDomMocks } from './dom';
 
 let restoreDom: () => void = () => {};
@@ -88,17 +94,23 @@ describe('HomeView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start recording' }));
     expect(onStart).toHaveBeenCalledTimes(1);
 
-    // Add a language via unified picker (syncs both spoken and shown)
-    fireEvent.click(screen.getByRole('button', { name: 'Add to Language' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Captions' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'ไทย' }));
     expect(onSetup).toHaveBeenCalledWith(
-      expect.objectContaining({ spoken: ['zh', 'en', 'th'], shown: ['zh', 'en', 'th'] }),
+      expect.objectContaining({ spoken: ['zh', 'en'], shown: ['zh', 'en', 'th'] }),
     );
 
-    // Remove a language (syncs both spoken and shown)
     onSetup.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Remove English' }));
-    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ spoken: ['zh'], shown: ['zh'] }));
+    const removeEnglishBtns = screen.getAllByRole('button', { name: 'Remove English' });
+    fireEvent.click(removeEnglishBtns[1]);
+    expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ spoken: ['zh', 'en'], shown: ['zh'] }));
+
+    onSetup.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Spoken languages' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '日本語' }));
+    expect(onSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ spoken: ['zh', 'en', 'ja'], shown: ['zh', 'en'] }),
+    );
 
     onSetup.mockClear();
     const audioTrigger = screen.getByRole('button', { name: 'Audio input' });
@@ -129,6 +141,99 @@ describe('HomeView', () => {
     expect(screen.getByText('41 / 175')).toBeTruthy();
     expect(screen.getByText('Board call')).toBeTruthy();
     expect(screen.getByText('Its audio from ZuTalk 0.8 does not open')).toBeTruthy();
+  });
+
+  it('splits spoken Auto from single shown caption language and shows clickable No-Key guard', () => {
+    const onSetup = vi.fn<(setup: Setup) => void>();
+    const onSignIn = vi.fn();
+    const onOpenQuota = vi.fn();
+    const autoChineseState: State = {
+      ...baseState,
+      me: null,
+      keys: [
+        ['soniox', 'Nowhere'],
+        ['openrouter', 'Nowhere'],
+      ],
+      setup: {
+        ...baseState.setup,
+        spoken: [],
+        shown: ['zh'],
+      },
+    };
+
+    const { rerender } = render(
+      <HomeView
+        state={autoChineseState}
+        session={null}
+        progress={progress}
+        onStart={vi.fn()}
+        onSetup={onSetup}
+        onImport={vi.fn()}
+        onGoLive={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenQuota={onOpenQuota}
+        onSignIn={onSignIn}
+      />,
+    );
+
+    expect(screen.getByText('Auto')).toBeTruthy();
+    const lastShown = screen.getByRole('button', { name: '中文' }) as HTMLButtonElement;
+    expect(lastShown.disabled).toBe(true);
+    fireEvent.click(lastShown);
+    expect(onSetup).not.toHaveBeenCalled();
+
+    expect(screen.getByText('No key for live text')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <HomeView
+        state={{
+          ...autoChineseState,
+          me: 'did:zu:host',
+          keys: [
+            ['soniox', 'Granted'],
+            ['openrouter', 'Granted'],
+          ],
+          left: 0,
+        }}
+        session={null}
+        progress={progress}
+        onStart={vi.fn()}
+        onSetup={onSetup}
+        onImport={vi.fn()}
+        onGoLive={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenQuota={onOpenQuota}
+        onSignIn={onSignIn}
+      />,
+    );
+    expect(screen.getByText('No key for live text')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(onOpenQuota).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <HomeView
+        state={{
+          ...autoChineseState,
+          me: 'did:zu:host',
+          keys: [
+            ['soniox', 'Own'],
+            ['openrouter', 'Own'],
+          ],
+        }}
+        session={null}
+        progress={progress}
+        onStart={vi.fn()}
+        onSetup={onSetup}
+        onImport={vi.fn()}
+        onGoLive={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenQuota={onOpenQuota}
+        onSignIn={onSignIn}
+      />,
+    );
+    expect(screen.queryByText('No key for live text')).toBeNull();
   });
 
   it('keeps the unified audio input menu visible with muted warning in System mode and preserves pinned mic in Both mode', () => {
@@ -394,5 +499,167 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     // Clicking Stop passes session.id.
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
     expect(onStop).toHaveBeenCalledWith('live-rec-1');
+  });
+
+  it('supports A-/A+ font zoom, paired stacked scrollback beyond 6 lines, follow-live floating button, and AudioOnly action', async () => {
+    localStorage.removeItem(LIVE_FONT_STORAGE_KEY);
+    const lines: [string, Said][] = Array.from({ length: 12 }, (_, i) => [
+      `k${i}`,
+      {
+        t0: i * 3_000,
+        t1: i * 3_000 + 2_500,
+        speaker: String(1 + (i % 2)),
+        language: 'en',
+        text: `Line number ${i} spoken`,
+        translations: { zh: `第 ${i} 句译文` },
+        via: { text: 'stt', zh: 'stt' },
+        incomplete: false,
+      },
+    ]);
+
+    const onSignIn = vi.fn();
+    const { container, rerender } = render(
+      <LiveView
+        session={makeSession({ is: 'AudioOnly', why: 'captions.no_key' })}
+        frame={null}
+        level={{ rms: 0, peak: 0 }}
+        notes={[]}
+        elapsedMs={5_000}
+        captionsOpen={false}
+        host={{ is: 'Idle' }}
+        update={null}
+        transcriptLines={[]}
+        shownLangs={['zh']}
+        signedIn={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onStop={vi.fn()}
+        onReconnect={vi.fn()}
+        onToggleCaptions={vi.fn()}
+        onAddNote={vi.fn()}
+        onRemoveNote={vi.fn()}
+        onUpdate={vi.fn()}
+        onSignIn={onSignIn}
+      />,
+    );
+
+    expect(screen.getByText('No key for live text')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <LiveView
+        session={makeSession({ is: 'Recording' })}
+        frame={makeFrame(36_000, 'Current live tail')}
+        level={{ rms: 0.4, peak: 0.6 }}
+        notes={[]}
+        elapsedMs={36_000}
+        captionsOpen={false}
+        host={{ is: 'Idle' }}
+        update={null}
+        transcriptLines={lines}
+        shownLangs={['zh']}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onStop={vi.fn()}
+        onReconnect={vi.fn()}
+        onToggleCaptions={vi.fn()}
+        onAddNote={vi.fn()}
+        onRemoveNote={vi.fn()}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Line number 0 spoken')).toBeTruthy();
+    expect(screen.getByText('第 0 句译文')).toBeTruthy();
+    expect(screen.getByText('Line number 11 spoken')).toBeTruthy();
+    expect(screen.getByText('第 11 句译文')).toBeTruthy();
+
+    const stage = container.querySelector('.live-stage')!;
+    expect(stage.getAttribute('style')).toContain(`${LIVE_FONT_DEFAULT_PX}px`);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Larger caption text' }));
+    expect(stage.getAttribute('style')).toContain('29px');
+    expect(localStorage.getItem(LIVE_FONT_STORAGE_KEY)).toBe('29');
+
+    fireEvent.keyDown(window, { key: '=', ctrlKey: true });
+    expect(stage.getAttribute('style')).toContain('32px');
+    fireEvent.keyDown(window, { key: '-', ctrlKey: true });
+    expect(stage.getAttribute('style')).toContain('29px');
+
+    const scroller = container.querySelector('.live-scroll') as HTMLDivElement;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(scroller, 'scrollTop', { configurable: true, writable: true, value: 200 });
+    fireEvent.scroll(scroller);
+
+    const followBtn = screen.getByRole('button', { name: 'Jump to latest' });
+    expect(followBtn).toBeTruthy();
+    fireEvent.click(followBtn);
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Side by side' }));
+    expect(container.querySelector('.caps.Reading')).toBeTruthy();
+    localStorage.removeItem(LIVE_FONT_STORAGE_KEY);
+  });
+
+  it('LivePage queries Transcript take 0 so live scrollback persists across chunks', async () => {
+    const chunk0Lines: [string, Said][] = Array.from({ length: 10 }, (_, i) => [
+      `c0-${i}`,
+      {
+        t0: i * 2_000,
+        t1: i * 2_000 + 1_500,
+        speaker: '1',
+        language: 'en',
+        text: `Archived live sentence ${i}`,
+        translations: { zh: `直播归档句 ${i}` },
+        via: { text: 'stt', zh: 'stt' },
+        incomplete: false,
+      },
+    ]);
+    const asked: Query[] = [];
+    const bus: Bus = {
+      async send() {},
+      async query(q: Query): Promise<QueryReply> {
+        asked.push(q);
+        if (q.view === 'Transcript') {
+          return {
+            version: 1,
+            value: {
+              view: 'Transcript',
+              data: {
+                id: q.id,
+                take: 0,
+                chunk: 0,
+                total_lines: 10,
+                total_chunks: 1,
+                lines: chunk0Lines,
+              },
+            },
+          };
+        }
+        return { version: 1, value: { view: 'Recording', data: null } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: { ...EMPTY, setup: { ...EMPTY.setup, shown: ['zh'] } } });
+        on({
+          kind: 'Signal',
+          is: {
+            seq: 1,
+            signal: { of: 'Session', is: makeSession({ is: 'Recording' }) },
+          },
+        });
+        return () => {};
+      },
+    };
+    const stop = startBus(bus);
+    try {
+      render(<LivePage />);
+      expect(await screen.findByText('直播归档句 0')).toBeTruthy();
+      expect(screen.getByText('直播归档句 9')).toBeTruthy();
+      expect(asked.some((q) => q.view === 'Transcript' && q.take === 0 && q.chunk === 0)).toBe(true);
+    } finally {
+      stop();
+    }
   });
 });

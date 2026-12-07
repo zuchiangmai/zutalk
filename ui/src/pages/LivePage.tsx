@@ -1,25 +1,35 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import type { Column } from '$proto/Column';
 import type { Frame } from '$proto/Frame';
 import type { HostState } from '$proto/HostState';
 import type { Level } from '$proto/Level';
 import type { Note } from '$proto/Note';
+import type { Query } from '$proto/Query';
+import type { Said } from '$proto/Said';
 import type { Session } from '$proto/Session';
+import type { TranscriptChunk } from '$proto/TranscriptChunk';
 import {
   clock,
+  detectScriptLang,
   frameSource,
   go,
+  isRtlLang,
+  langName,
   levelSource,
+  openIdentitySheet,
   say,
   send,
   sessionSource,
   stateSource,
   t,
+  useQueries,
   useQuery,
   useSource,
   word,
 } from '../bus';
+import '../captions/live100x.css';
 import { Icon } from '../ds/icons';
-import { Button, Pill } from '../ds/primitives';
+import { Button, Pill, Seg, type SegOption } from '../ds/primitives';
 import { QrCode } from '../ds/QrCode';
 import { sessionStatusView } from '../ds/stateView';
 import { TopBar } from '../shell/TopBar';
@@ -32,10 +42,17 @@ export const CLOCK_TICK_MS = 250;
 /** Number of vertical bars in the floating capsule audio level meter (P3.md §3.4, zt.css). */
 export const LEVEL_BARS_COUNT = 5;
 
-/** Minimum resting scaleY for a meter bar when silent or paused. */
-const LEVEL_BAR_MIN_SCALE = 0.2;
+/** Minimum, maximum, step, and default font size (px) for LivePage subtitle zoom. */
+export const LIVE_FONT_MIN_PX = 18;
+export const LIVE_FONT_MAX_PX = 44;
+export const LIVE_FONT_STEP_PX = 3;
+export const LIVE_FONT_DEFAULT_PX = 26;
+export const LIVE_FONT_STORAGE_KEY = 'zutalk.live.fontPx';
 
-/** Symmetric shape weights emphasizing center bars while staying responsive to rms & peak. */
+/** Scroll distance (px) from the bottom edge beyond which live auto-scroll pauses for reading history. */
+export const LIVE_SCROLL_DETACH_PX = 60;
+
+const LEVEL_BAR_MIN_SCALE = 0.2;
 const LEVEL_BAR_WEIGHTS = [0.55, 0.82, 1.0, 0.85, 0.6] as const;
 
 /** Maps live audio Level (rms/peak) to 5 normalized bar scales in [0.2, 1.0]; pauses at rest. */
@@ -45,7 +62,8 @@ export function levelBarHeights(level: Level, paused: boolean): number[] {
   }
   const energy = Math.max(0, Math.min(1, level.rms * 0.7 + level.peak * 0.3));
   return LEVEL_BAR_WEIGHTS.map((weight) => {
-    const scaled = LEVEL_BAR_MIN_SCALE + (1 - LEVEL_BAR_MIN_SCALE) * Math.min(1, energy * weight * 1.25);
+    const scaled =
+      LEVEL_BAR_MIN_SCALE + (1 - LEVEL_BAR_MIN_SCALE) * Math.min(1, energy * weight * 1.25);
     return Number(scaled.toFixed(3));
   });
 }
@@ -63,10 +81,65 @@ export function resolveLiveAnchor(frame: Frame | null, elapsedMs: number): LiveA
   return { at_ms, quote };
 }
 
+function clampLiveFontPx(px: number): number {
+  return Math.round(Math.min(LIVE_FONT_MAX_PX, Math.max(LIVE_FONT_MIN_PX, px)));
+}
+
+function readLiveFontPx(): number {
+  try {
+    const raw = globalThis.localStorage?.getItem(LIVE_FONT_STORAGE_KEY);
+    const parsed = raw ? Number(raw) : NaN;
+    return Number.isFinite(parsed) ? clampLiveFontPx(parsed) : LIVE_FONT_DEFAULT_PX;
+  } catch {
+    return LIVE_FONT_DEFAULT_PX;
+  }
+}
+
+function writeLiveFontPx(px: number): void {
+  try {
+    globalThis.localStorage?.setItem(LIVE_FONT_STORAGE_KEY, String(px));
+  } catch {
+  }
+}
+
+function asTranscriptChunk(data: unknown): TranscriptChunk | null {
+  if (!data || typeof data !== 'object') return null;
+  const candidate = data as Partial<TranscriptChunk>;
+  if (!Array.isArray(candidate.lines) || typeof candidate.total_chunks !== 'number') return null;
+  return candidate as TranscriptChunk;
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!target || !(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+type ArrangeMode = 'stacked' | 'side';
+
+function collectRecentSaidTexts(lines: readonly [string, Said][]): Set<string> {
+  const texts = new Set<string>();
+  const slice = lines.slice(-16);
+  for (const [, said] of slice) {
+    const main = said.text.trim();
+    if (main) texts.add(main);
+    for (const tr of Object.values(said.translations)) {
+      const cleaned = tr?.trim();
+      if (cleaned) texts.add(cleaned);
+    }
+  }
+  return texts;
+}
+
+function collectFrameLineTexts(columns: readonly Column[]): Set<string> {
+  const texts = new Set<string>();
+  for (const col of columns) {
+    for (const line of col.lines) {
+      const cleaned = line.text.trim();
+      if (cleaned) texts.add(cleaned);
+    }
+  }
+  return texts;
 }
 
 export type LiveViewProps = {
@@ -78,6 +151,10 @@ export type LiveViewProps = {
   captionsOpen: boolean;
   host: HostState;
   update: string | null;
+  transcriptLines?: readonly [string, Said][];
+  shownLangs?: readonly string[];
+  signedIn?: boolean;
+  hasMoreHistory?: boolean;
   initialNotesOpen?: boolean;
   onPause: () => void;
   onResume: () => void;
@@ -90,9 +167,12 @@ export type LiveViewProps = {
   onStopOutbound?: () => void;
   onCopyHostLink?: (link: string) => void;
   onOpenCaptionSettings?: () => void;
+  onLoadMoreHistory?: () => void;
+  onSignIn?: () => void;
+  onOpenSettings?: () => void;
 };
 
-/** Pure props Live recording view with multi-column captions, real Level meter, M hotkey, and LiveNotes rail. */
+/** Pure props Live recording view with paired bilingual scrollback, A-/A+ zoom, M hotkey, and LiveNotes rail. */
 export function LiveView({
   session,
   frame,
@@ -102,6 +182,10 @@ export function LiveView({
   captionsOpen,
   host,
   update,
+  transcriptLines = [],
+  shownLangs,
+  signedIn = false,
+  hasMoreHistory = false,
   initialNotesOpen = false,
   onPause,
   onResume,
@@ -114,11 +198,18 @@ export function LiveView({
   onStopOutbound,
   onCopyHostLink,
   onOpenCaptionSettings,
+  onLoadMoreHistory,
+  onSignIn,
+  onOpenSettings,
 }: LiveViewProps) {
   const [notesOpen, setNotesOpen] = useState(initialNotesOpen);
   const [draft, setDraft] = useState('');
   const [lockedAnchor, setLockedAnchor] = useState<LiveAnchor | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
+  const [arrange, setArrange] = useState<ArrangeMode>('stacked');
+  const [fontPx, setFontPx] = useState<number>(readLiveFontPx);
+  const [following, setFollowing] = useState(true);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const hostLink = host.is === 'Live' && host.outbound ? host.link : null;
 
@@ -130,9 +221,34 @@ export function LiveView({
     : t(statusView.labelKey);
   const bars = levelBarHeights(level, paused);
 
-  // Press M anywhere outside inputs to drop a bare timestamped mark (DECISIONS.md #2).
+  const updateFontPx = (nextPx: number) => {
+    const clamped = clampLiveFontPx(nextPx);
+    setFontPx(clamped);
+    writeLiveFontPx(clamped);
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          setFontPx((prev) => {
+            const next = clampLiveFontPx(prev + LIVE_FONT_STEP_PX);
+            writeLiveFontPx(next);
+            return next;
+          });
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          setFontPx((prev) => {
+            const next = clampLiveFontPx(prev - LIVE_FONT_STEP_PX);
+            writeLiveFontPx(next);
+            return next;
+          });
+          return;
+        }
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key.toLowerCase() !== 'm') return;
       if (isEditableTarget(e.target)) return;
@@ -144,8 +260,88 @@ export function LiveView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [frame, elapsedMs, onAddNote]);
 
+  const columns = frame?.columns ?? [];
+  const hasAnyCaptions =
+    transcriptLines.length > 0 ||
+    columns.some((col) => col.lines.length > 0 || Boolean(col.tail?.text));
+
+  const recentTranscriptTexts = useMemo(
+    () => collectRecentSaidTexts(transcriptLines),
+    [transcriptLines],
+  );
+  const frameLineTexts = useMemo(() => collectFrameLineTexts(columns), [columns]);
+
+  const pendingColumns = useMemo<Column[]>(
+    () =>
+      columns.map((col) => ({
+        ...col,
+        lines: col.lines.filter((line) => {
+          const text = line.text.trim();
+          return Boolean(text) && !recentTranscriptTexts.has(text);
+        }),
+      })),
+    [columns, recentTranscriptTexts],
+  );
+
+  const canPairPending =
+    pendingColumns.length > 0 &&
+    pendingColumns[0].lines.length > 0 &&
+    pendingColumns.every((col) => col.lines.length === pendingColumns[0].lines.length);
+
+  const tailOnlyColumns = useMemo<Column[]>(
+    () => columns.map((col) => ({ ...col, lines: [] })),
+    [columns],
+  );
+
+  const targetLangs = useMemo(
+    () => (shownLangs && shownLangs.length > 0 ? shownLangs : columns.map((c) => c.language)),
+    [shownLangs, columns],
+  );
+
+  const sideScrollbackLines = useMemo(
+    () =>
+      transcriptLines.filter(([, said]) => {
+        const text = said.text.trim();
+        if (text && frameLineTexts.has(text)) return false;
+        for (const tr of Object.values(said.translations)) {
+          if (tr && frameLineTexts.has(tr.trim())) return false;
+        }
+        return true;
+      }),
+    [transcriptLines, frameLineTexts],
+  );
+
+  useEffect(() => {
+    if (!following) return;
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [following, transcriptLines, frame, arrange, fontPx]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    if (distanceFromBottom > LIVE_SCROLL_DETACH_PX) {
+      setFollowing(false);
+    } else {
+      setFollowing(true);
+    }
+    if (el.scrollTop < 120 && hasMoreHistory) {
+      onLoadMoreHistory?.();
+    }
+  };
+
+  const jumpToLive = () => {
+    setFollowing(true);
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  };
+
   const handleDraftChange = (next: string) => {
-    // Lock the audio timestamp on the first character typed; release if cleared (LiveNotes.dc.html).
     if (draft.length === 0 && next.length > 0 && !lockedAnchor) {
       setLockedAnchor(resolveLiveAnchor(frame, elapsedMs));
     } else if (next.length === 0 && lockedAnchor) {
@@ -169,6 +365,17 @@ export function LiveView({
     onAddNote(anchor.at_ms, '');
   };
 
+  const arrangeOptions: SegOption<ArrangeMode>[] = [
+    { value: 'stacked', label: t('captions.arrange.stacked') },
+    { value: 'side', label: t('captions.arrange.side') },
+  ];
+
+  const liveStageStyle = { '--live-font-px': `${fontPx}px` } as CSSProperties;
+  const audioOnlyWhy =
+    session.status.is === 'AudioOnly' && !hasAnyCaptions ? session.status.why : null;
+  const showAudioOnlyState = audioOnlyWhy !== null;
+  const showDegradedColumns = columns.some((c) => c.health.is !== 'Live');
+
   return (
     <div className={`main${paused ? ' paused' : ''}`} style={{ flex: 1 }}>
       <TopBar
@@ -181,6 +388,35 @@ export function LiveView({
         onCopyHostLink={onCopyHostLink}
         onShowHostQr={hostLink ? () => setQrOpen(true) : undefined}
       >
+        <Seg
+          options={arrangeOptions}
+          value={arrange}
+          ariaLabel={t('captions.layout')}
+          onChange={setArrange}
+        />
+        <div className="live-font-ctrl">
+          <button
+            type="button"
+            className="live-font-btn"
+            aria-label={t('captions.font_smaller')}
+            disabled={fontPx <= LIVE_FONT_MIN_PX}
+            onClick={() => updateFontPx(fontPx - LIVE_FONT_STEP_PX)}
+          >
+            A-
+          </button>
+          <span className="live-font-readout num" aria-hidden="true">
+            {fontPx}px
+          </span>
+          <button
+            type="button"
+            className="live-font-btn"
+            aria-label={t('captions.font_larger')}
+            disabled={fontPx >= LIVE_FONT_MAX_PX}
+            onClick={() => updateFontPx(fontPx + LIVE_FONT_STEP_PX)}
+          >
+            A+
+          </button>
+        </div>
         <Pill
           quiet={!notesOpen}
           active={notesOpen}
@@ -212,12 +448,214 @@ export function LiveView({
       </TopBar>
 
       <div className="split">
-        <div className="left">
-          <LiveCaptions
-            columns={frame?.columns ?? []}
-            layout="Reading"
-            onReconnect={onReconnect}
-          />
+        <div className="left live-stage" style={liveStageStyle}>
+          <div ref={scrollRef} className="live-scroll" onScroll={handleScroll}>
+            <div className="live-scroll-inner">
+              {audioOnlyWhy !== null && (
+                <div className="live-audio-only">
+                  <p className="live-audio-only-text">{word('code', audioOnlyWhy)}</p>
+                  <Button
+                    size="lg"
+                    className="live-audio-only-btn"
+                    onClick={() => {
+                      if (!signedIn && audioOnlyWhy === 'captions.no_key') {
+                        onSignIn?.();
+                      } else {
+                        onOpenSettings?.();
+                      }
+                    }}
+                  >
+                    {!signedIn && audioOnlyWhy === 'captions.no_key'
+                      ? t('signin')
+                      : t('nav.settings')}
+                  </Button>
+                </div>
+              )}
+
+              {arrange === 'stacked' ? (
+                <>
+                  {transcriptLines.length > 0 && (
+                    <div className="live-history-list">
+                      {transcriptLines.map(([key, said]) => {
+                        const saidLang = detectScriptLang(said.text, said.language || 'en');
+                        const trLangs = targetLangs.filter(
+                          (lang) => lang !== said.language && Boolean(said.translations[lang]?.trim()),
+                        );
+                        const hasTranslations = trLangs.length > 0;
+                        return (
+                          <article key={key} className="live-paired-card">
+                            <div className="live-paired-meta">
+                              {said.speaker && (
+                                <span className="cap-speaker">{t('speaker', said.speaker)}</span>
+                              )}
+                              <span className="num">{clock(said.t0)}</span>
+                            </div>
+                            {hasTranslations ? (
+                              <>
+                                {said.text && (
+                                  <p
+                                    className="live-paired-said"
+                                    lang={saidLang}
+                                    dir={isRtlLang(saidLang) ? 'rtl' : 'auto'}
+                                  >
+                                    {said.text}
+                                  </p>
+                                )}
+                                {trLangs.map((lang) => {
+                                  const trText = said.translations[lang] ?? '';
+                                  const trLang = detectScriptLang(trText, lang);
+                                  return (
+                                    <p
+                                      key={lang}
+                                      className="live-paired-tr"
+                                      lang={trLang}
+                                      dir={isRtlLang(trLang) ? 'rtl' : 'auto'}
+                                    >
+                                      {trLangs.length > 1 && (
+                                        <span className="live-paired-tr-lang">
+                                          {langName(lang, lang)}
+                                        </span>
+                                      )}
+                                      {trText}
+                                    </p>
+                                  );
+                                })}
+                              </>
+                            ) : (
+                              <p
+                                className="live-paired-tr"
+                                lang={saidLang}
+                                dir={isRtlLang(saidLang) ? 'rtl' : 'auto'}
+                              >
+                                {said.text}
+                              </p>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {canPairPending && (
+                    <div className="live-history-list">
+                      {pendingColumns[0].lines.map((_, lineIdx) => {
+                        const lead = pendingColumns[0].lines[lineIdx];
+                        const rest = pendingColumns.slice(1);
+                        const leadLang = detectScriptLang(lead.text, pendingColumns[0].language);
+                        return (
+                          <article key={`pending-${lineIdx}`} className="live-paired-card">
+                            {lead.speaker && (
+                              <div className="live-paired-meta">
+                                <span className="cap-speaker">{t('speaker', lead.speaker)}</span>
+                              </div>
+                            )}
+                            <p
+                              className={rest.length > 0 ? 'live-paired-said' : 'live-paired-tr'}
+                              lang={leadLang}
+                              dir={isRtlLang(leadLang) ? 'rtl' : 'auto'}
+                            >
+                              {lead.text}
+                            </p>
+                            {rest.map((col) => {
+                              const trLine = col.lines[lineIdx];
+                              if (!trLine?.text) return null;
+                              const trLang = detectScriptLang(trLine.text, col.language);
+                              return (
+                                <p
+                                  key={col.language}
+                                  className="live-paired-tr"
+                                  lang={trLang}
+                                  dir={isRtlLang(trLang) ? 'rtl' : 'auto'}
+                                >
+                                  {rest.length > 1 && (
+                                    <span className="live-paired-tr-lang">
+                                      {langName(col.language, col.language)}
+                                    </span>
+                                  )}
+                                  {trLine.text}
+                                </p>
+                              );
+                            })}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(!showAudioOnlyState || showDegradedColumns) && (
+                    <LiveCaptions
+                      columns={canPairPending ? tailOnlyColumns : pendingColumns}
+                      layout="Reading"
+                      keepLines={canPairPending ? 0 : 6}
+                      variant="stacked"
+                      onReconnect={onReconnect}
+                    />
+                  )}
+                </>
+              ) : (
+                <>
+                  {sideScrollbackLines.length > 0 && (
+                    <div className="live-history-list">
+                      {sideScrollbackLines.map(([key, said]) => {
+                        const saidLang = detectScriptLang(said.text, said.language || 'en');
+                        const trLangs = targetLangs.filter(
+                          (lang) => lang !== said.language && Boolean(said.translations[lang]?.trim()),
+                        );
+                        return (
+                          <article key={key} className="live-paired-card">
+                            <div className="live-paired-meta">
+                              {said.speaker && (
+                                <span className="cap-speaker">{t('speaker', said.speaker)}</span>
+                              )}
+                              <span className="num">{clock(said.t0)}</span>
+                            </div>
+                            {said.text && (
+                              <p
+                                className={trLangs.length > 0 ? 'live-paired-said' : 'live-paired-tr'}
+                                lang={saidLang}
+                                dir={isRtlLang(saidLang) ? 'rtl' : 'auto'}
+                              >
+                                {said.text}
+                              </p>
+                            )}
+                            {trLangs.map((lang) => {
+                              const trText = said.translations[lang] ?? '';
+                              const trLang = detectScriptLang(trText, lang);
+                              return (
+                                <p
+                                  key={lang}
+                                  className="live-paired-tr"
+                                  lang={trLang}
+                                  dir={isRtlLang(trLang) ? 'rtl' : 'auto'}
+                                >
+                                  {trText}
+                                </p>
+                              );
+                            })}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(!showAudioOnlyState || showDegradedColumns) && (
+                    <LiveCaptions
+                      columns={columns}
+                      layout="Reading"
+                      variant="columns"
+                      onReconnect={onReconnect}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          {!following && (
+            <Pill size="lg" active className="live-follow-btn" onClick={jumpToLive}>
+              {t('captions.follow_live')}
+            </Pill>
+          )}
 
           <div className="capsule">
             <span className="dot live" />
@@ -365,8 +803,63 @@ export function LivePage() {
   const frame = useSource(frameSource);
   const level = useSource(levelSource);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [extraBackChunks, setExtraBackChunks] = useState<{ id: string; count: number }>({
+    id: '',
+    count: 1,
+  });
 
   const recQuery = useQuery(session ? { view: 'Recording', id: session.id } : null);
+  const chunk0Query = useQuery(
+    session ? { view: 'Transcript', id: session.id, take: 0, chunk: 0 } : null,
+  );
+  const chunk0 = asTranscriptChunk(chunk0Query.data);
+  const totalChunks = chunk0?.total_chunks ?? 0;
+  const latestChunk = totalChunks > 0 ? totalChunks - 1 : 0;
+  const backCount =
+    session && extraBackChunks.id === session.id ? extraBackChunks.count : 1;
+  const earliestLoadedChunk =
+    totalChunks <= 1 ? 0 : Math.max(0, latestChunk - backCount);
+
+  const extraChunkIndices = useMemo(() => {
+    if (!session || totalChunks <= 1) return [];
+    const start = Math.max(1, earliestLoadedChunk);
+    const indices: number[] = [];
+    for (let c = start; c <= latestChunk; c++) {
+      indices.push(c);
+    }
+    return indices;
+  }, [session, totalChunks, earliestLoadedChunk, latestChunk]);
+
+  const extraChunkQueries = useMemo<readonly Extract<Query, { view: 'Transcript' }>[]>(
+    () =>
+      session
+        ? extraChunkIndices.map((chunk) => ({ view: 'Transcript', id: session.id, take: 0, chunk }))
+        : [],
+    [session, extraChunkIndices],
+  );
+  const extraChunkStates = useQueries(extraChunkQueries);
+
+  const transcriptLines = useMemo<[string, Said][]>(() => {
+    if (!session) return [];
+    const merged: [string, Said][] = [];
+    const seenKeys = new Set<string>();
+    const appendChunk = (chunk: TranscriptChunk | null) => {
+      if (!chunk) return;
+      for (const [k, said] of chunk.lines) {
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          merged.push([k, said]);
+        }
+      }
+    };
+    if (earliestLoadedChunk === 0) {
+      appendChunk(chunk0);
+    }
+    for (const st of extraChunkStates) {
+      appendChunk(asTranscriptChunk(st?.data));
+    }
+    return merged;
+  }, [session, earliestLoadedChunk, chunk0, extraChunkStates]);
 
   useEffect(() => {
     if (!session) return;
@@ -396,6 +889,18 @@ export function LivePage() {
       captionsOpen={state?.captions ?? false}
       host={state?.host ?? { is: 'Idle' }}
       update={state?.update ?? null}
+      transcriptLines={transcriptLines}
+      shownLangs={state?.setup.shown}
+      signedIn={Boolean(state?.me)}
+      hasMoreHistory={earliestLoadedChunk > 0}
+      onLoadMoreHistory={() =>
+        setExtraBackChunks((prev) => ({
+          id: session.id,
+          count: prev.id === session.id ? prev.count + 1 : 2,
+        }))
+      }
+      onSignIn={() => openIdentitySheet('ask')}
+      onOpenSettings={() => go({ page: 'settings', section: 'quota' })}
       onPause={() => void send({ do: 'Pause' })}
       onResume={() => void send({ do: 'Resume' })}
       onStop={(id) => {
