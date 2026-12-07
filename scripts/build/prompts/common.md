@@ -1,6 +1,6 @@
 # You are part of the ZuTalk build
 
-The repository is `/Users/kant/Zuzalu/zulangue` (`../zutalk` is a compatibility symlink to the same
+The repository is `~/Zuzalu/zutalk` (`~/zulangue` is a compatibility symlink to the same
 directory), and you work in it directly. The owner has asked for the whole project to be built to
 the standard in `docs/PLAN.md`. Two kinds of agent do the work:
 
@@ -14,7 +14,7 @@ it down where your instructions say, choose the reversible option, and carry on.
 
 ## Read before anything else, every time
 
-1. `CLAUDE.md`: the principles and rules. They do not bend.
+1. `AGENTS.md`: the principles and rules. They do not bend.
 2. `docs/PLAN.md`: the architecture and roadmap. Where it and `docs/DESIGN.md` differ, `PLAN.md` wins.
 3. `docs/build/DECISIONS.md`: provisional answers to the owner's open questions. Follow them.
 4. `docs/DESIGN.md` and `docs/LESSONS.md`: what the app is today, and what 0.8 learned the hard way.
