@@ -71,7 +71,20 @@ export type Bus = {
 };
 
 const EMPTY_LEVEL: Level = { peak: 0, rms: 0 };
-const EMPTY_PROGRESS: Progress = { refine: null, file: null, move_old: null, title: null };
+
+/** Empty bounded multi-slot progress snapshot (`docs/PARALLEL.md` §2 I-P4). */
+export const EMPTY_PROGRESS: Progress = {
+  imports: [],
+  refines: [],
+  files: [],
+  queued_imports: 0,
+  queued_refines: 0,
+  queued_files: 0,
+  move_old: null,
+  title: null,
+  refine: null,
+  file: null,
+};
 
 function loadThemePref(): ThemePref {
   try {

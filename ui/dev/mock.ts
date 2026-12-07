@@ -27,6 +27,7 @@ import type { Topic } from '$proto/Topic';
 import type { TopicSummary } from '$proto/TopicSummary';
 import type { ViewKind } from '$proto/ViewKind';
 import type { Water } from '$proto/Water';
+import type { Writing } from '$proto/Writing';
 import type { Bus } from '../src/bus/channel';
 import { KEY } from './key';
 import { SCRIPT, talk } from './talk';
@@ -35,6 +36,10 @@ import { SCRIPT, talk } from './talk';
 const MOCK_CHUNK_LINES = 64;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
+const IMPORT_AT_ONCE_JOBS = 2;
+const REFINE_AT_ONCE_JOBS = 5;
+const FILE_AT_ONCE_JOBS = 4;
+const IMPORT_BATCH_MAX_FILES = 64;
 
 /** The bounded state before anything has happened. */
 export const DEFAULT_CAPTION_PREFS = {
@@ -208,6 +213,7 @@ export function mockBus(recording = false): Bus {
       { service: 'soniox', used: 6, limit: 40, remaining: 34 },
       { service: 'openrouter', used: 4, limit: 30, remaining: 26 },
     ],
+    max_async_per_user: 5,
   });
 
   const s: State = structuredClone({
@@ -442,7 +448,18 @@ export function mockBus(recording = false): Bus {
     t.translation_terms.reduce((n, p) => n + p.source.length + p.target.length, 0);
   let city: Calendar | null = null;
   let noteSeq = 10;
+  let importSeq = 0;
+  const cancelledIds = new Set<string>();
+  const importQueue: string[] = [];
+  const refineQueue: string[] = [];
+  const fileQueue: Array<{ id: string; event: string; audio: boolean }> = [];
   const progress: Progress = {
+    imports: [],
+    refines: [],
+    files: [],
+    queued_imports: 0,
+    queued_refines: 0,
+    queued_files: 0,
     refine: null,
     file: null,
     move_old: { id: 'r4', step: 'moving', done: 41, of: 175 },
@@ -452,6 +469,26 @@ export function mockBus(recording = false): Bus {
   let version = 1;
   const seq = { Frame: 0, Session: 0, Level: 0, Progress: 0, Water: 0, Stats: 0 };
   let on: (e: Event) => void = () => {};
+
+  const syncLegacyProgress = () => {
+    progress.refine = progress.refines[0] ?? null;
+    progress.file = progress.files[0] ?? null;
+    progress.queued_imports = importQueue.length;
+    progress.queued_refines = refineQueue.length;
+    progress.queued_files = fileQueue.length;
+  };
+
+  const setLaneWriting = (lane: Writing[], id: string, next: Writing | null) => {
+    const idx = lane.findIndex((w) => w.id === id);
+    if (next === null) {
+      if (idx >= 0) lane.splice(idx, 1);
+    } else if (idx >= 0) {
+      lane[idx] = next;
+    } else if (lane.length < 16) {
+      lane.push(next);
+    }
+    syncLegacyProgress();
+  };
 
   const emit = () => on({ kind: 'State', is: structuredClone(s) });
   const emitSession = () =>
@@ -478,14 +515,30 @@ export function mockBus(recording = false): Bus {
   const later = (ms: number, f: () => void) => setTimeout(() => (f(), emit()), ms);
   const laterSession = (ms: number, f: () => void) => setTimeout(() => (f(), emitSession()), ms);
 
-  const runRefine = (
+  const pumpRefines = (): void => {
+    while (progress.refines.length < REFINE_AT_ONCE_JOBS && refineQueue.length > 0) {
+      const nextId = refineQueue.shift()!;
+      if (cancelledIds.has(nextId) || !recs.some((x) => x.row.id === nextId)) continue;
+      stepRefine(nextId);
+    }
+    syncLegacyProgress();
+  };
+
+  const stepRefine = (
     id: string,
     steps = ['closing', 'uploading', 'transcribing', 'translating', 'signing'],
     done = 0,
   ): void => {
+    if (cancelledIds.has(id) || !recs.some((x) => x.row.id === id)) {
+      setLaneWriting(progress.refines, id, null);
+      pumpRefines();
+      emitProgress();
+      return;
+    }
     const [step] = steps;
     const total = 5;
-    progress.refine = step ? { id, step, done, of: total } : null;
+    setLaneWriting(progress.refines, id, step ? { id, step, done, of: total } : null);
+    if (!step) pumpRefines();
     emitProgress();
     const rec = recs.find((x) => x.row.id === id);
     if (rec && step) {
@@ -504,8 +557,93 @@ export function mockBus(recording = false): Bus {
       emitInvalidate('Search');
     }
     if (step) {
-      setTimeout(() => runRefine(id, steps.slice(1), done + 1), 350);
+      setTimeout(() => stepRefine(id, steps.slice(1), done + 1), 350);
     }
+  };
+
+  const runRefine = (id: string): void => {
+    cancelledIds.delete(id);
+    if (progress.refines.some((w) => w.id === id) || refineQueue.includes(id)) return;
+    if (progress.refines.length >= REFINE_AT_ONCE_JOBS) {
+      refineQueue.push(id);
+      syncLegacyProgress();
+      emitProgress();
+      return;
+    }
+    stepRefine(id);
+  };
+
+  const pumpImports = (): void => {
+    while (progress.imports.length < IMPORT_AT_ONCE_JOBS && importQueue.length > 0) {
+      const nextId = importQueue.shift()!;
+      if (cancelledIds.has(nextId) || !recs.some((x) => x.row.id === nextId)) continue;
+      stepImport(nextId);
+    }
+    syncLegacyProgress();
+  };
+
+  const stepImport = (id: string, steps = ['decoding', 'sealing'], done = 0): void => {
+    if (cancelledIds.has(id) || !recs.some((x) => x.row.id === id)) {
+      setLaneWriting(progress.imports, id, null);
+      pumpImports();
+      emitProgress();
+      return;
+    }
+    const [step] = steps;
+    setLaneWriting(progress.imports, id, step ? { id, step, done, of: 2 } : null);
+    if (!step) {
+      pumpImports();
+      emitProgress();
+      runRefine(id);
+      return;
+    }
+    emitProgress();
+    setTimeout(() => stepImport(id, steps.slice(1), done + 1), 250);
+  };
+
+  const pumpFiles = (): void => {
+    while (progress.files.length < FILE_AT_ONCE_JOBS && fileQueue.length > 0) {
+      const job = fileQueue.shift()!;
+      if (cancelledIds.has(job.id) || !recs.some((x) => x.row.id === job.id)) continue;
+      stepFile(job);
+    }
+    syncLegacyProgress();
+  };
+
+  const stepFile = (job: { id: string; event: string; audio: boolean }, n = 0): void => {
+    if (cancelledIds.has(job.id) || !recs.some((x) => x.row.id === job.id)) {
+      setLaneWriting(progress.files, job.id, null);
+      pumpFiles();
+      emitProgress();
+      return;
+    }
+    const title = city?.events.find((e) => e.path === job.event)?.title ?? '';
+    const filed: Filing = {
+      city: city?.address ?? '',
+      did: city?.did ?? '',
+      event: job.event,
+      title,
+      audio: job.audio,
+      key: 'f',
+      state: '',
+    };
+    setLaneWriting(
+      progress.files,
+      job.id,
+      n < 4 ? { id: job.id, step: n ? 'audio' : 'filing', done: n, of: 3 } : null,
+    );
+    if (n >= 4) pumpFiles();
+    emitProgress();
+    const rec = recs.find((r) => r.row.id === job.id);
+    if (rec) {
+      rec.filed = { ...filed, state: n < 4 ? '' : 'city.filed' };
+      rec.row.filed = n === 4;
+      emitInvalidate('Recording', job.id);
+      emitInvalidate('Outbound');
+      if (n === 4) emitInvalidate('Library');
+    }
+    if (n === 4) on({ kind: 'Notice', is: 'city.filed' });
+    if (n < 4) setTimeout(() => stepFile(job, n + 1), 700);
   };
 
   const handlers: { [D in Command['do']]: (c: Extract<Command, { do: D }>) => void } = {
@@ -541,7 +679,41 @@ export function mockBus(recording = false): Bus {
       emitInvalidate('Recording', id);
       laterSession(800, () => session && (session.status = { is: 'Recording' }));
     },
-    Import: () => handlers.Start({ do: 'Start' }),
+    Import: ({ paths }) => {
+      if (paths.length === 0) return;
+      if (paths.length > IMPORT_BATCH_MAX_FILES) {
+        on({ kind: 'Notice', is: 'import.too_many' });
+        return;
+      }
+      if (paths.some((p) => !p.trim())) {
+        on({ kind: 'Notice', is: 'audio.file.open' });
+        return;
+      }
+      const spoken = s.setup.spoken.length ? s.setup.spoken : ['en'];
+      const createdIds: string[] = [];
+      for (const rawPath of paths) {
+        const id = `imp${Date.now()}_${++importSeq}`;
+        const leaf = rawPath.split(/[\\/]/).pop() ?? rawPath;
+        const stem = leaf.replace(/\.[^.]+$/, '').trim();
+        const row = makeRow(id, Date.now(), 90_000, stem, spoken, {
+          draft: true,
+          title_by: stem ? 'File' : 'None',
+        });
+        recs.unshift(buildRec(row, { refined: false }));
+        createdIds.push(id);
+      }
+      emitInvalidate('Library');
+      for (const id of createdIds) {
+        emitInvalidate('Recording', id);
+        if (progress.imports.length < IMPORT_AT_ONCE_JOBS) {
+          stepImport(id);
+        } else {
+          importQueue.push(id);
+          syncLegacyProgress();
+          emitProgress();
+        }
+      }
+    },
     Pause: () => session && ((session.status = { is: 'Paused' }), emitSession()),
     Resume: () => session && ((session.status = { is: 'Recording' }), emitSession()),
     Stop: () => {
@@ -619,14 +791,33 @@ export function mockBus(recording = false): Bus {
     },
     Refine: (c) => runRefine(c.id),
     Remove: (c) => {
+      cancelledIds.add(c.id);
       const target = recs.find((r) => r.row.id === c.id);
       if (target) gone.set(c.id, target);
       recs = recs.filter((r) => r.row.id !== c.id);
+      const removeQueued = (q: string[]) => {
+        for (let i = q.length - 1; i >= 0; i--) {
+          if (q[i] === c.id) q.splice(i, 1);
+        }
+      };
+      removeQueued(importQueue);
+      removeQueued(refineQueue);
+      for (let i = fileQueue.length - 1; i >= 0; i--) {
+        if (fileQueue[i].id === c.id) fileQueue.splice(i, 1);
+      }
+      setLaneWriting(progress.imports, c.id, null);
+      setLaneWriting(progress.refines, c.id, null);
+      setLaneWriting(progress.files, c.id, null);
+      pumpImports();
+      pumpRefines();
+      pumpFiles();
+      emitProgress();
       emitInvalidate('Library');
       emitInvalidate('Recording', c.id);
       emitInvalidate('Search');
     },
     Restore: (c) => {
+      cancelledIds.delete(c.id);
       const prev = gone.get(c.id);
       if (prev) {
         recs.push(prev);
@@ -702,6 +893,7 @@ export function mockBus(recording = false): Bus {
       s.me = s.auth.did;
       s.handle = s.auth.handle;
       s.auth = { is: 'Idle' };
+      s.left = 12_400_000;
       s.quota = makeDemoQuota();
       s.local_shelf = { recordings: 2, adopted: true };
     },
@@ -713,6 +905,7 @@ export function mockBus(recording = false): Bus {
       s.me = 'did:zu:z6Mkq3demo8Fh2';
       s.handle = c.handle ? (c.handle.includes('.') ? c.handle : `${c.handle}.zuzalu.ink`) : null;
       s.rotation_unsaved = true;
+      s.left = 12_400_000;
       s.quota = makeDemoQuota();
     },
     RecoverIdentity: (c) => {
@@ -720,21 +913,17 @@ export function mockBus(recording = false): Bus {
       s.me = c.did;
       s.handle = 'demo.zuzalu.ink';
       s.rotation_unsaved = false;
+      s.left = 12_400_000;
       s.quota = makeDemoQuota();
     },
     RefreshQuota: () => {
-      s.quota = {
-        resets_at: Date.now() + 12 * HOUR_MS,
-        services: [
-          { service: 'soniox', used: 4, limit: 40, remaining: 36 },
-          { service: 'openrouter', used: 2, limit: 30, remaining: 28 },
-        ],
-      };
+      s.left = s.left ?? 12_400_000;
+      s.quota = makeDemoQuota();
       on({ kind: 'Notice', is: 'quota.refreshed' });
     },
     RefreshDevices: () => {},
     DiscardLocal: () => {
-      if (session) {
+      if (session || progress.imports.length > 0 || importQueue.length > 0) {
         on({ kind: 'Notice', is: 'discard.busy' });
         return;
       }
@@ -744,6 +933,7 @@ export function mockBus(recording = false): Bus {
     SignOut: () => {
       s.me = null;
       s.handle = null;
+      s.left = null;
       s.quota = null;
       s.auth = { is: 'Idle' };
     },
@@ -763,7 +953,13 @@ export function mockBus(recording = false): Bus {
         on({ kind: 'Notice', is: 'update.none' });
       });
     },
-    Update: () => globalThis.location?.reload(),
+    Update: () => {
+      if (session || progress.imports.length > 0 || importQueue.length > 0) {
+        on({ kind: 'Notice', is: 'update.recording' });
+        return;
+      }
+      globalThis.location?.reload();
+    },
     OwnKey: (c) => {
       s.keys = s.keys.map(([k, f]) => [k, k === c.service ? (c.key ? 'Own' : 'Nowhere') : f]);
     },
@@ -897,22 +1093,31 @@ export function mockBus(recording = false): Bus {
       }, 300);
     },
     File: (c) => {
-      const title = city?.events.find((e) => e.path === c.event)?.title ?? '';
-      const filed: Filing = { city: city?.address ?? '', did: city?.did ?? '', event: c.event, title, audio: c.audio, key: 'f', state: '' };
-      const step = (n: number) => {
-        progress.file = n < 4 ? { id: c.id, step: n ? 'audio' : 'filing', done: n, of: 3 } : null;
-        emitProgress();
+      cancelledIds.delete(c.id);
+      if (progress.files.some((w) => w.id === c.id) || fileQueue.some((j) => j.id === c.id)) return;
+      const job = { id: c.id, event: c.event, audio: c.audio };
+      if (progress.files.length >= FILE_AT_ONCE_JOBS) {
         const rec = recs.find((r) => r.row.id === c.id);
         if (rec) {
-          rec.filed = { ...filed, state: n < 4 ? '' : 'city.filed' };
-          rec.row.filed = n === 4;
+          const title = city?.events.find((e) => e.path === c.event)?.title ?? '';
+          rec.filed = {
+            city: city?.address ?? '',
+            did: city?.did ?? '',
+            event: c.event,
+            title,
+            audio: c.audio,
+            key: 'f',
+            state: '',
+          };
           emitInvalidate('Recording', c.id);
           emitInvalidate('Outbound');
         }
-        if (n === 4) on({ kind: 'Notice', is: 'city.filed' });
-        if (n < 4) setTimeout(() => step(n + 1), 700);
-      };
-      step(0);
+        fileQueue.push(job);
+        syncLegacyProgress();
+        emitProgress();
+        return;
+      }
+      stepFile(job);
     },
     Diagnose: () => on({ kind: 'Notice', is: 'diagnose.done' }),
   };

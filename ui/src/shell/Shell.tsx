@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LibraryFilter } from '$proto/LibraryFilter';
 import {
   diagnose,
   go,
+  importFiles,
   isSettingsRoute,
   langSource,
   leaveSettings,
+  listenFileDrop,
   noticesSource,
   openIdentitySheet,
   overlaySource,
+  progressSource,
   resolvedThemeSource,
   routeSource,
   say,
@@ -54,10 +57,30 @@ const EMPTY_FILTER: LibraryFilter = {
 /** Elapsed-time tick for the sidebar live indicator (P3.md §3.4). */
 const SIDEBAR_CLOCK_TICK_MS = 1_000;
 
+function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
+  if (!dt) return false;
+  if (dt.types && Array.from(dt.types).includes('Files')) return true;
+  if (dt.files && dt.files.length > 0) return true;
+  if (dt.items && Array.from(dt.items).some((item) => item.kind === 'file')) return true;
+  return false;
+}
+
+function extractDroppedPaths(dt: DataTransfer | null | undefined): string[] {
+  if (!dt?.files) return [];
+  const out: string[] = [];
+  for (const file of Array.from(dt.files)) {
+    const withPath = file as File & { path?: string };
+    const raw = (typeof withPath.path === 'string' && withPath.path.trim()) || file.name.trim();
+    if (raw) out.push(raw);
+  }
+  return out;
+}
+
 /** Two-column shell connecting dsh bus sources to pure presentational shell & page views. */
 export function Shell() {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
+  const progress = useSource(progressSource);
   const route = useSource(routeSource);
   const notices = useSource(noticesSource);
   const theme = useSource(resolvedThemeSource);
@@ -65,6 +88,8 @@ export function Shell() {
   useSource(langSource);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [dropHover, setDropHover] = useState(false);
+  const dragDepthRef = useRef(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const inSettings = isSettingsRoute(route);
 
@@ -108,6 +133,57 @@ export function Shell() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [inSettings, paletteOpen]);
 
+  useEffect(() => {
+    return listenFileDrop(setDropHover, (paths) => {
+      if (paths.length > 0) void send({ do: 'Import', paths });
+    });
+  }, []);
+
+  useEffect(() => {
+    if ('__TAURI_INTERNALS__' in globalThis) return;
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDropHover(true);
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      setDropHover(true);
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (dragDepthRef.current > 0) {
+        dragDepthRef.current -= 1;
+      }
+      if (dragDepthRef.current === 0 || e.relatedTarget === null) {
+        dragDepthRef.current = 0;
+        setDropHover(false);
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      const hadFiles = hasDraggedFiles(e.dataTransfer);
+      dragDepthRef.current = 0;
+      setDropHover(false);
+      if (!hadFiles) return;
+      e.preventDefault();
+      const paths = extractDroppedPaths(e.dataTransfer);
+      if (paths.length > 0) {
+        void send({ do: 'Import', paths });
+      }
+    };
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+
   const liveElapsedMs = session ? Math.max(0, nowMs - session.started) : 0;
   const captionsClickThrough = Boolean(
     state?.captions && activeStyle(state.setup.caption).click_through,
@@ -133,12 +209,15 @@ export function Shell() {
     });
   };
 
+  const importing = progress.imports.length > 0 || progress.queued_imports > 0;
+
   return (
     <div
       className="zt zt-shell"
       data-theme={theme}
       data-page={route.page}
       data-workspace={inSettings ? 'settings' : 'app'}
+      data-drop={dropHover ? 'on' : undefined}
     >
       {inSettings ? (
         <SettingsSidebarConnected
@@ -156,6 +235,7 @@ export function Shell() {
           recent={recentQuery.data?.rows ?? []}
           summary={summaryQuery.data}
           session={session}
+          progress={progress}
           liveElapsedMs={liveElapsedMs}
           spokenLanguages={state?.setup.spoken ?? []}
           route={route}
@@ -164,6 +244,7 @@ export function Shell() {
           hasUpdate={hasUpdate}
           nowMs={nowMs}
           onGo={go}
+          onImport={() => void importFiles()}
           onOpenSearch={() => setPaletteOpen(true)}
           onOpenIdentity={() => openIdentitySheet('ask')}
         />
@@ -184,9 +265,11 @@ export function Shell() {
           <TopBar
             host={host}
             session={session}
+            liveElapsedMs={liveElapsedMs}
             update={state?.update ?? null}
-            recording={session !== null}
+            recording={session !== null || importing}
             onUpdate={() => void send({ do: 'Update' })}
+            onGoLive={() => go({ page: 'live' })}
             onStopOutbound={() => void send({ do: 'StopOutbound' })}
             onCancelHost={() => void send({ do: 'HostCancel' })}
             onCopyHostLink={(link) => {

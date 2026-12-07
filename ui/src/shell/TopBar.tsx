@@ -1,16 +1,18 @@
 import type { ReactNode } from 'react';
 import type { HostState } from '$proto/HostState';
 import type { Session } from '$proto/Session';
-import { t } from '../bus/words';
+import { clock, t } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Button, Pill, Tag } from '../ds/primitives';
 
 export type TopBarProps = {
   host: HostState;
   session?: Session | null;
+  liveElapsedMs?: number;
   update: string | null;
   recording: boolean;
   onUpdate: () => void;
+  onGoLive?: () => void;
   onStopOutbound?: () => void;
   onCancelHost?: () => void;
   onCopyHostLink?: (link: string) => void;
@@ -22,9 +24,11 @@ export type TopBarProps = {
 export function TopBar({
   host,
   session = null,
+  liveElapsedMs = 0,
   update,
   recording,
   onUpdate,
+  onGoLive,
   onStopOutbound,
   onCancelHost,
   onCopyHostLink,
@@ -44,6 +48,14 @@ export function TopBar({
     session?.event_title ??
     (host.is === 'Armed' || host.is === 'Live' ? (host.event?.title ?? null) : null);
   const link = host.is === 'Armed' || host.is === 'Live' ? host.link : null;
+  const liveReturnPill =
+    session && onGoLive ? (
+      <Pill active onClick={onGoLive}>
+        <span className={`dot${session.status.is === 'Paused' ? '' : ' live'}`} />
+        <span className="num">{clock(liveElapsedMs)}</span>
+        <span>{t('home.back_to_live')}</span>
+      </Pill>
+    ) : null;
 
   if (outbound) {
     return (
@@ -63,6 +75,7 @@ export function TopBar({
             {eventTitle ? ` · ${eventTitle}` : ''}
           </span>
           <span className="spacer" />
+          {liveReturnPill}
           {link && onCopyHostLink && (
             <Pill onClick={() => onCopyHostLink(link)}>
               <Icon name="copy" size="s" />
@@ -107,6 +120,7 @@ export function TopBar({
       </span>
       {eventTitle && <Tag>{t('host.can_file_after', eventTitle)}</Tag>}
       <span className="spacer" />
+      {liveReturnPill}
       {children}
       {update && !recording && (
         <Button size="sm" onClick={onUpdate}>

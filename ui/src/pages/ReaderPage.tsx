@@ -24,7 +24,7 @@ import {
 } from '../bus';
 import { Icon } from '../ds/icons';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
-import { refineStatusView } from '../ds/stateView';
+import { findWriting, refineStatusView } from '../ds/stateView';
 import { FileArchiveCard } from './FileArchiveCard';
 import { REFINE_STEPS, refineStepIndex } from './ResultPage';
 import { TranscriptList } from './TranscriptList';
@@ -66,7 +66,9 @@ export function findLineIndexForTime(lines: readonly [string, Said][], atMs: num
 
 export type ReaderViewProps = {
   recording: RecordingView;
-  progressRefine: Writing | null;
+  progressRefine?: Writing | null;
+  progressRefines?: readonly Writing[];
+  progressImports?: readonly Writing[];
   progressTitle?: Writing | null;
   exporters: readonly string[];
   isRecordingThis: boolean;
@@ -100,7 +102,9 @@ export type ReaderViewProps = {
 /** Pure presentational Reader page with virtualized chunked transcript, titles/tags, and Notes (Reader.dc.html + Titles.dc.html + Refine.dc.html). */
 export function ReaderView({
   recording,
-  progressRefine,
+  progressRefine = null,
+  progressRefines = [],
+  progressImports = [],
   progressTitle = null,
   exporters,
   isRecordingThis,
@@ -173,7 +177,9 @@ export function ReaderView({
     setScrollToIndex(parseLineIndex(highlightLineKey));
   }, [row.id, highlightLineKey]);
 
-  const activeWork = progressRefine?.id === row.id ? progressRefine : null;
+  const activeImport = findWriting(progressImports, null, row.id);
+  const activeRefine = findWriting(progressRefines, progressRefine, row.id);
+  const activeWork = activeImport ?? activeRefine;
   const refineView = activeWork
     ? {
         kind: 'refining' as const,
@@ -336,6 +342,7 @@ export function ReaderView({
                     <InlineConfirm
                       label={t('act.destroy')}
                       confirmLabel={t('confirm.destroy')}
+                      disabled={Boolean(activeWork)}
                       onConfirm={() => {
                         setMoreOpen(false);
                         onDestroyAudio();
@@ -480,7 +487,9 @@ export function ReaderView({
             ))}
           </span>
           <span className="shimmer">
-            {t('result.refining', word('step code', refineView.stepCode ?? 'closing'))}
+            {activeImport
+              ? `${t('import.active')} · ${word('step code', activeImport.step)}`
+              : t('result.refining', word('step code', refineView.stepCode ?? 'closing'))}
           </span>
           {typeof refineView.of === 'number' && refineView.of > 0 && (
             <span className="num k">
@@ -790,6 +799,8 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
       key={recording.row.id}
       recording={recording}
       progressRefine={progress.refine}
+      progressRefines={progress.refines}
+      progressImports={progress.imports}
       progressTitle={progress.title}
       exporters={state?.exporters ?? ['markdown', 'srt', 'vtt', 'audio']}
       isRecordingThis={session?.id === id}

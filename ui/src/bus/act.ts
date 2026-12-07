@@ -1,3 +1,4 @@
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import type { Command } from '$proto/Command';
@@ -40,6 +41,60 @@ export function pick(name?: string): Promise<string | null> {
   return name === undefined
     ? open({ multiple: false, directory: false })
     : save({ defaultPath: name });
+}
+
+/** Opens a multi-file selection dialog for audio imports in Tauri; returns chosen paths or `[]`. */
+export async function pickImportPaths(): Promise<string[]> {
+  if (!('__TAURI_INTERNALS__' in globalThis)) return [];
+  const selected = await open({ multiple: true, directory: false });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected.filter(Boolean) : [selected];
+}
+
+/** Prompts for one or more audio files and dispatches `Command::Import` when non-empty. */
+export async function importFiles(): Promise<boolean> {
+  const paths = await pickImportPaths();
+  if (paths.length === 0) return false;
+  return send({ do: 'Import', paths });
+}
+
+/** Subscribes to native Tauri webview file drag-and-drop events; returns an unlisten cleanup callback. */
+export function listenFileDrop(
+  onHover: (hovering: boolean) => void,
+  onDrop: (paths: string[]) => void,
+): () => void {
+  if (!('__TAURI_INTERNALS__' in globalThis)) return () => {};
+  let active = true;
+  let unlisten: (() => void) | null = null;
+  void getCurrentWebview()
+    .onDragDropEvent((event) => {
+      if (!active) return;
+      const payload = event.payload;
+      if (payload.type === 'enter' || payload.type === 'over') {
+        onHover(true);
+      } else if (payload.type === 'leave') {
+        onHover(false);
+      } else if (payload.type === 'drop') {
+        onHover(false);
+        const paths = payload.paths.filter(Boolean);
+        if (paths.length > 0) onDrop(paths);
+      }
+    })
+    .then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    })
+    .catch(ignoreDragError);
+  return () => {
+    active = false;
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
+    }
+  };
 }
 
 /** Soft-deletes a recording; only leaves its page and posts an 8 s undo notice if Remove succeeds. */

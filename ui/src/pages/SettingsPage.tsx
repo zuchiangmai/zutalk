@@ -1,7 +1,5 @@
 import { useMemo, useState } from 'react';
 import type { Quality } from '$proto/Quality';
-import type { Quota } from '$proto/Quota';
-import type { ServiceQuota } from '$proto/ServiceQuota';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import {
@@ -15,6 +13,7 @@ import {
   langSource,
   openIdentitySheet,
   overlaySource,
+  progressSource,
   send,
   sessionSource,
   setOverlay,
@@ -46,20 +45,6 @@ export function captionLanesFor(shown: readonly string[]): 1 | 3 {
 export function quotaRemainingMs(leftMicros: number, shown: readonly string[]): number {
   const rate = LIVE_MICROS_PER_LANE_SECOND * captionLanesFor(shown);
   return Math.floor(Math.max(0, leftMicros) / rate) * 1000;
-}
-
-/** Pure helper returning remaining percentage clamped to 0..100 for daily quota bars. */
-export function quotaPercent(remaining: number, limit: number): number {
-  if (limit <= 0) return 0;
-  return Math.min(100, Math.max(0, Math.round((remaining / limit) * 100)));
-}
-
-/** Pure helper extracting one service's daily quota entry from a Quota snapshot. */
-export function findServiceQuota(
-  quota: Quota | null,
-  service: 'soniox' | 'openrouter',
-): ServiceQuota | null {
-  return quota?.services.find((s) => s.service === service) ?? null;
 }
 
 function avatarInitial(handle: string | null, did: string): string {
@@ -98,6 +83,7 @@ export type SettingsViewProps = {
   theme: ThemePref;
   overlayOpen: boolean;
   recording: boolean;
+  importing?: boolean;
   section?: SettingsSection | 'all';
   onOpenIdentity: (step: 'ask' | 'login' | 'create' | 'recover') => void;
   onSignOut: () => void;
@@ -124,6 +110,7 @@ export function SettingsView({
   theme,
   overlayOpen,
   recording,
+  importing = false,
   section = 'all',
   onOpenIdentity,
   onSignOut,
@@ -164,11 +151,7 @@ export function SettingsView({
   const sortedLangs = useMemo(() => [...LANGS].sort(), []);
   const showAdoptBanner =
     state.me !== null && state.local_shelf.adopted && state.local_shelf.recordings > 0;
-
-  const quotaServices: readonly { id: 'soniox' | 'openrouter'; label: string }[] = [
-    { id: 'soniox', label: t('settings.quota_service_soniox') },
-    { id: 'openrouter', label: t('settings.quota_service_openrouter') },
-  ];
+  const updateBlocked = recording || importing;
 
   const showAll = section === 'all';
   const readyVersion =
@@ -236,7 +219,7 @@ export function SettingsView({
                 label={t('settings.local_discard')}
                 confirmLabel={t('settings.local_discard_confirm')}
                 onConfirm={onDiscardLocal}
-                disabled={recording}
+                disabled={updateBlocked}
               />
             </div>
           )}
@@ -268,35 +251,11 @@ export function SettingsView({
                   <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
                 </div>
 
-                {state.quota ? (
-                  <div className="quota-grid">
-                    {quotaServices.map(({ id, label }) => {
-                      const sq = findServiceQuota(state.quota, id);
-                      const remaining = sq?.remaining ?? 0;
-                      const limit = sq?.limit ?? 0;
-                      const pct = quotaPercent(remaining, limit);
-                      const exhausted = limit > 0 && remaining === 0;
-                      return (
-                        <div key={id} className="quota-row">
-                          <span className="k">{label}</span>
-                          <span className="bar">
-                            <i className={exhausted ? 'warn' : undefined} style={{ width: `${pct}%` }} />
-                          </span>
-                          <span className="k quota-count">
-                            <span className="num">
-                              {t('settings.quota_remaining_today', remaining, limit)}
-                            </span>
-                            {exhausted && <Tag tone="warn">{t('settings.quota_exhausted')}</Tag>}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : state.left === null ? (
+                {state.left === null && (
                   <p className="k" style={{ margin: 0 }}>
                     {t('settings.quota_loading')}
                   </p>
-                ) : null}
+                )}
               </>
             ) : (
               <div className="line" style={{ minHeight: 0 }}>
@@ -504,7 +463,9 @@ export function SettingsView({
                   <span className="k">
                     {recording
                       ? t('settings.update_recording_wait', readyVersion)
-                      : t('settings.update_ready', readyVersion)}
+                      : importing
+                        ? t('settings.update_importing_wait', readyVersion)
+                        : t('settings.update_ready', readyVersion)}
                   </span>
                 ) : state.update_status.is === 'Downloading' ? (
                   <span className="k">
@@ -519,7 +480,7 @@ export function SettingsView({
                 ) : null}
               </span>
               {readyVersion ? (
-                <Button disabled={recording} onClick={onUpdate}>
+                <Button disabled={updateBlocked} onClick={onUpdate}>
                   {t('update')}
                 </Button>
               ) : (
@@ -553,6 +514,7 @@ export function SettingsView({
 export function SettingsPage({ section = 'all' }: { section?: SettingsSection | 'all' }) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
+  const progress = useSource(progressSource);
   const theme = useSource(themeSource);
   const overlayOpen = useSource(overlaySource);
   useSource(langSource);
@@ -574,6 +536,7 @@ export function SettingsPage({ section = 'all' }: { section?: SettingsSection | 
       theme={theme}
       overlayOpen={overlayOpen}
       recording={session !== null}
+      importing={progress.imports.length > 0 || progress.queued_imports > 0}
       section={section}
       onOpenIdentity={openIdentitySheet}
       onSignOut={() => void send({ do: 'SignOut' })}

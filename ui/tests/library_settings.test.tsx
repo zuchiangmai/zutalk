@@ -10,6 +10,7 @@ import type { State } from '$proto/State';
 import { EMPTY } from '../dev/mock';
 import {
   type Bus,
+  EMPTY_PROGRESS,
   flushPendingSignals,
   noticesSource,
   overlaySource,
@@ -29,8 +30,6 @@ import {
 } from '../src/pages/LibraryPage';
 import {
   captionLanesFor,
-  findServiceQuota,
-  quotaPercent,
   quotaRemainingMs,
   SettingsPage,
 } from '../src/pages/SettingsPage';
@@ -421,13 +420,6 @@ describe('SettingsPage', () => {
     stopBus = startBus(bus);
     render(<SettingsPage />);
 
-    // Pure helpers: quotaPercent & findServiceQuota
-    expect(quotaPercent(34, 40)).toBe(85);
-    expect(quotaPercent(0, 40)).toBe(0);
-    expect(quotaPercent(5, 0)).toBe(0);
-    expect(findServiceQuota(null, 'soniox')).toBeNull();
-
-    // Own API key: submit Soniox key -> dispatches OwnKey and clears input immediately
     const sonioxInput = screen.getByLabelText('Soniox key') as HTMLInputElement;
     fireEvent.change(sonioxInput, { target: { value: 'sk-secret-test-key' } });
     expect(sonioxInput.value).toBe('sk-secret-test-key');
@@ -476,12 +468,14 @@ describe('SettingsPage', () => {
     expect(routeSource.getSnapshot()).toEqual({ page: 'knowledge' });
   });
 
-  it('settings_shows_handle_daily_quota_bars_and_refresh', () => {
+  it('settings_shows_unified_remaining_duration_pool_without_daily_bars_and_refreshes', () => {
     const sent: Command[] = [];
     const state: State = {
       ...EMPTY,
       me: 'did:zu:7kq2mxw4abcdef1234f9a',
       handle: 'demo.zuzalu.ink',
+      left: 3_600_000,
+      setup: { ...EMPTY.setup, shown: ['zh', 'en'] },
       quota: {
         resets_at: Date.UTC(2026, 10, 27, 0, 0, 0),
         services: [
@@ -508,12 +502,11 @@ describe('SettingsPage', () => {
 
     expect(screen.getByText('@demo.zuzalu.ink')).toBeTruthy();
     expect(screen.getByText('did:zu:7kq2mxw4…f9a')).toBeTruthy();
-    expect(screen.getByText('34 / 40 left today')).toBeTruthy();
-    expect(screen.getByText('26 / 30 left today')).toBeTruthy();
-    const bars = container.querySelectorAll('.quota-grid .bar i');
-    expect(bars).toHaveLength(2);
-    expect((bars[0] as HTMLElement).style.width).toBe('85%');
-    expect((bars[1] as HTMLElement).style.width).toBe('87%');
+    expect(screen.getByText('Resets monthly')).toBeTruthy();
+    expect(screen.getByText('1-lane rate')).toBeTruthy();
+    expect(screen.getByText('20:00:00 left')).toBeTruthy();
+    expect(container.querySelector('.quota-grid')).toBeNull();
+    expect(screen.queryByText(/left today/i)).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(sent).toContainEqual({ do: 'RefreshQuota' });
@@ -522,11 +515,12 @@ describe('SettingsPage', () => {
     expect(sent).toContainEqual({ do: 'SignOut' });
   });
 
-  it('settings_highlights_exhausted_daily_quota', () => {
+  it('settings_shows_loading_when_balance_is_null_even_if_quota_snapshot_arrives', () => {
     const state: State = {
       ...EMPTY,
       me: 'did:zu:7kq2mxw4abcdef1234f9a',
       handle: 'demo.zuzalu.ink',
+      left: null,
       quota: {
         resets_at: Date.UTC(2026, 10, 27, 0, 0, 0),
         services: [
@@ -549,10 +543,9 @@ describe('SettingsPage', () => {
     stopBus = startBus(bus);
     const { container } = render(<SettingsPage />);
 
-    expect(screen.getByText('0 / 40 left today')).toBeTruthy();
-    expect(screen.getByText('Used up today')).toBeTruthy();
-    expect(container.querySelector('.tag.warn')?.textContent).toBe('Used up today');
-    expect(container.querySelector('.quota-grid .bar i.warn')).toBeTruthy();
+    expect(container.querySelector('.quota-grid')).toBeNull();
+    expect(screen.queryByText(/Used up today/i)).toBeNull();
+    expect(screen.getByText(/Community quota not loaded yet/i)).toBeTruthy();
   });
 
   it('settings_marks_granted_keys_exhausted_when_balance_is_zero', () => {
@@ -782,8 +775,82 @@ describe('SettingsPage', () => {
     expect(screen.getByText('Version 0.9.6 is ready')).toBeTruthy();
     const updateReady = screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement;
     expect(updateReady.disabled).toBe(false);
-    fireEvent.click(updateReady);
+
+    act(() => {
+      emit({
+        kind: 'Signal',
+        is: {
+          seq: 3,
+          signal: {
+            of: 'Progress',
+            is: {
+              ...EMPTY_PROGRESS,
+              imports: [{ id: 'imp-1', step: 'decoding', done: 1, of: 2 }],
+            },
+          },
+        },
+      });
+      flushPendingSignals();
+    });
+    expect(screen.getByText('Version 0.9.6 is ready — finish importing to update')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement).disabled).toBe(true);
+
+    act(() => {
+      emit({
+        kind: 'Signal',
+        is: { seq: 4, signal: { of: 'Progress', is: EMPTY_PROGRESS } },
+      });
+      flushPendingSignals();
+    });
+    const updateUnblocked = screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement;
+    expect(updateUnblocked.disabled).toBe(false);
+    fireEvent.click(updateUnblocked);
     expect(sent).toContainEqual({ do: 'Update' });
+  });
+
+  it('library_renders_import_pill_and_multi_slot_importing_refining_row_tags', async () => {
+    const onImport = vi.fn();
+    const rows: LibraryRow[] = [
+      { ...makeRow(1), id: 'imp-a', draft: true },
+      { ...makeRow(2), id: 'ref-b', draft: true },
+      { ...makeRow(3), id: 'done-c', draft: false },
+    ];
+    render(
+      <LibraryView
+        summary={{ total: 3, months: [{ month: '2026-11', count: 3 }] }}
+        activeMonth="2026-11"
+        rows={rows}
+        progress={{
+          ...EMPTY_PROGRESS,
+          imports: [{ id: 'imp-a', step: 'decoding', done: 1, of: 2 }],
+          refines: [{ id: 'ref-b', step: 'transcribing', done: 2, of: 5 }],
+        }}
+        hasMore={false}
+        loading={false}
+        filter={{ draft_only: false, audio_only: false, filed_only: false, language: null, tag: null }}
+        languages={['en', 'zh']}
+        searchText=""
+        searchHits={null}
+        tzOffsetMin={0}
+        onImport={onImport}
+        onSearchChange={vi.fn()}
+        onFilterChange={vi.fn()}
+        onSelectMonth={vi.fn()}
+        onLoadMore={vi.fn()}
+        onOpenRecording={vi.fn()}
+        onRemoveRecording={vi.fn()}
+      />,
+    );
+
+    const importPill = screen.getByRole('button', { name: 'Import' }) as HTMLButtonElement;
+    expect(importPill.disabled).toBe(false);
+    fireEvent.click(importPill);
+    expect(onImport).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => {
+      expect(screen.getByText('Importing')).toBeTruthy();
+      expect(screen.getByText('Refining')).toBeTruthy();
+    });
   });
 
   it('settings_converts_micro_dollar_balance_dynamically_between_one_and_three_lanes', () => {

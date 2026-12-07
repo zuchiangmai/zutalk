@@ -16,12 +16,15 @@ import {
 } from '../bus';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
+import { findWriting } from '../ds/stateView';
 
 export type OutboundViewProps = {
   host: HostState;
   session: Session | null;
   rows: readonly OutboundRow[];
-  progressFile: Writing | null;
+  progressFile?: Writing | null;
+  progressFiles?: readonly Writing[];
+  queuedFiles?: number;
   onBack?: () => void;
   onStopOutbound: () => void;
   onOpenRecording: (id: string) => void;
@@ -32,7 +35,9 @@ export function OutboundView({
   host,
   session,
   rows,
-  progressFile,
+  progressFile = null,
+  progressFiles = [],
+  queuedFiles = 0,
   onBack,
   onStopOutbound,
   onOpenRecording,
@@ -91,12 +96,15 @@ export function OutboundView({
         </section>
 
         <section className="group">
-          <h2 className="h">{t('outbound.archive_section')}</h2>
+          <div className="line" style={{ minHeight: 0 }}>
+            <h2 className="h" style={{ margin: 0 }}>{t('outbound.archive_section')}</h2>
+            {queuedFiles > 0 && <Tag>{t('progress.queued', queuedFiles)}</Tag>}
+          </div>
           {rows.length === 0 ? (
             <p className="k">{t('outbound.archive_empty')}</p>
           ) : (
             rows.map((row) => {
-              const activeProg = progressFile?.id === row.id ? progressFile : null;
+              const activeProg = findWriting(progressFiles, progressFile, row.id);
               const isGoing = activeProg !== null || row.filing.state === '';
               const isFiled = !isGoing && row.filing.state === 'city.filed';
               const isFailed = !isGoing && !isFiled;
@@ -179,6 +187,8 @@ export function OutboundPage({ embedded = false }: { embedded?: boolean } = {}) 
       session={session}
       rows={outboundQuery.data ?? []}
       progressFile={progress.file}
+      progressFiles={progress.files}
+      queuedFiles={progress.queued_files}
       onBack={embedded ? undefined : () => go({ page: 'settings' })}
       onStopOutbound={() => void send({ do: 'StopOutbound' })}
       onOpenRecording={(id) => go({ page: 'reader', id })}

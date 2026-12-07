@@ -6,9 +6,9 @@ import type { State } from '$proto/State';
 import type { TopicSummary } from '$proto/TopicSummary';
 import {
   go,
+  importFiles,
   langName,
   openIdentitySheet,
-  pick,
   progressSource,
   send,
   sessionSource,
@@ -325,9 +325,7 @@ export function HomePage() {
       onStart={() => void send({ do: 'Start' })}
       onSetup={(setup) => void send({ do: 'Setup', setup })}
       onImport={() => {
-        void pick().then((path) => {
-          if (path) void send({ do: 'Import', path });
-        });
+        void importFiles();
       }}
       onHost={() => {
         if (!state.me) {

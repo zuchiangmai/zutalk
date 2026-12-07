@@ -9,8 +9,9 @@ import type { Session } from '$proto/Session';
 import type { State } from '$proto/State';
 import type { Tally } from '$proto/Tally';
 import { EMPTY, mockBus } from '../dev/mock';
-import { removeWithUndo, send } from '../src/bus/act';
+import { importFiles, listenFileDrop, pickImportPaths, removeWithUndo, send } from '../src/bus/act';
 import {
+  EMPTY_PROGRESS,
   frameSource,
   levelSource,
   NOTICE_MAX_ITEMS,
@@ -122,10 +123,9 @@ describe('bus channel and state semantics', () => {
     expect(routeSource.getSnapshot()).toEqual({ page: 'live' });
 
     const progress: Progress = {
+      ...EMPTY_PROGRESS,
+      refines: [{ id: 'rec-9', step: 'translating', done: 2, of: 6 }],
       refine: { id: 'rec-9', step: 'translating', done: 2, of: 6 },
-      file: null,
-      move_old: null,
-      title: null,
     };
     take({ kind: 'Signal', is: { seq: 1, signal: { of: 'Progress', is: progress } } });
     const stats: Tally = { counts: [{ name: 'frame.made', n: 42 }], peaks: [], spreads: [], queues: [] };
@@ -861,5 +861,65 @@ describe('mockBus contract across all 10 queries and key commands', () => {
     } finally {
       stop();
     }
+  });
+
+  it('pickImportPaths, importFiles, and mockBus Import dispatch multi-file imports without hijacking Session or route', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadWindow = 'window' in g;
+    const prevWindow = g.window;
+    let dialogResult: unknown = ['clips/one.wav', 'clips/two.m4a'];
+    let lastOptions: Record<string, unknown> | null = null;
+    const internals = {
+      invoke: async (cmd: string, args?: { options?: Record<string, unknown> }) => {
+        if (cmd === 'plugin:dialog|open') {
+          lastOptions = args?.options ?? null;
+          return dialogResult;
+        }
+        return null;
+      },
+    };
+    g.__TAURI_INTERNALS__ = internals;
+    if (!hadWindow) {
+      g.window = { __TAURI_INTERNALS__: internals };
+    }
+    const bus = mockBus(true);
+    const stop = startBus(bus);
+    go({ page: 'library', month: null });
+    try {
+      const beforeSession = sessionSource.getSnapshot();
+      expect(beforeSession).not.toBeNull();
+
+      const ok = await importFiles();
+      expect(ok).toBe(true);
+      expect(lastOptions).toMatchObject({ multiple: true, directory: false });
+      expect(routeSource.getSnapshot()).toEqual({ page: 'library', month: null });
+      expect(sessionSource.getSnapshot()?.id).toBe(beforeSession?.id);
+      expect(progressSource.getSnapshot().imports.length).toBe(2);
+
+      dialogResult = null;
+      const cancelledPaths = await pickImportPaths();
+      expect(cancelledPaths).toEqual([]);
+      expect(await importFiles()).toBe(false);
+    } finally {
+      delete g.__TAURI_INTERNALS__;
+      if (hadWindow) {
+        g.window = prevWindow;
+      } else {
+        delete g.window;
+      }
+      stop();
+    }
+  });
+
+  it('listenFileDrop returns a safe cleanup callback when outside Tauri', () => {
+    const hovers: boolean[] = [];
+    const drops: string[][] = [];
+    const unlisten = listenFileDrop(
+      (h) => hovers.push(h),
+      (p) => drops.push(p),
+    );
+    unlisten();
+    expect(hovers).toEqual([]);
+    expect(drops).toEqual([]);
   });
 });

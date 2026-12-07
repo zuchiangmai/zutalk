@@ -20,7 +20,7 @@ import {
 } from '../bus';
 import { Icon } from '../ds/icons';
 import { Button, Card, Pill, Tag } from '../ds/primitives';
-import { refineStatusView } from '../ds/stateView';
+import { findWriting, refineStatusView } from '../ds/stateView';
 import { FileArchiveCard } from './FileArchiveCard';
 import { TranscriptList } from './TranscriptList';
 import { exportExtension, exportLabel, exportersFor } from './exports';
@@ -40,7 +40,9 @@ function isKeyError(code?: string): boolean {
 
 export type ResultViewProps = {
   recording: RecordingView;
-  progressRefine: Writing | null;
+  progressRefine?: Writing | null;
+  progressRefines?: readonly Writing[];
+  progressImports?: readonly Writing[];
   progressTitle?: Writing | null;
   exporters: readonly string[];
   onChangeTitle: (text: string) => void;
@@ -67,7 +69,9 @@ export type ResultViewProps = {
 /** Pure presentational post-recording Result & Refine page (Result.dc.html + Refine.dc.html). */
 export function ResultView({
   recording,
-  progressRefine,
+  progressRefine = null,
+  progressRefines = [],
+  progressImports = [],
   progressTitle = null,
   exporters,
   onChangeTitle,
@@ -92,7 +96,9 @@ export function ResultView({
     setTitleDraft(row.title);
   }, [row.id, row.title]);
 
-  const activeWork = progressRefine?.id === row.id ? progressRefine : null;
+  const activeImport = findWriting(progressImports, null, row.id);
+  const activeRefine = findWriting(progressRefines, progressRefine, row.id);
+  const activeWork = activeImport ?? activeRefine;
   const refineView = activeWork
     ? {
         kind: 'refining' as const,
@@ -218,7 +224,9 @@ export function ResultView({
                 ))}
               </span>
               <span className="shimmer" style={{ fontSize: 12.5 }}>
-                {t('result.refining', word('step code', refineView.stepCode ?? 'closing'))}
+                {activeImport
+                  ? `${t('import.active')} · ${word('step code', activeImport.step)}`
+                  : t('result.refining', word('step code', refineView.stepCode ?? 'closing'))}
               </span>
               {typeof refineView.of === 'number' && refineView.of > 0 && (
                 <span className="num k">
@@ -342,6 +350,8 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
       key={recording.row.id}
       recording={recording}
       progressRefine={progress.refine}
+      progressRefines={progress.refines}
+      progressImports={progress.imports}
       progressTitle={progress.title}
       exporters={state?.exporters ?? ['markdown', 'srt', 'vtt', 'audio']}
       onChangeTitle={(text) => void send({ do: 'Change', id, change: { what: 'Title', text } })}

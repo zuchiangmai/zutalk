@@ -261,6 +261,13 @@
   display: flex;
   flex-wrap: nowrap;
 }
+.zt-shell[data-drop='on'] {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+.zt-shell[data-drop='on'] > .main {
+  background: var(--wash);
+}
 .side {
   flex: 0 0 268px;
   width: 268px;
@@ -420,6 +427,22 @@
 }
 .row-m .tag {
   margin-left: auto;
+}
+.side-lanes {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 8px 0;
+}
+.side-lane {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 11px;
 }
 .side-foot {
   flex: none;

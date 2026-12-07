@@ -3,14 +3,17 @@ import { VList, type VListHandle } from 'virtua';
 import type { LibraryFilter } from '$proto/LibraryFilter';
 import type { LibraryRow } from '$proto/LibraryRow';
 import type { LibrarySummary } from '$proto/LibrarySummary';
+import type { Progress } from '$proto/Progress';
 import type { Query } from '$proto/Query';
 import type { SearchHit } from '$proto/SearchHit';
 import {
   clock,
   formatMonth,
   go,
+  importFiles,
   langName,
   langSource,
+  progressSource,
   removeWithUndo,
   stateSource,
   t,
@@ -21,6 +24,7 @@ import {
 } from '../bus';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
+import { findWriting } from '../ds/stateView';
 
 /** Page size for monthly library queries, matching core LIBRARY_PAGE_DEFAULT_ROWS (P3.md §3.4). */
 export const LIBRARY_PAGE_ROWS = 50;
@@ -98,6 +102,7 @@ export type LibraryViewProps = {
   summary: LibrarySummary | null;
   activeMonth: string | null;
   rows: readonly LibraryRow[];
+  progress?: Progress;
   hasMore: boolean;
   loading: boolean;
   error?: string | null;
@@ -106,6 +111,7 @@ export type LibraryViewProps = {
   searchText: string;
   searchHits: readonly SearchHit[] | null;
   tzOffsetMin: number;
+  onImport?: () => void;
   onSearchChange: (text: string) => void;
   onFilterChange: (next: LibraryFilter) => void;
   onSelectMonth: (month: string) => void;
@@ -119,6 +125,7 @@ export function LibraryView({
   summary,
   activeMonth,
   rows,
+  progress,
   hasMore,
   loading,
   error = null,
@@ -127,6 +134,7 @@ export function LibraryView({
   searchText,
   searchHits,
   tzOffsetMin,
+  onImport,
   onSearchChange,
   onFilterChange,
   onSelectMonth,
@@ -173,6 +181,11 @@ export function LibraryView({
         <span className="num" style={{ fontSize: 14, color: 'var(--ink3)' }}>
           {totalCount}
         </span>
+        <span className="spacer" />
+        <Pill quiet onClick={onImport}>
+          <Icon name="upload" size="s" />
+          {t('import')}
+        </Pill>
       </header>
 
       <div className="lib-top">
@@ -345,68 +358,81 @@ export function LibraryView({
                 itemSize={LIBRARY_ROW_ESTIMATE_PX}
                 onScroll={handleScroll}
               >
-                {(row, index) => (
-                  <div key={row.id} data-lib-row-index={index} className="lrow">
-                    <span className="num">{formatRowTime(row.started, tzOffsetMin)}</span>
-                    <div className="lrow-main">
+                {(row, index) => {
+                  const activeImport = findWriting(progress?.imports, null, row.id);
+                  const activeRefine = findWriting(progress?.refines, progress?.refine, row.id);
+                  return (
+                    <div key={row.id} data-lib-row-index={index} className="lrow">
+                      <span className="num">{formatRowTime(row.started, tzOffsetMin)}</span>
+                      <div className="lrow-main">
+                        <button
+                          type="button"
+                          className="lrow-title-btn"
+                          title={row.title || row.preview || t('untitled')}
+                          onClick={() => onOpenRecording(row.id)}
+                        >
+                          <span className="lrow-t">{row.title || row.preview || t('untitled')}</span>
+                        </button>
+                        {row.tags.length > 0 ? (
+                          <div className="lrow-s lrow-tags">
+                            {row.tags.map((tag, tagIdx) => (
+                              <span key={`${tag.label}:${tag.at_ms}:${tagIdx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                {tagIdx > 0 && <span aria-hidden="true">·</span>}
+                                <button
+                                  type="button"
+                                  className="lrow-tag-btn"
+                                  onClick={() =>
+                                    onFilterChange({
+                                      ...filter,
+                                      tag: filter.tag === tag.label ? null : tag.label,
+                                    })
+                                  }
+                                >
+                                  {tag.label}
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          row.title && row.preview && <span className="lrow-s">{row.preview}</span>
+                        )}
+                      </div>
+                      <span className="set-v">
+                        <span className="k">
+                          {row.spoken.map((l) => langName(l, l)).join(' · ')}
+                        </span>
+                        {row.filed && <Tag tone="out">{t('code.city.filed')}</Tag>}
+                        {activeImport ? (
+                          <Tag tone="ok" title={word('step code', activeImport.step)}>
+                            {t('import.active')}
+                          </Tag>
+                        ) : activeRefine ? (
+                          <Tag tone="ok" title={word('step code', activeRefine.step)}>
+                            {t('refine.refining')}
+                          </Tag>
+                        ) : row.refine_failed ? (
+                          <Tag tone="warn" title={word('code', row.refine_failed)}>
+                            {t('refine.failed')}
+                          </Tag>
+                        ) : row.draft ? (
+                          <Tag>{t('draft')}</Tag>
+                        ) : null}
+                      </span>
+                      <span className="num" style={{ textAlign: 'right' }}>
+                        {clock(row.length_ms)}
+                      </span>
                       <button
                         type="button"
-                        className="lrow-title-btn"
-                        title={row.title || row.preview || t('untitled')}
-                        onClick={() => onOpenRecording(row.id)}
+                        className="icon-btn"
+                        aria-label={t('act.remove')}
+                        title={t('act.remove')}
+                        onClick={() => onRemoveRecording(row.id)}
                       >
-                        <span className="lrow-t">{row.title || row.preview || t('untitled')}</span>
+                        <Icon name="trash" size="s" />
                       </button>
-                      {row.tags.length > 0 ? (
-                        <div className="lrow-s lrow-tags">
-                          {row.tags.map((tag, tagIdx) => (
-                            <span key={`${tag.label}:${tag.at_ms}:${tagIdx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                              {tagIdx > 0 && <span aria-hidden="true">·</span>}
-                              <button
-                                type="button"
-                                className="lrow-tag-btn"
-                                onClick={() =>
-                                  onFilterChange({
-                                    ...filter,
-                                    tag: filter.tag === tag.label ? null : tag.label,
-                                  })
-                                }
-                              >
-                                {tag.label}
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        row.title && row.preview && <span className="lrow-s">{row.preview}</span>
-                      )}
                     </div>
-                    <span className="set-v">
-                      <span className="k">
-                        {row.spoken.map((l) => langName(l, l)).join(' · ')}
-                      </span>
-                      {row.filed && <Tag tone="out">{t('code.city.filed')}</Tag>}
-                      {row.refine_failed && (
-                        <Tag tone="warn" title={word('code', row.refine_failed)}>
-                          {t('refine.failed')}
-                        </Tag>
-                      )}
-                      {row.draft && !row.refine_failed && <Tag>{t('draft')}</Tag>}
-                    </span>
-                    <span className="num" style={{ textAlign: 'right' }}>
-                      {clock(row.length_ms)}
-                    </span>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label={t('act.remove')}
-                      title={t('act.remove')}
-                      onClick={() => onRemoveRecording(row.id)}
-                    >
-                      <Icon name="trash" size="s" />
-                    </button>
-                  </div>
-                )}
+                  );
+                }}
               </VList>
 
               {hasMore && (
@@ -433,6 +459,7 @@ const EMPTY_FILTER: LibraryFilter = {
 /** Bus-connected All Recordings library page. */
 export function LibraryPage({ initialMonth = null }: { initialMonth?: string | null }) {
   const state = useSource(stateSource);
+  const progress = useSource(progressSource);
   useSource(langSource);
   const tzOffsetMin = useMemo(() => localTzOffsetMin(), []);
   const summaryQuery = useQuery({ view: 'LibrarySummary', tz_offset_min: tzOffsetMin });
@@ -524,6 +551,7 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
       summary={summaryQuery.data}
       activeMonth={activeMonth}
       rows={rows}
+      progress={progress}
       hasMore={hasMore}
       loading={browseLoading}
       error={debouncedSearch ? searchQuery.error : browseError}
@@ -532,6 +560,7 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
       searchText={searchText}
       searchHits={debouncedSearch ? (searchQuery.data?.hits ?? []) : null}
       tzOffsetMin={tzOffsetMin}
+      onImport={() => void importFiles()}
       onSearchChange={setSearchText}
       onFilterChange={handleFilterChange}
       onSelectMonth={handleSelectMonth}

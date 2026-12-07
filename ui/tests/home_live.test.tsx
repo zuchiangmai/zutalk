@@ -9,7 +9,7 @@ import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import type { Status } from '$proto/Status';
 import { EMPTY } from '../dev/mock';
-import { resetChannel } from '../src/bus/channel';
+import { EMPTY_PROGRESS, resetChannel } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
 import { HomeView } from '../src/pages/HomePage';
 import { LiveCaptions } from '../src/pages/LiveCaptions';
@@ -56,10 +56,8 @@ describe('HomeView', () => {
   };
 
   const progress: Progress = {
-    refine: null,
-    file: null,
+    ...EMPTY_PROGRESS,
     move_old: { id: 'old-1', step: 'moving', done: 41, of: 175 },
-    title: null,
   };
 
   it('starts recording, updates unified languages/sound/device setup, imports, and shows 0.8 migration status', () => {
@@ -182,6 +180,37 @@ describe('HomeView', () => {
     fireEvent.click(mutedTrigger);
     fireEvent.click(screen.getByRole('menuitemradio', { name: '系统默认（Built-in Mic）' }));
     expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Mic', device: null }));
+  });
+
+  it('keeps Import enabled while a live recording session is active', () => {
+    const onImport = vi.fn();
+    const activeSession: Session = {
+      id: 'live-1',
+      started: 1_760_000_000_000,
+      status: { is: 'Recording' },
+      outbound: false,
+      viewers: 0,
+      event_title: null,
+    };
+    render(
+      <HomeView
+        state={baseState}
+        session={activeSession}
+        progress={progress}
+        onStart={vi.fn()}
+        onSetup={vi.fn()}
+        onImport={onImport}
+        onHost={vi.fn()}
+        onGoLive={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    const importBtn = screen.getByRole('button', { name: 'Import' }) as HTMLButtonElement;
+    const hostBtn = screen.getByRole('button', { name: 'Host a session' }) as HTMLButtonElement;
+    expect(importBtn.disabled).toBe(false);
+    expect(hostBtn.disabled).toBe(true);
+    fireEvent.click(importBtn);
+    expect(onImport).toHaveBeenCalledTimes(1);
   });
 });
 

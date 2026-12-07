@@ -7,7 +7,7 @@ import type { State } from '$proto/State';
 import type { Topic } from '$proto/Topic';
 import type { TopicSummary } from '$proto/TopicSummary';
 import { EMPTY } from '../dev/mock';
-import { resetChannel } from '../src/bus/channel';
+import { EMPTY_PROGRESS, resetChannel } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
 import { HomeView } from '../src/pages/HomePage';
 import {
@@ -397,7 +397,7 @@ describe('KnowledgeView', () => {
 });
 
 describe('HomeView topic selector', () => {
-  const baseProgress: Progress = { refine: null, file: null, move_old: null, title: null };
+  const baseProgress: Progress = EMPTY_PROGRESS;
 
   it('adds and removes selected topics, shows always hint, opens knowledge base, and enforces 8-topic cap', () => {
     const onSetup = vi.fn<(setup: Setup) => void>();

@@ -14,12 +14,14 @@ import type { Tally } from '$proto/Tally';
 import type { Water } from '$proto/Water';
 import { EMPTY } from '../dev/mock';
 import {
+  EMPTY_PROGRESS,
+  flushPendingSignals,
   NOTICE_AUTO_DISMISS_MS,
   resetChannel,
   startBus,
   type NoticeItem,
 } from '../src/bus/channel';
-import { routeSource, type Route } from '../src/bus/route';
+import { go, routeSource, type Route } from '../src/bus/route';
 import { ui } from '../src/bus/words';
 import { CONFIRM_ARM_TIMEOUT_MS, confirmStep, InlineConfirm } from '../src/ds/primitives';
 import { healthView, keyFromView, refineStatusView, sessionStatusView } from '../src/ds/stateView';
@@ -238,6 +240,58 @@ describe('Sidebar', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: 'Local only' }));
     expect(onOpenIdentity).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Import button enabled while recording and renders multi-slot per-row steps plus lane summary strip', () => {
+    const onImport = vi.fn();
+    const rows = [
+      { ...makeRow('imp-1', now - 1_000, 'Keynote audio'), draft: true },
+      { ...makeRow('ref-2', now - 2_000, 'Workshop Q&A'), draft: true },
+    ];
+    render(
+      <Sidebar
+        recent={rows}
+        summary={{ total: 2, months: [] }}
+        session={{
+          id: 'live-1',
+          started: now - 15_000,
+          status: { is: 'Recording' },
+          outbound: false,
+          viewers: 0,
+          event_title: null,
+        }}
+        progress={{
+          ...EMPTY_PROGRESS,
+          imports: [
+            { id: 'imp-1', step: 'decoding', done: 1, of: 2 },
+            { id: 'imp-x', step: 'sealing', done: 1, of: 2 },
+          ],
+          refines: [{ id: 'ref-2', step: 'transcribing', done: 2, of: 5 }],
+          files: [{ id: 'file-1', step: 'audio', done: 1, of: 3 }],
+          queued_imports: 1,
+          queued_refines: 3,
+          queued_files: 2,
+        }}
+        liveElapsedMs={15_000}
+        route={{ page: 'reader', id: 'imp-1' }}
+        me="did:zu:demo"
+        nowMs={now}
+        onGo={vi.fn()}
+        onImport={onImport}
+        onOpenSearch={vi.fn()}
+      />,
+    );
+
+    const importBtn = screen.getByRole('button', { name: 'Import' }) as HTMLButtonElement;
+    expect(importBtn.disabled).toBe(false);
+    fireEvent.click(importBtn);
+    expect(onImport).toHaveBeenCalledTimes(1);
+
+    expect(screen.getByText('Decoding')).toBeTruthy();
+    expect(screen.getByText('Transcribing')).toBeTruthy();
+    expect(screen.getByText('1 queued')).toBeTruthy();
+    expect(screen.getByText('3 queued')).toBeTruthy();
+    expect(screen.getByText('2 queued')).toBeTruthy();
   });
 });
 
@@ -523,6 +577,87 @@ describe('Standalone Settings workspace inside Shell', () => {
       expect(routeSource.getSnapshot()).toEqual({ page: 'home' });
       expect(container.querySelector('[data-workspace="app"]')).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Search recordings' })).toBeTruthy();
+    } finally {
+      stop();
+    }
+  });
+
+  it('supports global file drag-and-drop without hijacking route and renders TopBar live timer return pill on non-live routes', async () => {
+    const sent: Command[] = [];
+    let emit: (e: import('$proto/Event').Event) => void = () => {};
+    const stop = startBus({
+      send: async (cmd) => {
+        sent.push(cmd);
+      },
+      query: async (q): Promise<QueryReply> => {
+        if (q.view === 'LibrarySummary') {
+          return { version: 1, value: { view: 'LibrarySummary', data: { total: 1, months: [] } } };
+        }
+        return { version: 1, value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } } };
+      },
+      listen(on) {
+        emit = on;
+        on({ kind: 'State', is: EMPTY });
+        return () => {};
+      },
+    });
+
+    try {
+      const { container } = render(<Shell />);
+      const shellEl = container.querySelector('.zt-shell')!;
+
+      act(() => {
+        emit({
+          kind: 'Signal',
+          is: {
+            seq: 1,
+            signal: {
+              of: 'Session',
+              is: {
+                id: 'live-99',
+                started: Date.now() - 45_000,
+                status: { is: 'Recording' },
+                outbound: false,
+                viewers: 0,
+                event_title: null,
+              },
+            },
+          },
+        });
+        flushPendingSignals();
+      });
+      expect(routeSource.getSnapshot()).toEqual({ page: 'live' });
+
+      act(() => {
+        go({ page: 'library', month: null });
+      });
+      expect(routeSource.getSnapshot()).toEqual({ page: 'library', month: null });
+
+      const f1 = new File(['audio-1'], 'morning.wav', { type: 'audio/wav' });
+      const f2 = new File(['audio-2'], 'panel.m4a', { type: 'audio/mp4' });
+      Object.defineProperty(f1, 'path', { value: 'recordings/morning.wav' });
+
+      fireEvent.dragEnter(shellEl, {
+        dataTransfer: { types: ['Files'], files: [f1, f2] },
+      });
+      expect(shellEl.getAttribute('data-drop')).toBe('on');
+
+      fireEvent.drop(shellEl, {
+        dataTransfer: { types: ['Files'], files: [f1, f2] },
+      });
+      expect(shellEl.getAttribute('data-drop')).toBeNull();
+      expect(sent).toContainEqual({
+        do: 'Import',
+        paths: ['recordings/morning.wav', 'panel.m4a'],
+      });
+      expect(routeSource.getSnapshot()).toEqual({ page: 'library', month: null });
+
+      const topBarReturn = container.querySelector('header.top .pill.on') as HTMLButtonElement | null;
+      expect(topBarReturn).not.toBeNull();
+      expect(topBarReturn?.querySelector('.dot.live')).toBeTruthy();
+      expect(topBarReturn?.textContent).toContain('Back to recording');
+      fireEvent.click(topBarReturn!);
+      expect(routeSource.getSnapshot()).toEqual({ page: 'live' });
     } finally {
       stop();
     }

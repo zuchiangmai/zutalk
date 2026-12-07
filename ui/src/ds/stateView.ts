@@ -2,7 +2,17 @@ import type { From } from '$proto/From';
 import type { Health } from '$proto/Health';
 import type { RefineStatus } from '$proto/RefineStatus';
 import type { Status } from '$proto/Status';
+import type { Writing } from '$proto/Writing';
 import type { Key } from '../bus/words';
+
+/** Finds active `Writing` work for `id` in a multi-slot lane array, falling back to a single slot. */
+export function findWriting(
+  lane: readonly Writing[] | undefined,
+  single: Writing | null | undefined,
+  id: string,
+): Writing | null {
+  return lane?.find((item) => item.id === id) ?? (single?.id === id ? single : null);
+}
 
 function exhaustive(value: never): never {
   throw new Error(`Unhandled variant: ${JSON.stringify(value)}`);

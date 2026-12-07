@@ -31,7 +31,7 @@ for doc in AGENTS.md scripts/build/prompts/common.md; do
   done < <(perl -ne 'while (/`((?:docs|scripts|ui|core|app|server|log)\/[A-Za-z0-9_.\-\/]+)`/g) { print "$1\n" unless $1 =~ /\*/; }' "$doc")
 done
 
-if grep -En 'sibling `zulangue`|The 0\.8 app is in `(~/Zuzalu/|/Users/[^/]+/Zuzalu/)zulangue`|Code comments go in\s*$|short English, about why\.' AGENTS.md scripts/build/prompts/common.md >/dev/null; then
+if grep -En 'sibling `zulangue`|The 0\.8 app is in `(~/Zuzalu/|[^`]*Zuzalu/)zulangue`|Code comments go in\s*$|short English, about why\.' AGENTS.md scripts/build/prompts/common.md >/dev/null; then
   fail "AGENTS.md or common.md contains retired split-repo or inline-comment prompt text" "Point 0.9 to ~/Zuzalu/zutalk (0.8 on release/0.8) and require Rust /// doc-comments instead of inline // comments."
 fi
 

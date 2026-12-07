@@ -14,7 +14,7 @@ import type { Writing } from '$proto/Writing';
 import { EMPTY } from '../dev/mock';
 import { type Bus, noticesSource, resetChannel, startBus } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
-import { parseLineIndex, ReaderPage } from '../src/pages/ReaderPage';
+import { parseLineIndex, ReaderPage, ReaderView } from '../src/pages/ReaderPage';
 import { REFINE_STEPS, ResultPage, ResultView, refineStepIndex } from '../src/pages/ResultPage';
 import {
   chunksForRange,
@@ -670,5 +670,76 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(capCanvasRule).not.toMatch(/justify-content:\s*flex-end/);
     const capWinCapsRule = css.slice(css.indexOf('.cap-win .caps {'), css.indexOf('.cap-win.rows .caps {'));
     expect(capWinCapsRule).toMatch(/margin-top:\s*auto/);
+  });
+
+  it('resolves multi-slot progressImports and progressRefines in ResultView and ReaderView', () => {
+    const rec = makeRecording({
+      row: { ...makeRecording().row, id: 'slot-2', draft: true, audio: true },
+      refine: { is: 'Draft', why: null },
+    });
+    const baseHandlers = {
+      onChangeTitle: vi.fn(),
+      onRefine: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onOpenReader: vi.fn(),
+      onCopy: vi.fn(),
+      onExport: vi.fn(),
+      onEditLine: vi.fn(),
+      onEditSpeaker: vi.fn(),
+      onAddNote: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <ResultView
+        recording={rec}
+        progressRefine={{ id: 'slot-1', step: 'uploading', done: 1, of: 5 }}
+        progressImports={[{ id: 'slot-2', step: 'decoding', done: 1, of: 2 }]}
+        exporters={EMPTY.exporters}
+        {...baseHandlers}
+      />,
+    );
+    expect(screen.getByText('Importing · Decoding')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Refine' })).toBeNull();
+
+    rerender(
+      <ResultView
+        recording={rec}
+        progressRefine={{ id: 'slot-1', step: 'uploading', done: 1, of: 5 }}
+        progressRefines={[
+          { id: 'slot-1', step: 'uploading', done: 1, of: 5 },
+          { id: 'slot-2', step: 'translating', done: 3, of: 5 },
+        ]}
+        exporters={EMPTY.exporters}
+        {...baseHandlers}
+      />,
+    );
+    expect(screen.getByText('Refining · Translating')).toBeTruthy();
+    expect(screen.getByText('3 / 5')).toBeTruthy();
+
+    cleanup();
+    render(
+      <ReaderView
+        recording={rec}
+        progressRefine={{ id: 'slot-1', step: 'uploading', done: 1, of: 5 }}
+        progressImports={[{ id: 'slot-2', step: 'sealing', done: 2, of: 2 }]}
+        exporters={EMPTY.exporters}
+        isRecordingThis={false}
+        onChangeTitle={vi.fn()}
+        onEditLine={vi.fn()}
+        onEditSpeaker={vi.fn()}
+        onAddNote={vi.fn()}
+        onEditNote={vi.fn()}
+        onRemoveNote={vi.fn()}
+        onRefine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onCopy={vi.fn()}
+        onExport={vi.fn()}
+        onDestroyAudio={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Importing · Saving audio')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    expect((screen.getByRole('button', { name: 'Destroy audio' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

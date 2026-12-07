@@ -1,11 +1,13 @@
 import type { LibraryRow } from '$proto/LibraryRow';
 import type { LibrarySummary } from '$proto/LibrarySummary';
+import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
 import { shortDid } from '../bus/identity';
 import type { Route } from '../bus/route';
-import { clock, formatMonth, langName, t } from '../bus/words';
+import { clock, formatMonth, langName, t, word } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Tag } from '../ds/primitives';
+import { findWriting } from '../ds/stateView';
 
 /** Sidebar shows at most 12 recent recordings; older recordings fold into monthly counts (P3.md §3.4). */
 export const LIBRARY_SIDEBAR_RECENT_ROWS = 12;
@@ -61,6 +63,7 @@ export type SidebarProps = {
   recent: readonly LibraryRow[];
   summary: LibrarySummary | null;
   session: Session | null;
+  progress?: Progress;
   liveElapsedMs?: number;
   spokenLanguages?: readonly string[];
   route: Route;
@@ -69,6 +72,7 @@ export type SidebarProps = {
   hasUpdate?: boolean;
   nowMs?: number;
   onGo: (route: Route) => void;
+  onImport?: () => void;
   onOpenSearch: () => void;
   onOpenIdentity?: () => void;
 };
@@ -77,6 +81,7 @@ export function Sidebar({
   recent,
   summary,
   session,
+  progress,
   liveElapsedMs = 0,
   spokenLanguages = [],
   route,
@@ -85,6 +90,7 @@ export function Sidebar({
   hasUpdate = false,
   nowMs = Date.now(),
   onGo,
+  onImport,
   onOpenSearch,
   onOpenIdentity,
 }: SidebarProps) {
@@ -98,19 +104,39 @@ export function Sidebar({
       ? me.replace(/^did:zu:|^@/, '').slice(0, 1).toUpperCase() || 'Z'
       : 'L';
   const identityLabel = me ? (handle ? `@${handle}` : shortDid(me)) : t('identity.local');
+  const importActive = progress?.imports.length ?? 0;
+  const importQueued = progress?.queued_imports ?? 0;
+  const refineActive = progress?.refines.length || (progress?.refine ? 1 : 0);
+  const refineQueued = progress?.queued_refines ?? 0;
+  const fileActive = progress?.files.length || (progress?.file ? 1 : 0);
+  const fileQueued = progress?.queued_files ?? 0;
+  const hasLaneActivity =
+    importActive + importQueued + refineActive + refineQueued + fileActive + fileQueued > 0;
 
   return (
     <aside className="side">
       <div className="side-top">
         <span className="word">ZuTalk</span>
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label={t('nav.new')}
-          onClick={() => onGo({ page: 'home' })}
-        >
-          <Icon name="plus" />
-        </button>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('import')}
+            title={t('import')}
+            onClick={onImport}
+          >
+            <Icon name="upload" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('nav.new')}
+            title={t('nav.new')}
+            onClick={() => onGo({ page: 'home' })}
+          >
+            <Icon name="plus" />
+          </button>
+        </div>
       </div>
 
       <button type="button" className="search" aria-label={t('search')} onClick={onOpenSearch}>
@@ -149,6 +175,9 @@ export function Sidebar({
             {rows.map((r) => {
               const active =
                 (route.page === 'reader' || route.page === 'result') && route.id === r.id;
+              const activeWork =
+                findWriting(progress?.imports, null, r.id) ??
+                findWriting(progress?.refines, progress?.refine, r.id);
               return (
                 <button
                   key={r.id}
@@ -163,7 +192,9 @@ export function Sidebar({
                     <span className="num">{clock(r.length_ms)}</span>
                     <span>{r.spoken.map((l) => langName(l, l)).join(' · ')}</span>
                     {r.filed && <Icon name="arrow-up-right" size="s" label={t('code.city.filed')} />}
-                    {r.refine_failed ? (
+                    {activeWork ? (
+                      <Tag tone="ok">{word('step code', activeWork.step)}</Tag>
+                    ) : r.refine_failed ? (
                       <Tag tone="danger">{t('refine.failed')}</Tag>
                     ) : r.draft ? (
                       <Tag>{t('draft')}</Tag>
@@ -213,6 +244,35 @@ export function Sidebar({
           <span className="n">{totalCount}</span>
         </button>
       </nav>
+
+      {hasLaneActivity && (
+        <div className="side-lanes" role="status">
+          {(importActive > 0 || importQueued > 0) && (
+            <span className="side-lane">
+              <Tag tone="ok">
+                {t('import.active')} <span className="num">{importActive}</span>
+              </Tag>
+              {importQueued > 0 && <span className="k num">{t('progress.queued', importQueued)}</span>}
+            </span>
+          )}
+          {(refineActive > 0 || refineQueued > 0) && (
+            <span className="side-lane">
+              <Tag tone="ok">
+                {t('refine.refining')} <span className="num">{refineActive}</span>
+              </Tag>
+              {refineQueued > 0 && <span className="k num">{t('progress.queued', refineQueued)}</span>}
+            </span>
+          )}
+          {(fileActive > 0 || fileQueued > 0) && (
+            <span className="side-lane">
+              <Tag tone="out">
+                {t('step.filing')} <span className="num">{fileActive}</span>
+              </Tag>
+              {fileQueued > 0 && <span className="k num">{t('progress.queued', fileQueued)}</span>}
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="side-foot">
         <div className="side-foot-nav">

@@ -872,4 +872,86 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       stop();
     }
   });
+
+  it('OutboundView_renders_4_concurrent_archive_uploads_independently_and_queued_badge', () => {
+    const makeOutboundRow = (n: number): OutboundRow => ({
+      id: `rec-u${n}`,
+      title: `Upload slot ${n}`,
+      started: 1_760_000_000_000 + n * 1_000,
+      filing: {
+        city: 'zuchiangmai.com',
+        did: 'did:zu:zcm',
+        event: `zu://did:zu:org/ev/event/${n}`,
+        title: `Event ${n}`,
+        audio: true,
+        key: `f${n}`,
+        state: '',
+      },
+    });
+    const rows = [1, 2, 3, 4].map(makeOutboundRow);
+    const { container } = render(
+      <OutboundView
+        host={{ is: 'Idle' }}
+        session={null}
+        rows={rows}
+        progressFiles={[
+          { id: 'rec-u1', step: 'filing', done: 1, of: 4 },
+          { id: 'rec-u2', step: 'audio', done: 2, of: 4 },
+          { id: 'rec-u3', step: 'audio', done: 3, of: 4 },
+          { id: 'rec-u4', step: 'filing', done: 1, of: 2 },
+        ]}
+        queuedFiles={2}
+        onStopOutbound={vi.fn()}
+        onOpenRecording={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('2 queued')).toBeTruthy();
+    const bars = container.querySelectorAll('.outbound-row .bar i');
+    expect(bars).toHaveLength(4);
+    expect((bars[0] as HTMLElement).style.width).toBe('25%');
+    expect((bars[1] as HTMLElement).style.width).toBe('50%');
+    expect((bars[2] as HTMLElement).style.width).toBe('75%');
+    expect((bars[3] as HTMLElement).style.width).toBe('50%');
+    expect(screen.getAllByText('Uploading full audio')).toHaveLength(2);
+    expect(screen.getAllByText('Sending to archive…')).toHaveLength(2);
+  });
+
+  it('FileArchiveView_blocks_hold_while_importing_or_refining_and_resolves_progressFiles', () => {
+    const rec = makeRecording();
+    const { rerender } = render(
+      <FileArchiveView
+        recording={rec}
+        calendar={SAMPLE_CALENDAR}
+        defaultOpen
+        importing
+        signedIn
+        onLoadCity={vi.fn()}
+        onConfirmFile={vi.fn()}
+        onRequireSignIn={vi.fn()}
+      />,
+    );
+
+    const holdBtn = screen.getByRole('button', { name: 'Hold to file' }) as HTMLButtonElement;
+    expect(holdBtn.disabled).toBe(true);
+    expect(screen.getByText('The transcript is still being written')).toBeTruthy();
+
+    rerender(
+      <FileArchiveView
+        recording={rec}
+        calendar={SAMPLE_CALENDAR}
+        progressFiles={[
+          { id: 'other-slot', step: 'filing', done: 1, of: 3 },
+          { id: rec.row.id, step: 'audio', done: 2, of: 3 },
+        ]}
+        defaultOpen
+        signedIn
+        onLoadCity={vi.fn()}
+        onConfirmFile={vi.fn()}
+        onRequireSignIn={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Uploading full audio')).toBeTruthy();
+    expect(screen.getByText('2 / 3')).toBeTruthy();
+  });
 });
