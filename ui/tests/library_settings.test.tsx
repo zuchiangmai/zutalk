@@ -827,7 +827,7 @@ describe('SettingsPage', () => {
     render(<SettingsPage section="quota" />);
 
     expect(screen.getByText('Resets monthly')).toBeTruthy();
-    expect(screen.getByText('1-lane rate')).toBeTruthy();
+    expect(screen.getByText('1 caption streams')).toBeTruthy();
     expect(screen.getByText('20:00:00 left')).toBeTruthy();
 
     act(() => {
@@ -843,7 +843,7 @@ describe('SettingsPage', () => {
       });
     });
 
-    expect(screen.getByText('3-lane rate')).toBeTruthy();
+    expect(screen.getByText('3 caption streams')).toBeTruthy();
     expect(screen.getByText('6:40:00 left')).toBeTruthy();
 
     act(() => {
@@ -859,7 +859,45 @@ describe('SettingsPage', () => {
       });
     });
 
-    expect(screen.getByText('3-lane rate')).toBeTruthy();
+    expect(screen.getByText('3 caption streams')).toBeTruthy();
     expect(screen.getByText('6:40:00 left')).toBeTruthy();
+  });
+
+  it('allows filtering LibraryView by any language via searchable LanguagePickerMenu with keyboard nav and Escape dismissal', () => {
+    const onFilterChange = vi.fn();
+    render(
+      <LibraryView
+        summary={{ total: 1, months: [{ month: '2026-11', count: 1 }] }}
+        activeMonth="2026-11"
+        rows={[makeRow(0)]}
+        hasMore={false}
+        loading={false}
+        filter={{ draft_only: false, audio_only: false, filed_only: false, language: null, tag: null }}
+        languages={['zh', 'en', 'th', 'fr', 'de', 'es', 'ja', 'ko', 'vi', 'ar', 'ru']}
+        searchText=""
+        searchHits={null}
+        tzOffsetMin={0}
+        onSearchChange={vi.fn()}
+        onFilterChange={onFilterChange}
+        onSelectMonth={vi.fn()}
+        onLoadMore={vi.fn()}
+        onOpenRecording={vi.fn()}
+        onRemoveRecording={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Language' }));
+    const searchInput = screen.getByRole('searchbox', { name: 'Language' });
+    expect(document.activeElement).toBe(searchInput);
+
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' });
+    fireEvent.change(searchInput, { target: { value: 'ja' } });
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    expect(onFilterChange).toHaveBeenCalledWith(expect.objectContaining({ language: 'ja' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Language' }));
+    expect(screen.getByRole('menu')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
   });
 });

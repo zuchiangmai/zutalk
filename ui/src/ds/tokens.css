@@ -1,9 +1,4 @@
-/* 4seas + ZuTalk Design Tokens — offline-safe font stacks, light & dark themes.
-   Paper is private (on this device only). The inverse band (.band) means "leaving this device".
-   Orange (--live) means actively capturing audio only; red (--danger) means irreversible only. */
-
 :root {
-  /* 4seas brand palette */
   --c-forest-900: #004A33;
   --c-forest-800: #005E3F;
   --c-forest-700: #006A47;
@@ -26,7 +21,6 @@
   --c-ink-100: #F3F3F3;
   --c-paper: #FFFFFF;
 
-  /* Spacing scale (4px base) */
   --s-1: 4px;
   --s-2: 8px;
   --s-3: 12px;
@@ -35,7 +29,6 @@
   --s-6: 24px;
   --s-8: 32px;
 
-  /* Radii */
   --r-xs: 4px;
   --r-sm: 8px;
   --r-md: 12px;
@@ -43,7 +36,6 @@
   --r-xl: 20px;
   --r-pill: 999px;
 
-  /* Motion */
   --dur-fast: 120ms;
   --dur-base: 200ms;
   --dur-slow: 420ms;
@@ -70,8 +62,8 @@ body[data-window="captions"] > #root {
   --sunk: #EDF5F1;
   --raise: #fff;
   --ink: #0A0A0A;
-  --ink2: #49534F;
-  --ink3: #66706B;
+  --ink2: #3A4440;
+  --ink3: #525E58;
   --line: rgba(0, 74, 51, 0.12);
   --line2: rgba(0, 74, 51, 0.22);
   --accent: var(--c-forest-700, #006A47);
@@ -83,7 +75,7 @@ body[data-window="captions"] > #root {
   --live: #F2600C;
   --danger: #C00511;
   --danger-soft: rgba(192, 5, 17, 0.07);
-  --warn: #A85B00;
+  --warn: #8A4800;
   --warn-soft: rgba(242, 96, 12, 0.11);
   --out: var(--c-forest-700, #006A47);
   --on-out: #D8FAE8;
@@ -92,13 +84,13 @@ body[data-window="captions"] > #root {
   --out-sweep: #8EF2C4;
   --shadow: 0 12px 32px rgba(0, 74, 51, 0.12);
   --shadow-sm: 0 1px 2px rgba(0, 74, 51, 0.06), 0 4px 12px rgba(0, 74, 51, 0.08);
-  /* Offline-safe font stacks matching System.dc.html without external network imports */
   --f-ui: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', 'Segoe UI', sans-serif;
+  --sans: var(--f-ui);
   --f-read: 'LXGW WenKai', 'LXGW WenKai TC', 'Kaiti SC', 'STKaiti', 'Inter', serif;
   --f-num: 'Oxanium', 'Inter', sans-serif;
   --e-out: cubic-bezier(0.16, 1, 0.3, 1);
   --e-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-  font: 13px/1.5 var(--f-ui);
+  font: 14px/1.5 var(--f-ui);
   color: var(--ink);
   background: var(--paper);
   -webkit-font-smoothing: antialiased;
@@ -112,8 +104,8 @@ body[data-window="captions"] > #root {
   --sunk: #073528;
   --raise: #0A3B2D;
   --ink: #F1FDF7;
-  --ink2: rgba(216, 250, 232, 0.76);
-  --ink3: rgba(216, 250, 232, 0.58);
+  --ink2: rgba(216, 250, 232, 0.84);
+  --ink3: rgba(216, 250, 232, 0.70);
   --line: rgba(142, 242, 196, 0.14);
   --line2: rgba(142, 242, 196, 0.26);
   --accent: #8EF2C4;
@@ -150,7 +142,7 @@ body[data-window="captions"] > #root {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .zt *,
+  .zt *:not(.hold .fill):not(.ring .fg),
   .zt *::before,
   .zt *::after {
     animation: none !important;

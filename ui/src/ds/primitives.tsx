@@ -1,4 +1,11 @@
-import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 
 /** Armed inline confirmation resets to idle after 4 s to prevent accidental destructive taps (P3.md §3.4). */
 export const CONFIRM_ARM_TIMEOUT_MS = 4_000;
@@ -17,7 +24,6 @@ export function confirmStep(state: ConfirmState, event: ConfirmEvent, now: numbe
   if (event.is === 'Timeout' || event.is === 'Cancel') {
     return { next: { is: 'idle' }, confirmed: false };
   }
-  // event.is === 'Press'
   if (state.is === 'idle') {
     return { next: { is: 'armed', since: now }, confirmed: false };
   }
@@ -192,11 +198,19 @@ type LanguagePickerMenuProps = {
   items: readonly LanguagePickerItem[];
   searchLabel: string;
   onSelect: (code: string) => void;
+  onClose?: () => void;
 };
 
 /** Searchable popup menu for choosing from 60+ speech and translation languages. */
-export function LanguagePickerMenu({ items, searchLabel, onSelect }: LanguagePickerMenuProps) {
+export function LanguagePickerMenu({ items, searchLabel, onSelect, onClose }: LanguagePickerMenuProps) {
   const [query, setQuery] = useState('');
+  const [activeIdx, setActiveIdx] = useState(0);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   const needle = query.trim().toLowerCase();
   const filtered = needle
     ? items.filter(
@@ -207,11 +221,82 @@ export function LanguagePickerMenu({ items, searchLabel, onSelect }: LanguagePic
       )
     : items;
 
+  const safeIdx = filtered.length > 0 ? Math.min(activeIdx, filtered.length - 1) : -1;
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [needle, items.length]);
+
+  useEffect(() => {
+    if (inputRef.current) {
+      inputRef.current.focus();
+    } else {
+      itemRefs.current[0]?.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPointerDown = (e: Event) => {
+      const target = e.target;
+      if (menuRef.current && target instanceof Node && !menuRef.current.contains(target)) {
+        onCloseRef.current?.();
+      }
+    };
+    const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current?.();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onDocKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown, true);
+    };
+  }, []);
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filtered.length > 0) {
+        const next = (safeIdx + 1) % filtered.length;
+        setActiveIdx(next);
+        itemRefs.current[next]?.scrollIntoView?.({ block: 'nearest' });
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filtered.length > 0) {
+        const next = (safeIdx - 1 + filtered.length) % filtered.length;
+        setActiveIdx(next);
+        itemRefs.current[next]?.scrollIntoView?.({ block: 'nearest' });
+      }
+      return;
+    }
+    if (e.key === 'Enter' && safeIdx >= 0 && filtered[safeIdx]) {
+      e.preventDefault();
+      onSelect(filtered[safeIdx].code);
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose?.();
+    }
+  };
+
   return (
-    <div className="pop menu lang-menu" role="menu">
+    <div ref={menuRef} className="pop menu lang-menu" role="menu" onKeyDown={handleKeyDown}>
       {items.length > 5 && (
         <div className="lang-menu-search">
           <input
+            ref={inputRef}
             type="search"
             className="field"
             aria-label={searchLabel}
@@ -222,14 +307,18 @@ export function LanguagePickerMenu({ items, searchLabel, onSelect }: LanguagePic
         </div>
       )}
       <div className="lang-menu-list">
-        {filtered.map((item) => (
+        {filtered.map((item, idx) => (
           <button
             key={item.code}
+            ref={(el) => {
+              itemRefs.current[idx] = el;
+            }}
             type="button"
             role="menuitem"
-            className="menu-i"
+            className={`menu-i${idx === safeIdx ? ' on' : ''}`}
             lang={item.code}
             dir="auto"
+            onMouseEnter={() => setActiveIdx(idx)}
             onClick={() => onSelect(item.code)}
           >
             <span>{item.nativeName}</span>

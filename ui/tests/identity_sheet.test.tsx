@@ -281,12 +281,11 @@ describe('IdentitySheet bus state machine and UI flows', () => {
       openIdentitySheet('create');
     });
 
-    const handleInput = screen.getByLabelText('Handle') as HTMLInputElement;
+    const handleInput = screen.getByLabelText('Username') as HTMLInputElement;
     const submitBtn = screen.getByRole('button', { name: 'Create identity' }) as HTMLButtonElement;
 
-    // Invalid handle shows validation alert and blocks submit.
     fireEvent.change(handleInput, { target: { value: 'A!' } });
-    expect(screen.getByRole('alert').textContent).toContain('Not a valid handle');
+    expect(screen.getByRole('alert').textContent).toContain('Not a valid username');
     expect(submitBtn.disabled).toBe(true);
     fireEvent.submit(handleInput.closest('form')!);
     expect(sent).toHaveLength(0);
@@ -340,6 +339,12 @@ describe('IdentitySheet bus state machine and UI flows', () => {
 
     expect(keyInput.type).toBe('password');
     expect(keyInput.autocomplete).toBe('off');
+
+    const toggleBtn = screen.getByRole('button', { name: 'Show' });
+    fireEvent.click(toggleBtn);
+    expect(keyInput.type).toBe('text');
+    fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
+    expect(keyInput.type).toBe('password');
 
     fireEvent.change(didInput, { target: { value: 'did:zu:7kq2mxw4abcdef1234f9a' } });
     fireEvent.change(keyInput, { target: { value: 'zTestRecoveryKey123' } });

@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import type { ContentTag } from '$proto/ContentTag';
 import type { Note } from '$proto/Note';
 import type { RecordingView } from '$proto/RecordingView';
@@ -32,6 +41,28 @@ import { exportExtension, exportLabel, exportersFor } from './exports';
 
 /** Max timestamp distance (ms) to accept an already-loaded line for a tag jump before fetching the target chunk. */
 const TAG_JUMP_TOLERANCE_MS = 30_000;
+
+/** Transcript font size bounds (px) and persistence key for ReaderView. */
+export const READER_FONT_MIN_PX = 15;
+export const READER_FONT_MAX_PX = 30;
+export const READER_FONT_DEFAULT_PX = 17;
+export const READER_FONT_STEP_PX = 2;
+export const READER_FONT_STORAGE_KEY = 'zutalk.reader.fontPx';
+
+function clampReaderFontPx(px: number): number {
+  return Math.min(READER_FONT_MAX_PX, Math.max(READER_FONT_MIN_PX, Math.round(px)));
+}
+
+function readStoredReaderFontPx(): number {
+  try {
+    const raw = globalThis.localStorage?.getItem(READER_FONT_STORAGE_KEY);
+    if (!raw) return READER_FONT_DEFAULT_PX;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampReaderFontPx(parsed) : READER_FONT_DEFAULT_PX;
+  } catch {
+    return READER_FONT_DEFAULT_PX;
+  }
+}
 
 function isKeyError(code?: string): boolean {
   if (!code) return false;
@@ -128,19 +159,20 @@ export function ReaderView({
   const [tab, setTab] = useState<'transcript' | 'notes'>(initialTab);
   const [selectedTake, setSelectedTake] = useState<number>(initialTake ?? recording.take);
   const [titleDraft, setTitleDraft] = useState(row.title);
-  const [titleMenuOpen, setTitleMenuOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<'more' | 'title' | 'export' | null>(null);
+  const [fontPx, setFontPx] = useState<number>(() => readStoredReaderFontPx());
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const titleMenuRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const pendingTagAtMsRef = useRef<number | null>(null);
   const [activeLangs, setActiveLangs] = useState<string[]>(recording.shown);
-  const [exportOpen, setExportOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
   const [focusLineKey, setFocusLineKey] = useState<string | null>(highlightLineKey);
   const [scrollToIndex, setScrollToIndex] = useState<number | null>(() =>
     parseLineIndex(highlightLineKey),
   );
   const loadedLinesRef = useRef<[string, Said][]>([]);
 
-  // Notes tab editing state
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [editingNoteDraft, setEditingNoteDraft] = useState('');
   const [newNoteDraft, setNewNoteDraft] = useState('');
@@ -151,10 +183,41 @@ export function ReaderView({
   }, [row.id, row.title]);
 
   useEffect(() => {
-    setTitleMenuOpen(false);
+    setOpenMenu(null);
     setActiveTag(null);
     pendingTagAtMsRef.current = null;
   }, [row.id]);
+
+  useEffect(() => {
+    if (openMenu === null) return;
+    const activeContainer = () => {
+      if (openMenu === 'more') return moreMenuRef.current;
+      if (openMenu === 'title') return titleMenuRef.current;
+      return exportMenuRef.current;
+    };
+    const onPointerDown = (e: Event) => {
+      const target = e.target;
+      const box = activeContainer();
+      if (box && target instanceof Node && !box.contains(target)) {
+        setOpenMenu(null);
+      }
+    };
+    const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onDocKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown, true);
+    };
+  }, [openMenu]);
 
   useEffect(() => {
     setSelectedTake(initialTake ?? recording.take);
@@ -229,9 +292,25 @@ export function ReaderView({
   };
 
   const toggleLang = (lang: string) => {
-    setActiveLangs((prev) =>
-      prev.includes(lang) ? prev.filter((x) => x !== lang) : [...prev, lang],
-    );
+    setActiveLangs((prev) => {
+      if (prev.includes(lang)) {
+        return prev.length <= 1 ? prev : prev.filter((x) => x !== lang);
+      }
+      const next = [...prev, lang];
+      return recording.shown
+        .filter((x) => next.includes(x))
+        .concat(next.filter((x) => !recording.shown.includes(x)));
+    });
+  };
+
+  const updateFontPx = (next: number) => {
+    const clamped = clampReaderFontPx(next);
+    setFontPx(clamped);
+    try {
+      globalThis.localStorage?.setItem(READER_FONT_STORAGE_KEY, String(clamped));
+    } catch {
+      return;
+    }
   };
 
   const commitNoteEdit = (note: Note) => {
@@ -286,7 +365,6 @@ export function ReaderView({
         row.length_ms > 0 &&
         Math.abs(said.t0 - tag.at_ms) > TAG_JUMP_TOLERANCE_MS
       ) {
-        // Estimate row index proportionally so VList loads the target chunk without scanning all chunks.
         const est = Math.min(totalTakeLines - 1, Math.max(0, Math.floor((tag.at_ms / row.length_ms) * totalTakeLines)));
         setScrollToIndex(est);
         pendingTagAtMsRef.current = tag.at_ms;
@@ -314,22 +392,22 @@ export function ReaderView({
   };
 
   return (
-    <article className="doc">
+    <article className="doc" style={{ '--reader-font-px': `${fontPx}px` } as CSSProperties}>
       <div className="doc-head-bar">
         <span className="spacer" />
         <Seg options={tabOptions} value={tab} onChange={setTab} ariaLabel={t('notes')} />
         {!isRecordingThis && (
-          <div style={{ position: 'relative' }}>
+          <div ref={moreMenuRef} style={{ position: 'relative' }}>
             <button
               type="button"
               className="icon-btn"
               aria-label={t('reader.more')}
-              aria-expanded={moreOpen}
-              onClick={() => setMoreOpen((v) => !v)}
+              aria-expanded={openMenu === 'more'}
+              onClick={() => setOpenMenu((prev) => (prev === 'more' ? null : 'more'))}
             >
               <Icon name="more" filled />
             </button>
-            {moreOpen && (
+            {openMenu === 'more' && (
               <div className="pop pop-right menu" role="menu">
                 {row.audio && (
                   <div style={{ padding: '6px 8px', display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -337,7 +415,7 @@ export function ReaderView({
                       label={t('act.destroy')}
                       confirmLabel={t('confirm.destroy')}
                       onConfirm={() => {
-                        setMoreOpen(false);
+                        setOpenMenu(null);
                         onDestroyAudio();
                       }}
                     />
@@ -350,7 +428,7 @@ export function ReaderView({
                   role="menuitem"
                   className="menu-i danger"
                   onClick={() => {
-                    setMoreOpen(false);
+                    setOpenMenu(null);
                     onRemove();
                   }}
                 >
@@ -363,7 +441,7 @@ export function ReaderView({
         )}
       </div>
 
-      <div className="title-row">
+      <div className="title-row" ref={titleMenuRef}>
         <input
           className={row.title_by === 'Hand' ? 'title' : 'title auto'}
           type="text"
@@ -380,13 +458,13 @@ export function ReaderView({
             type="button"
             className="icon-btn"
             aria-label={t('titles.pick')}
-            aria-expanded={titleMenuOpen}
-            onClick={() => setTitleMenuOpen((v) => !v)}
+            aria-expanded={openMenu === 'title'}
+            onClick={() => setOpenMenu((prev) => (prev === 'title' ? null : 'title'))}
           >
             <Icon name="refresh" />
           </button>
         )}
-        {titleMenuOpen && (
+        {openMenu === 'title' && (
           <div className="pop pop-right title-pop" role="menu">
             <div className="menu" style={{ minWidth: 0, padding: 0 }}>
               {recording.title_candidates.length > 0 ? (
@@ -397,7 +475,7 @@ export function ReaderView({
                     role="menuitem"
                     className="menu-i title-cand"
                     onClick={() => {
-                      setTitleMenuOpen(false);
+                      setOpenMenu(null);
                       onPickTitle?.(cand.text, cand.by);
                     }}
                   >
@@ -422,7 +500,7 @@ export function ReaderView({
                     className="menu-i"
                     disabled={isTitling}
                     onClick={() => {
-                      setTitleMenuOpen(false);
+                      setOpenMenu(null);
                       onGenerateTitle();
                     }}
                   >
@@ -537,8 +615,15 @@ export function ReaderView({
 
             {recording.shown.map((lang) => {
               const on = activeLangs.includes(lang);
+              const isLastActive = on && activeLangs.length <= 1;
               return (
-                <Pill key={lang} active={on} aria-pressed={on} onClick={() => toggleLang(lang)}>
+                <Pill
+                  key={lang}
+                  active={on}
+                  aria-pressed={on}
+                  disabled={isLastActive}
+                  onClick={() => toggleLang(lang)}
+                >
                   {langName(lang, lang)}
                 </Pill>
               );
@@ -557,16 +642,40 @@ export function ReaderView({
 
             <span className="spacer" />
 
-            <div style={{ position: 'relative' }}>
+            <div className="reader-font-ctrl" role="group" aria-label={t('captions.size')}>
               <Pill
-                active={exportOpen}
-                aria-expanded={exportOpen}
-                onClick={() => setExportOpen((v) => !v)}
+                quiet
+                aria-label={t('captions.font_smaller')}
+                title={t('captions.font_smaller')}
+                disabled={fontPx <= READER_FONT_MIN_PX}
+                onClick={() => updateFontPx(fontPx - READER_FONT_STEP_PX)}
+              >
+                A-
+              </Pill>
+              <span className="num k" aria-hidden="true">
+                {fontPx}
+              </span>
+              <Pill
+                quiet
+                aria-label={t('captions.font_larger')}
+                title={t('captions.font_larger')}
+                disabled={fontPx >= READER_FONT_MAX_PX}
+                onClick={() => updateFontPx(fontPx + READER_FONT_STEP_PX)}
+              >
+                A+
+              </Pill>
+            </div>
+
+            <div ref={exportMenuRef} style={{ position: 'relative' }}>
+              <Pill
+                active={openMenu === 'export'}
+                aria-expanded={openMenu === 'export'}
+                onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
               >
                 {t('act.export')}
                 <Icon name="chevron-down" size="s" />
               </Pill>
-              {exportOpen && (
+              {openMenu === 'export' && (
                 <div className="pop pop-right menu" role="menu">
                   {exportersFor(exporters, recording.audio_ext).map((exp) => (
                     <button
@@ -575,7 +684,7 @@ export function ReaderView({
                       role="menuitem"
                       className="menu-i"
                       onClick={() => {
-                        setExportOpen(false);
+                        setOpenMenu(null);
                         onExport(exp, activeLangs);
                       }}
                     >

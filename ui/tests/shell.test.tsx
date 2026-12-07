@@ -12,7 +12,7 @@ import type { RefineStatus } from '$proto/RefineStatus';
 import type { Status } from '$proto/Status';
 import type { Tally } from '$proto/Tally';
 import type { Water } from '$proto/Water';
-import { EMPTY } from '../dev/mock';
+import { DEFAULT_CAPTION_PREFS, EMPTY } from '../dev/mock';
 import {
   NOTICE_AUTO_DISMISS_MS,
   resetChannel,
@@ -523,6 +523,131 @@ describe('Standalone Settings workspace inside Shell', () => {
       expect(routeSource.getSnapshot()).toEqual({ page: 'home' });
       expect(container.querySelector('[data-workspace="app"]')).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Search recordings' })).toBeTruthy();
+    } finally {
+      stop();
+    }
+  });
+
+  it('renders Turn Off Click-Through in unlock bar, resolves CommandPalette titles without raw IDs, and toggles Sidebar drawer', async () => {
+    vi.useFakeTimers();
+    const sent: Command[] = [];
+    const recentRows: LibraryRow[] = [
+      {
+        id: 'rec-human-99',
+        started: Date.UTC(2026, 10, 25, 10, 0),
+        length_ms: 120_000,
+        title: 'Afternoon tea discussion',
+        title_by: 'Hand',
+        tags: [],
+        topics: [],
+        preview: 'Opening words',
+        spoken: ['en'],
+        draft: false,
+        audio: true,
+        filed: false,
+        refine_failed: null,
+      },
+    ];
+    const clickThroughCaption = {
+      ...structuredClone(DEFAULT_CAPTION_PREFS),
+      scene: 'SelfView' as const,
+      scenes: {
+        ...structuredClone(DEFAULT_CAPTION_PREFS).scenes,
+        self_view: {
+          ...structuredClone(DEFAULT_CAPTION_PREFS).scenes.self_view,
+          click_through: true,
+        },
+      },
+    };
+    const stop = startBus({
+      send: async (cmd) => {
+        sent.push(cmd);
+      },
+      query: async (q): Promise<QueryReply> => {
+        if (q.view === 'LibraryRecent') {
+          return {
+            version: 1,
+            value: { view: 'LibraryPage', data: { total: 1, rows: recentRows, has_more: false } },
+          };
+        }
+        if (q.view === 'Search') {
+          return {
+            version: 1,
+            value: {
+              view: 'Search',
+              data: {
+                hits: [
+                  {
+                    recording_id: 'rec-human-99',
+                    kind: 'Line',
+                    key: 'k2',
+                    lang: 'en',
+                    snippet: 'Tea kettle boiled cleanly',
+                  },
+                ],
+                truncated: false,
+              },
+            },
+          };
+        }
+        if (q.view === 'LibrarySummary') {
+          return { version: 1, value: { view: 'LibrarySummary', data: { total: 1, months: [] } } };
+        }
+        return { version: 1, value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } } };
+      },
+      listen(on) {
+        on({
+          kind: 'State',
+          is: {
+            ...EMPTY,
+            captions: true,
+            setup: { ...EMPTY.setup, caption: clickThroughCaption },
+          },
+        });
+        return () => {};
+      },
+    });
+
+    try {
+      const { container } = render(<Shell />);
+
+      const unlockBtn = screen.getByRole('button', { name: 'Turn Off Click-Through' });
+      fireEvent.click(unlockBtn);
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          do: 'Setup',
+          setup: expect.objectContaining({
+            caption: expect.objectContaining({
+              scenes: expect.objectContaining({
+                self_view: expect.objectContaining({ click_through: false }),
+              }),
+            }),
+          }),
+        }),
+      );
+
+      const drawerBtn = screen.getByRole('button', { name: 'All recordings' });
+      expect(drawerBtn.getAttribute('aria-expanded')).toBe('false');
+      fireEvent.click(drawerBtn);
+      expect(container.querySelector('.side.open')).toBeTruthy();
+
+      const searchTrigger = screen.getByRole('button', { name: 'Search recordings' });
+      searchTrigger.focus();
+      fireEvent.click(searchTrigger);
+      const searchBox = screen.getByRole('searchbox', { name: 'Search recordings' });
+      fireEvent.change(searchBox, { target: { value: 'kettle' } });
+      await act(async () => {
+        vi.advanceTimersByTime(SEARCH_DEBOUNCE_MS + 10);
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('Tea kettle boiled cleanly')).toBeTruthy();
+      expect(screen.getAllByText('Afternoon tea discussion').length).toBeGreaterThanOrEqual(1);
+      expect(screen.queryByText('rec-human-99')).toBeNull();
+
+      fireEvent.keyDown(searchBox, { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.activeElement).toBe(searchTrigger);
     } finally {
       stop();
     }

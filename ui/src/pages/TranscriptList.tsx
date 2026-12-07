@@ -104,7 +104,7 @@ function isImeComposing(e: KeyboardEvent): boolean {
 
 function hasActiveTextSelection(): boolean {
   const sel = globalThis.window?.getSelection?.();
-  return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+  return Boolean(sel && sel.toString().length > 0);
 }
 
 function findCoveredRowKeys(container: HTMLElement, selection: Selection): string[] {
@@ -745,8 +745,10 @@ export function TranscriptList({
             editingSpeaker.label === said.speaker &&
             editingSpeaker.label !== '';
           const visibleTranslations = activeLangs.filter(
-            (lang) => lang !== said.language && lang in said.translations,
+            (lang) => lang !== said.language && Boolean(said.translations[lang]),
           );
+          const showOriginal =
+            activeLangs.includes(said.language) || visibleTranslations.length === 0;
           const rowSpans: HighlightSpan[] = rowNotes
             .filter((n): n is Note & { quote: string } => Boolean(n.quote))
             .map((n) => ({ noteKey: n.key, quote: n.quote, noted: Boolean(n.text) }));
@@ -854,70 +856,85 @@ export function TranscriptList({
               </div>
 
               <div>
-                {isEditingOriginal ? (
-                  <textarea
-                    className="editing"
-                    aria-label={t('correct')}
-                    rows={2}
-                    value={editingLine.draft}
-                    autoFocus
-                    onChange={(e) =>
-                      setEditingLine((prev) => (prev ? { ...prev, draft: e.target.value } : null))
-                    }
-                    onKeyDown={(e) => {
-                      if (isImeComposing(e)) return;
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        skipLineBlurRef.current = true;
+                {showOriginal &&
+                  (isEditingOriginal ? (
+                    <textarea
+                      className="editing"
+                      aria-label={t('correct')}
+                      rows={2}
+                      value={editingLine.draft}
+                      autoFocus
+                      onChange={(e) =>
+                        setEditingLine((prev) => (prev ? { ...prev, draft: e.target.value } : null))
+                      }
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          skipLineBlurRef.current = true;
+                          commitLineEdit();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          skipLineBlurRef.current = true;
+                          setEditingLine(null);
+                        }
+                      }}
+                      onBlur={() => {
+                        if (skipLineBlurRef.current) {
+                          skipLineBlurRef.current = false;
+                          return;
+                        }
                         commitLineEdit();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        skipLineBlurRef.current = true;
-                        setEditingLine(null);
-                      }
-                    }}
-                    onBlur={() => {
-                      if (skipLineBlurRef.current) {
-                        skipLineBlurRef.current = false;
-                        return;
-                      }
-                      commitLineEdit();
-                    }}
-                  />
-                ) : (
-                  <p
-                    className="said"
-                    lang={said.language}
-                    dir="auto"
-                    title={onEditLine ? t('correct') : undefined}
-                    onClick={() => {
-                      if (!onEditLine || hasActiveTextSelection()) return;
-                      setEditingLine({
-                        lineKey,
-                        language: said.language,
-                        original: said.text,
-                        draft: said.text,
-                      });
-                    }}
-                  >
-                    <span className={said.via.text === 'unclear' ? 'unclear' : undefined}>
-                      {renderSegments(said.text, rowSpans, lineKey)}
-                    </span>
-                    {said.via.text === 'hand' && <Tag className="tag-inline">{t('via.hand')}</Tag>}
-                    {said.via.text === 'unclear' && (
-                      <Tag tone="warn" className="tag-inline">
-                        {t('via.unclear')}
-                      </Tag>
-                    )}
-                    {said.incomplete && (
-                      <Tag tone="warn" className="tag-inline">
-                        {t('via.incomplete')}
-                      </Tag>
-                    )}
-                  </p>
-                )}
+                      }}
+                    />
+                  ) : (
+                    <p
+                      className="said"
+                      lang={said.language}
+                      dir="auto"
+                      tabIndex={onEditLine ? 0 : undefined}
+                      title={onEditLine ? t('correct') : undefined}
+                      onClick={() => {
+                        if (!onEditLine || hasActiveTextSelection()) return;
+                        setEditingLine({
+                          lineKey,
+                          language: said.language,
+                          original: said.text,
+                          draft: said.text,
+                        });
+                      }}
+                      onKeyDown={(e) => {
+                        if (!onEditLine || isImeComposing(e)) return;
+                        if (e.key === 'Enter') {
+                          if (hasActiveTextSelection()) return;
+                          e.preventDefault();
+                          setEditingLine({
+                            lineKey,
+                            language: said.language,
+                            original: said.text,
+                            draft: said.text,
+                          });
+                        }
+                      }}
+                    >
+                      <span className={said.via.text === 'unclear' ? 'unclear' : undefined}>
+                        {renderSegments(said.text, rowSpans, lineKey)}
+                      </span>
+                      {said.via.text === 'hand' && <Tag className="tag-inline">{t('via.hand')}</Tag>}
+                      {said.via.text === 'unclear' && (
+                        <Tag tone="warn" className="tag-inline">
+                          {t('via.unclear')}
+                        </Tag>
+                      )}
+                      {said.incomplete && (
+                        <Tag tone="warn" className="tag-inline">
+                          {t('via.incomplete')}
+                        </Tag>
+                      )}
+                    </p>
+                  ))}
 
-                {visibleTranslations.map((trLang) => {
+                {visibleTranslations.map((trLang, trIdx) => {
                   const trText = said.translations[trLang] ?? '';
                   const trVia = said.via[trLang];
                   const isEditingTr =
@@ -964,6 +981,7 @@ export function TranscriptList({
                       className="tr"
                       lang={trLang}
                       dir="auto"
+                      tabIndex={onEditLine ? 0 : undefined}
                       title={onEditLine ? t('correct') : undefined}
                       onClick={() => {
                         if (!onEditLine || hasActiveTextSelection()) return;
@@ -974,12 +992,30 @@ export function TranscriptList({
                           draft: trText,
                         });
                       }}
+                      onKeyDown={(e) => {
+                        if (!onEditLine || isImeComposing(e)) return;
+                        if (e.key === 'Enter') {
+                          if (hasActiveTextSelection()) return;
+                          e.preventDefault();
+                          setEditingLine({
+                            lineKey,
+                            language: trLang,
+                            original: trText,
+                            draft: trText,
+                          });
+                        }
+                      }}
                     >
                       <span className={trVia === 'unclear' ? 'unclear' : undefined}>
                         {renderSegments(trText, rowSpans, lineKey)}
                       </span>
                       {trVia === 'hand' && <Tag className="tag-inline">{t('via.hand')}</Tag>}
                       {trVia === 'unclear' && <Tag tone="warn">{t('via.unclear')}</Tag>}
+                      {!showOriginal && trIdx === 0 && said.incomplete && (
+                        <Tag tone="warn" className="tag-inline">
+                          {t('via.incomplete')}
+                        </Tag>
+                      )}
                     </p>
                   );
                 })}

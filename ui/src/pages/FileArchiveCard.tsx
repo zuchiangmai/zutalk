@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { Calendar } from '$proto/Calendar';
 import type { HostEvent } from '$proto/HostEvent';
 import type { RecordingView } from '$proto/RecordingView';
@@ -89,13 +89,14 @@ export function FileArchiveView({
   const [graceRemainingSec, setGraceRemainingSec] = useState<number>(
     Math.ceil(FILE_GRACE_MS / 1_000),
   );
+  const [showHoldHint, setShowHoldHint] = useState(false);
 
-  // Track active recording id so a switch cancels timers and never files the wrong recording.
   const activeIdRef = useRef(row.id);
   activeIdRef.current = row.id;
   const prevRowIdRef = useRef(row.id);
+  const holdStartedAtRef = useRef<number | null>(null);
+  const ignoreNextClickHintRef = useRef(false);
 
-  // Keep latest callback and payload in refs so grace timer fires with the exact chosen options.
   const confirmRef = useRef(onConfirmFile);
   confirmRef.current = onConfirmFile;
 
@@ -138,17 +139,17 @@ export function FileArchiveView({
   const payloadRef = useRef({ path: resolvedEvent?.path ?? null, audio: effectiveAudio });
   payloadRef.current = { path: resolvedEvent?.path ?? null, audio: effectiveAudio };
 
-  // Reset all local state whenever the card switches to a different recording id.
   useEffect(() => {
     if (prevRowIdRef.current === row.id) return;
     prevRowIdRef.current = row.id;
+    holdStartedAtRef.current = null;
+    setShowHoldHint(false);
     setPhase(deriveInitialPhase(recording, progressFile, defaultOpen));
     setIncludeAudio(row.audio);
     setSelectedEventPath(hostEvent?.event ?? recording.filed?.event ?? null);
     setGraceRemainingSec(Math.ceil(FILE_GRACE_MS / 1_000));
   }, [row.id, row.audio, recording, progressFile, defaultOpen, hostEvent]);
 
-  // Synchronize external server filing truth into local state machine.
   useEffect(() => {
     if (recording.filed?.state === 'city.filed') {
       setPhase((p) => filePhaseStep(p, { is: 'ServerFiled' }));
@@ -165,16 +166,16 @@ export function FileArchiveView({
     if (!row.audio) setIncludeAudio(false);
   }, [row.audio]);
 
-  // 1.4 s hold timer
   useEffect(() => {
     if (phase !== 'holding') return;
     const id = setTimeout(() => {
+      holdStartedAtRef.current = null;
+      setShowHoldHint(false);
       setPhase((p) => filePhaseStep(p, { is: 'HoldComplete' }));
     }, HOLD_TO_FILE_MS);
     return () => clearTimeout(id);
   }, [phase, row.id]);
 
-  // 8 s undoable grace timer — dispatches Command::File ONLY when this timer expires without Undo.
   useEffect(() => {
     if (phase !== 'grace') return;
     const targetRowId = row.id;
@@ -214,11 +215,46 @@ export function FileArchiveView({
       onRequireSignIn();
       return;
     }
+    holdStartedAtRef.current = Date.now();
+    ignoreNextClickHintRef.current = true;
+    setShowHoldHint(false);
     setPhase((p) => filePhaseStep(p, { is: 'HoldStart' }));
   };
 
   const cancelHold = () => {
+    const startedAt = holdStartedAtRef.current;
+    holdStartedAtRef.current = null;
+    if (phase === 'holding' && startedAt !== null && Date.now() - startedAt < HOLD_TO_FILE_MS) {
+      setShowHoldHint(true);
+    }
     setPhase((p) => filePhaseStep(p, { is: 'HoldCancel' }));
+  };
+
+  const handleHoldPointerDown = (e: PointerEvent<HTMLButtonElement>) => {
+    if (typeof e.currentTarget.setPointerCapture === 'function') {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        return;
+      }
+    }
+    startHold();
+  };
+
+  const handleHoldPointerEnd = (e: PointerEvent<HTMLButtonElement>) => {
+    if (
+      typeof e.currentTarget.hasPointerCapture === 'function' &&
+      typeof e.currentTarget.releasePointerCapture === 'function'
+    ) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        return;
+      }
+    }
+    cancelHold();
   };
 
   const handleHoldKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
@@ -232,6 +268,21 @@ export function FileArchiveView({
     if (e.key !== ' ' && e.key !== 'Enter') return;
     e.preventDefault();
     cancelHold();
+  };
+
+  const handleHoldClick = () => {
+    if (ignoreNextClickHintRef.current) {
+      ignoreNextClickHintRef.current = false;
+      return;
+    }
+    if (!canHold) return;
+    if (!signedIn) {
+      onRequireSignIn();
+      return;
+    }
+    if (phase === 'review') {
+      setShowHoldHint(true);
+    }
   };
 
   const summaryText = effectiveAudio
@@ -365,7 +416,6 @@ export function FileArchiveView({
     );
   }
 
-  // phase === 'review' || phase === 'holding'
   const holding = phase === 'holding';
   const estMb = estimateAudioMb(row.length_ms);
 
@@ -430,12 +480,12 @@ export function FileArchiveView({
           type="button"
           className={`btn lg hold${holding ? ' holding' : ''}`}
           disabled={!canHold}
-          onPointerDown={startHold}
-          onPointerUp={cancelHold}
-          onPointerLeave={cancelHold}
-          onPointerCancel={cancelHold}
+          onPointerDown={handleHoldPointerDown}
+          onPointerUp={handleHoldPointerEnd}
+          onPointerCancel={handleHoldPointerEnd}
           onKeyDown={handleHoldKeyDown}
           onKeyUp={handleHoldKeyUp}
+          onClick={handleHoldClick}
           onBlur={cancelHold}
         >
           <span className="fill" aria-hidden="true" />
@@ -447,6 +497,11 @@ export function FileArchiveView({
         {refining && <span className="k">{word('code', 'recording.writing')}</span>}
         {!refining && !canSubmitEvent && calendar === null && (
           <span className="k">{word('code', 'city.none')}</span>
+        )}
+        {showHoldHint && (
+          <span className="k hold-hint" role="status">
+            {t('file.hold_hint')}
+          </span>
         )}
       </div>
     </Card>

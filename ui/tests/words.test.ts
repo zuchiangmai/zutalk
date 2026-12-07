@@ -64,6 +64,28 @@ describe('words', () => {
     ui.lang = 'en';
   });
 
+  it('covers new shared copy keys across all 8 languages and natural Chinese phrasing', () => {
+    const required = [
+      'setup.spoken_auto',
+      'captions.unlock_pass',
+      'home.no_key_hint',
+      'file.hold_hint',
+      'identity.recover.show',
+      'identity.recover.hide',
+    ];
+    for (const lang of Object.keys(dicts)) {
+      for (const k of required) {
+        expect((dicts[lang] as Record<string, string>)[k], `${lang} ${k}`).toBeTruthy();
+      }
+    }
+    const zh = dicts['zh-Hans'] as Record<string, string>;
+    expect(zh['identity.create.handle']).toBe('用户名');
+    expect(zh['code.id.handle']).toBe('用户名格式不正确');
+    expect(zh['code.captions.no_key']).toBe('未登录或未配置字幕密钥');
+    expect(zh['captions.flag.pass']).toBe('鼠标穿透');
+    expect(zh['captions.unlock_pass']).toBe('关闭鼠标穿透');
+  });
+
   it('follow the first system language they have', () => {
     expect(pick(['zh-CN', 'en'])).toBe('zh-Hans');
     expect(pick(['th-TH'])).toBe('th');
