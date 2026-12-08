@@ -1,19 +1,22 @@
 //! Non-blocking caption window state machine, lock-free geometry debouncer, and geometry clamping
 //! (`P5.md` §3.4, `P5-03`).
 
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use zutalk::windows::{
-    CAPTION_GEO_DEBOUNCE_MS, CaptionWindowOp, CaptionWindowSpec, CaptionWindowTracker,
-    DEFAULT_SELF_VIEW_HEIGHT_PT, DEFAULT_SELF_VIEW_WIDTH_PT, DisplaySleep, FORCE_HIDE_OPS,
-    GeometrySample, MacCaptionPolicy, MacCollectionMode, MacWindowLevel, ScreenPoints,
-    default_scene_frame_cocoa, macos_caption_policy, physical_rect_to_cocoa_points,
-    run_display_sleep, run_geometry_saver,
+    CAPTION_GEO_DEBOUNCE_MS, CAPTION_GEO_SUPPRESS_MS, CAPTION_MIN_SCREEN_OVERLAP_PX, CaptionGeo,
+    CaptionWindowOp, CaptionWindowSpec, CaptionWindowTracker, DEFAULT_SELF_VIEW_HEIGHT_PT,
+    DEFAULT_SELF_VIEW_WIDTH_PT, DisplayInfo, DisplaySleep, FORCE_HIDE_OPS, GeometrySample,
+    MacCaptionPolicy, MacCollectionMode, MacWindowLevel, ScreenPoints, await_clean_exit_with,
+    clamp_rect_to_screens, default_scene_frame_cocoa, macos_caption_policy, ops_place_window,
+    physical_rect_to_cocoa_points, resolve_cocoa_frame, resolve_cocoa_position, run_display_sleep,
+    run_geometry_saver, run_geometry_saver_guarded,
 };
 use zutalk_core::app::proto::{
     CAPTION_MAX_EXTENT_PX, CAPTION_MIN_HEIGHT_PX, CAPTION_MIN_WIDTH_PX, CaptionPrefs, CaptionScene,
-    Command, State, WindowRect,
+    Command, Session, State, Status, WindowRect,
 };
 use zutalk_core::rt::signal::Register;
 use zutalk_core::rt::stats::Stats;
@@ -384,18 +387,24 @@ fn macos_caption_policy_never_orders_front_when_hidden_and_maps_all_eight_states
         }
     }
 
-    // Visible + fullscreen (`Stage`): floating level on active Space, maximized, ordered front.
-    for pinned in [false, true] {
-        assert_eq!(
-            macos_caption_policy(true, pinned, true),
-            MacCaptionPolicy {
-                level: MacWindowLevel::Floating,
-                collection: MacCollectionMode::ActiveSpaceAuxiliary,
-                maximize_to_visible_frame: true,
-                order_front: true,
-            }
-        );
-    }
+    assert_eq!(
+        macos_caption_policy(true, false, true),
+        MacCaptionPolicy {
+            level: MacWindowLevel::Normal,
+            collection: MacCollectionMode::ActiveSpaceAuxiliary,
+            maximize_to_visible_frame: true,
+            order_front: true,
+        }
+    );
+    assert_eq!(
+        macos_caption_policy(true, true, true),
+        MacCaptionPolicy {
+            level: MacWindowLevel::Floating,
+            collection: MacCollectionMode::ActiveSpaceAuxiliary,
+            maximize_to_visible_frame: true,
+            order_front: true,
+        }
+    );
 
     // Visible + windowed + pinned (`always_on_top == true`): status level across all Spaces.
     assert_eq!(
@@ -579,4 +588,303 @@ fn macos_collection_behavior_never_combines_can_join_all_spaces_and_move_to_acti
     let ops = tracker.diff(pinned_band);
     apply_mac_ops(&mut shown, &mut behavior, &ops);
     assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+}
+
+#[test]
+fn stage_fullscreen_never_enables_click_through_and_restores_on_exit() {
+    let mut state = State { captions: true, ..State::default() };
+    state.setup.caption.scene = CaptionScene::Stage;
+    state.setup.caption.scenes.stage.click_through = true;
+    let spec_from_state = CaptionWindowSpec::from_state(&state);
+    assert!(!spec_from_state.click_through);
+    assert!(spec_from_state.fullscreen);
+
+    let mut tracker = CaptionWindowTracker::new();
+    let direct_stage_click_through = CaptionWindowSpec {
+        shown: true,
+        scene: CaptionScene::Stage,
+        top: false,
+        always_on_top: false,
+        click_through: true,
+        fullscreen: true,
+        geometry: None,
+    };
+    let show_ops = tracker.diff(direct_stage_click_through.clone());
+    assert!(!show_ops.contains(&CaptionWindowOp::SetIgnoreCursorEvents(true)));
+    assert!(show_ops.contains(&CaptionWindowOp::SetIgnoreCursorEvents(false)));
+
+    let band_click_through = CaptionWindowSpec {
+        shown: true,
+        scene: CaptionScene::Band,
+        top: true,
+        always_on_top: true,
+        click_through: true,
+        fullscreen: false,
+        geometry: None,
+    };
+    let exit_ops = tracker.diff(band_click_through.clone());
+    assert!(exit_ops.contains(&CaptionWindowOp::SetIgnoreCursorEvents(true)));
+
+    let enter_ops = tracker.diff(direct_stage_click_through);
+    assert!(enter_ops.contains(&CaptionWindowOp::SetIgnoreCursorEvents(false)));
+    assert!(!enter_ops.contains(&CaptionWindowOp::SetIgnoreCursorEvents(true)));
+
+    let pinned_stage =
+        CaptionWindowSpec { always_on_top: true, ..CaptionWindowSpec::from_state(&state) };
+    let pin_ops = tracker.diff(pinned_stage);
+    assert_eq!(pin_ops, vec![CaptionWindowOp::SetAlwaysOnTop(true)]);
+
+    let back_to_band = tracker.diff(band_click_through);
+    assert!(back_to_band.contains(&CaptionWindowOp::SetIgnoreCursorEvents(true)));
+}
+
+#[test]
+fn clamp_rect_to_screens_rescues_unplugged_projector_onto_primary() {
+    let primary = WindowRect { x: 0, y: 0, width: 1512, height: 982 };
+    let projector = WindowRect { x: 1512, y: 0, width: 1920, height: 1080 };
+    let left_monitor = WindowRect { x: -1920, y: 0, width: 1920, height: 1080 };
+
+    let on_primary = WindowRect { x: 120, y: 180, width: 900, height: 220 };
+    assert_eq!(clamp_rect_to_screens(on_primary, &[primary], 80), on_primary);
+
+    let on_projector = WindowRect { x: 1800, y: 240, width: 900, height: 220 };
+    assert_eq!(clamp_rect_to_screens(on_projector, &[primary, projector], 80), on_projector);
+
+    let rescued_right = clamp_rect_to_screens(on_projector, &[primary], 80);
+    assert_eq!(rescued_right, WindowRect { x: 306, y: 381, width: 900, height: 220 });
+
+    let on_left = WindowRect { x: -1400, y: 200, width: 900, height: 220 };
+    assert_eq!(clamp_rect_to_screens(on_left, &[primary, left_monitor], 80), on_left);
+    assert_eq!(
+        clamp_rect_to_screens(on_left, &[primary], 80),
+        WindowRect { x: 306, y: 381, width: 900, height: 220 }
+    );
+
+    let barely_visible_x = WindowRect { x: 1460, y: 200, width: 900, height: 220 };
+    assert_eq!(
+        clamp_rect_to_screens(barely_visible_x, &[primary], 80),
+        WindowRect { x: 306, y: 381, width: 900, height: 220 }
+    );
+
+    let barely_visible_y = WindowRect { x: 200, y: 950, width: 900, height: 220 };
+    assert_eq!(
+        clamp_rect_to_screens(barely_visible_y, &[primary], 80),
+        WindowRect { x: 306, y: 381, width: 900, height: 220 }
+    );
+
+    let enough_overlap = WindowRect { x: 1432, y: 942, width: 900, height: 220 };
+    assert_eq!(clamp_rect_to_screens(enough_overlap, &[primary], 80), enough_overlap);
+
+    let oversized = WindowRect { x: 2000, y: 2000, width: 2560, height: 1440 };
+    assert_eq!(
+        clamp_rect_to_screens(oversized, &[primary], CAPTION_MIN_SCREEN_OVERLAP_PX),
+        WindowRect { x: 0, y: 0, width: 1512, height: 982 }
+    );
+}
+
+#[test]
+fn resolve_cocoa_frame_handles_mixed_dpi_and_unplugged_projector() {
+    let macbook = DisplayInfo {
+        frame: ScreenPoints { x: 0.0, y: 0.0, width: 1512.0, height: 982.0 },
+        visible: ScreenPoints { x: 0.0, y: 62.0, width: 1512.0, height: 882.0 },
+        scale: 2.0,
+    };
+    let projector_right = DisplayInfo {
+        frame: ScreenPoints { x: 1512.0, y: -98.0, width: 1920.0, height: 1080.0 },
+        visible: ScreenPoints { x: 1512.0, y: -98.0, width: 1920.0, height: 1055.0 },
+        scale: 1.0,
+    };
+    let projector_left = DisplayInfo {
+        frame: ScreenPoints { x: -1920.0, y: -98.0, width: 1920.0, height: 1080.0 },
+        visible: ScreenPoints { x: -1920.0, y: -98.0, width: 1920.0, height: 1055.0 },
+        scale: 1.0,
+    };
+
+    let projector_self = WindowRect { x: 2022, y: 812, width: 900, height: 220 };
+    let (pts, _) = resolve_cocoa_frame(projector_self, &[macbook, projector_right], 0, 982.0)
+        .expect("projector frame resolves");
+    assert_eq!(pts.width, 900.0);
+    assert_eq!(pts.height, 220.0);
+    assert_eq!(pts.x, 2022.0);
+    assert_eq!(pts.y, 982.0 - 812.0 - 220.0);
+
+    let projector_band = WindowRect { x: 1512, y: 25, width: 1920, height: 263 };
+    let (band_pts, _) = resolve_cocoa_frame(projector_band, &[macbook, projector_right], 0, 982.0)
+        .expect("projector band resolves");
+    assert_eq!(band_pts.x, 1512.0);
+    assert_eq!(band_pts.width, 1920.0);
+    assert_eq!(band_pts.height, 263.0);
+
+    let retina_self = WindowRect { x: 612, y: 1380, width: 1800, height: 440 };
+    let (retina_pts, _) = resolve_cocoa_frame(retina_self, &[macbook, projector_right], 0, 982.0)
+        .expect("retina frame resolves");
+    assert_eq!(retina_pts.width, 900.0);
+    assert_eq!(retina_pts.height, 220.0);
+    assert_eq!(retina_pts.x, 306.0);
+
+    let left_self = WindowRect { x: -1410, y: 812, width: 900, height: 220 };
+    let (left_pts, _) = resolve_cocoa_frame(left_self, &[macbook, projector_left], 0, 982.0)
+        .expect("left projector resolves");
+    assert_eq!(left_pts.x, -1410.0);
+    assert_eq!(left_pts.width, 900.0);
+    assert_eq!(left_pts.height, 220.0);
+
+    let (rescued_pts, _) =
+        resolve_cocoa_frame(left_self, &[macbook], 0, 982.0).expect("unplugged rescues");
+    assert!(rescued_pts.x >= macbook.visible.x);
+    assert!(rescued_pts.x + rescued_pts.width <= macbook.visible.x + macbook.visible.width);
+    assert!(rescued_pts.y >= macbook.visible.y);
+    assert!(rescued_pts.y + rescued_pts.height <= macbook.visible.y + macbook.visible.height);
+
+    let (pos_pts, _) =
+        resolve_cocoa_position(-1410, 812, 900.0, 220.0, &[macbook, projector_left], 0, 982.0)
+            .expect("cross-dpi position resolves");
+    assert_eq!(pos_pts.x, -1410.0);
+    assert_eq!(pos_pts.width, 900.0);
+    assert_eq!(pos_pts.height, 220.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn caption_geo_suppresses_synthetic_place_default_and_clears_stale_samples() {
+    assert!(ops_place_window(&[CaptionWindowOp::PlaceDefault {
+        scene: CaptionScene::SelfView,
+        top: false,
+    }]));
+    assert!(ops_place_window(&[CaptionWindowOp::SetFullscreen(true)]));
+    assert!(ops_place_window(&[CaptionWindowOp::SetPosition { x: 10, y: 20 }]));
+    assert!(ops_place_window(&[CaptionWindowOp::SetSize { width: 900, height: 220 }]));
+    assert!(!ops_place_window(&[CaptionWindowOp::Show, CaptionWindowOp::SetAlwaysOnTop(true)]));
+
+    let state_reg = Register::new({
+        let mut s = State { captions: true, ..State::default() };
+        s.setup.caption = CaptionPrefs::default();
+        s
+    });
+    let (geo, geo_rx) = CaptionGeo::new();
+    let sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_cb = sent.clone();
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_read = clock.clone();
+
+    let saver = tokio::spawn(run_geometry_saver_guarded(
+        geo_rx,
+        state_reg.read(),
+        geo.suppress(),
+        move || clock_read.load(Ordering::Acquire),
+        move |cmd| sent_cb.lock().unwrap().push(cmd),
+    ));
+    tokio::task::yield_now().await;
+
+    geo.suppress_at(clock.load(Ordering::Acquire), CAPTION_GEO_SUPPRESS_MS);
+    geo.seed_baseline(WindowRect { x: 300, y: 700, width: 900, height: 220 });
+    geo.note_move_at(clock.load(Ordering::Acquire) + 20, 300, 700);
+    geo.note_resize_at(clock.load(Ordering::Acquire) + 30, 900, 220);
+
+    clock.fetch_add(CAPTION_GEO_DEBOUNCE_MS + 100, Ordering::AcqRel);
+    tokio::time::sleep(Duration::from_millis(CAPTION_GEO_DEBOUNCE_MS + 100)).await;
+    assert!(sent.lock().unwrap().is_empty(), "PlaceDefault events must leave geometry: None");
+
+    clock.store(1_000 + CAPTION_GEO_SUPPRESS_MS + 50, Ordering::Release);
+    geo.note_move_at(clock.load(Ordering::Acquire), 420, 610);
+    tokio::time::sleep(Duration::from_millis(CAPTION_GEO_DEBOUNCE_MS + 50)).await;
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![Command::CaptionGeometry {
+            scene: CaptionScene::SelfView,
+            rect: WindowRect { x: 420, y: 610, width: 900, height: 220 },
+        }]
+    );
+
+    geo.note_move_at(clock.load(Ordering::Acquire) + 10, 500, 620);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    state_reg.change(|cur| {
+        let mut next = cur.clone();
+        next.setup.caption.scene = CaptionScene::Band;
+        Some(next)
+    });
+    clock.fetch_add(150, Ordering::AcqRel);
+    geo.suppress_at(clock.load(Ordering::Acquire), CAPTION_GEO_SUPPRESS_MS);
+    geo.seed_baseline(WindowRect { x: 0, y: 25, width: 1512, height: 245 });
+    clock.fetch_add(CAPTION_GEO_DEBOUNCE_MS + 50, Ordering::AcqRel);
+    tokio::time::sleep(Duration::from_millis(CAPTION_GEO_DEBOUNCE_MS + 50)).await;
+    assert_eq!(sent.lock().unwrap().len(), 1, "programmatic scene switch cancels pending drag");
+
+    clock.fetch_add(CAPTION_GEO_SUPPRESS_MS + 50, Ordering::AcqRel);
+    geo.note_move_at(clock.load(Ordering::Acquire), 0, 40);
+    tokio::time::sleep(Duration::from_millis(CAPTION_GEO_DEBOUNCE_MS + 50)).await;
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![
+            Command::CaptionGeometry {
+                scene: CaptionScene::SelfView,
+                rect: WindowRect { x: 420, y: 610, width: 900, height: 220 },
+            },
+            Command::CaptionGeometry {
+                scene: CaptionScene::Band,
+                rect: WindowRect { x: 0, y: 40, width: 1512, height: 245 },
+            },
+        ]
+    );
+
+    drop(geo);
+    saver.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn await_clean_exit_waits_for_session_clear_and_bounds_on_timeout() {
+    let reg = Register::new(Some(Session {
+        id: "rec-1".into(),
+        started: 1,
+        status: Status::Recording,
+        outbound: false,
+        viewers: 0,
+        event_title: None,
+    }));
+    let mut reading = reg.read();
+    let rec_busy = Arc::new(AtomicBool::new(true));
+    let host_waited = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(AtomicUsize::new(0));
+
+    let reg_clear = reg.clone();
+    let rec_busy_clear = rec_busy.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reg_clear.set(None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        rec_busy_clear.store(false, Ordering::Release);
+    });
+
+    let polls_read = polls.clone();
+    let rec_busy_read = rec_busy.clone();
+    let host_waited_set = host_waited.clone();
+    await_clean_exit_with(
+        move || {
+            polls_read.fetch_add(1, Ordering::AcqRel);
+            rec_busy_read.load(Ordering::Acquire)
+        },
+        move |_| async move {
+            host_waited_set.store(true, Ordering::Release);
+        },
+        &mut reading,
+        2_000,
+    )
+    .await;
+
+    assert!(reading.now().1.is_none());
+    assert!(!rec_busy.load(Ordering::Acquire));
+    assert!(host_waited.load(Ordering::Acquire));
+    assert!(polls.load(Ordering::Acquire) >= 2);
+
+    let stuck = Register::new(Some(Session {
+        id: "rec-stuck".into(),
+        started: 2,
+        status: Status::Recording,
+        outbound: true,
+        viewers: 1,
+        event_title: None,
+    }));
+    let mut stuck_reading = stuck.read();
+    let started = tokio::time::Instant::now();
+    await_clean_exit_with(|| true, |_| async {}, &mut stuck_reading, 2_000).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(2_000));
 }
