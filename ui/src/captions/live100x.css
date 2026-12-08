@@ -263,6 +263,14 @@
   color: var(--ink);
 }
 
+.live-audio-only-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
 .live-audio-only-btn {
   min-height: 44px;
   height: 44px;

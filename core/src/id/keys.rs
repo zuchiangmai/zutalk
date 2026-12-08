@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::{fmt, fs, time::Duration};
 use ts_rs::TS;
@@ -78,6 +78,12 @@ pub trait Keys: Send + Sync {
     }
     /// Records `ms` of realtime audio transmitted over a leased live-caption connection.
     fn note_live_sent_ms(&self, _ms: u64) {}
+    /// Remaining shared host rate-limit cooldown in ms (`0` when ready to dial).
+    fn busy_remaining_ms(&self) -> u64 {
+        0
+    }
+    /// Clears any active shared host rate-limit cooldown after an explicit user reconnect.
+    fn clear_busy_cooldown(&self) {}
 }
 
 /// Where secrets live when it is not the system's key store: a folder only this account may
@@ -612,6 +618,101 @@ impl SignIn {
     }
 }
 
+/// Minimum spacing in ms between consecutive background `zu-svc` POST requests to a remote host
+/// so startup bursts (`write`, `titles`, `quota`) stay well below edge proxy rate limits.
+const ZU_SVC_BG_PACE_MS: u64 = 750;
+/// Base shared host cooldown in ms after an edge proxy or host answers `429` / `busy` without
+/// a `Retry-After` header.
+const ZU_SVC_BUSY_BASE_MS: u64 = 15_000;
+/// Longest shared host cooldown in ms when repeated `429` / `busy` responses arrive without
+/// `Retry-After`.
+const ZU_SVC_BUSY_MAX_MS: u64 = 60_000;
+/// Minimum cooldown in ms when honoring a `Retry-After` header on `zu-svc` `429` / `busy`.
+const ZU_SVC_RETRY_AFTER_MIN_MS: u64 = 5_000;
+/// Maximum cooldown in ms when honoring a `Retry-After` header on `zu-svc` `429` / `busy`.
+const ZU_SVC_RETRY_AFTER_MAX_MS: u64 = 300_000;
+/// Highest exponent shift applied to `ZU_SVC_BUSY_BASE_MS` (`15s -> 30s -> 60s`).
+const ZU_SVC_BUSY_MAX_SHIFT: u32 = 2;
+
+/// Returns true when `server` points at a loopback host used by local dev/tests.
+pub(crate) fn is_local_origin(server: &str) -> bool {
+    let rest = server
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| server.trim().strip_prefix("https://"))
+        .unwrap_or(server.trim());
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.starts_with("[::1]") {
+        return true;
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+/// Computes the shared cooldown in ms for a `zu-svc` `429` / `busy` response.
+pub(crate) fn zu_svc_cooldown_ms(retry_after_s: Option<u64>, streak: u32) -> u64 {
+    if let Some(secs) = retry_after_s {
+        return secs
+            .saturating_mul(MS_PER_S)
+            .clamp(ZU_SVC_RETRY_AFTER_MIN_MS, ZU_SVC_RETRY_AFTER_MAX_MS);
+    }
+    let shift = streak.saturating_sub(1).min(ZU_SVC_BUSY_MAX_SHIFT);
+    (ZU_SVC_BUSY_BASE_MS << shift).min(ZU_SVC_BUSY_MAX_MS)
+}
+
+struct ZuSvcThrottle {
+    busy_until_ms: AtomicU64,
+    busy_streak: AtomicU32,
+    bg_pace: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl ZuSvcThrottle {
+    fn new() -> Self {
+        Self {
+            busy_until_ms: AtomicU64::new(0),
+            busy_streak: AtomicU32::new(0),
+            bg_pace: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn busy_remaining_ms(&self) -> u64 {
+        self.busy_until_ms.load(Relaxed).saturating_sub(wall_ms())
+    }
+
+    fn note_ok(&self) {
+        self.busy_streak.store(0, Relaxed);
+        self.busy_until_ms.store(0, Relaxed);
+    }
+
+    fn note_busy(&self, retry_after_s: Option<u64>) {
+        let prev = self.busy_streak.fetch_add(1, Relaxed);
+        let streak = prev.saturating_add(1);
+        let wait_ms = zu_svc_cooldown_ms(retry_after_s, streak);
+        let target = wall_ms().saturating_add(wait_ms);
+        self.busy_until_ms.fetch_max(target, Ordering::AcqRel);
+    }
+
+    fn clear_busy(&self) {
+        self.busy_streak.store(0, Relaxed);
+        self.busy_until_ms.store(0, Relaxed);
+    }
+
+    async fn pace_background(&self, call: &str, local: bool) {
+        if local || matches!(call, "live" | "settle") {
+            return;
+        }
+        let mut last = self.bg_pace.lock().await;
+        if let Some(prev) = *last {
+            let gap = Duration::from_millis(ZU_SVC_BG_PACE_MS);
+            let elapsed = prev.elapsed();
+            if elapsed < gap {
+                tokio::time::sleep(gap.saturating_sub(elapsed)).await;
+            }
+        }
+        *last = Some(tokio::time::Instant::now());
+    }
+}
+
 /// Our server, to the person signed in here. Every request is a record they sign, made for
 /// this server and made now; the server keeps what it needs as its proof.
 #[derive(Clone)]
@@ -620,6 +721,7 @@ pub struct Ours {
     pub me: Me,
     pub http: Client,
     last_at_ms: Arc<AtomicI64>,
+    throttle: Arc<ZuSvcThrottle>,
 }
 
 /// The server's refusals that mean something here, by their stable code; the rest is trouble
@@ -668,17 +770,39 @@ enum ZuSvcErr {
 impl Ours {
     /// Creates an authenticated server client with a per-instance monotonic timestamp clock.
     pub fn new(server: String, me: Me, http: Client) -> Self {
-        Self { server, me, http, last_at_ms: Arc::new(AtomicI64::new(0)) }
+        Self {
+            server,
+            me,
+            http,
+            last_at_ms: Arc::new(AtomicI64::new(0)),
+            throttle: Arc::new(ZuSvcThrottle::new()),
+        }
     }
 
     /// Clones this client targeting another origin while sharing its monotonic timestamp counter.
     pub fn with_server(&self, server: String) -> Self {
+        let throttle = if server == self.server {
+            self.throttle.clone()
+        } else {
+            Arc::new(ZuSvcThrottle::new())
+        };
         Self {
             server,
             me: self.me.clone(),
             http: self.http.clone(),
             last_at_ms: self.last_at_ms.clone(),
+            throttle,
         }
+    }
+
+    /// Remaining shared host cooldown in ms after a `429` / `busy` response (`0` when ready).
+    pub fn busy_remaining_ms(&self) -> u64 {
+        self.throttle.busy_remaining_ms()
+    }
+
+    /// Clears the shared host cooldown so an explicit user reconnect can probe immediately.
+    pub fn clear_busy_cooldown(&self) {
+        self.throttle.clear_busy();
     }
 
     /// Strictly monotonic wall-clock timestamp in milliseconds for signed `ask` records.
@@ -700,6 +824,13 @@ impl Ours {
         if backend.load(Relaxed) == BACKEND_LEGACY {
             return Ok(None);
         }
+        if self.throttle.busy_remaining_ms() > 0 {
+            return Err(ZuSvcErr::End(End::Retry("busy")));
+        }
+        self.throttle.pace_background(call, is_local_origin(&self.server)).await;
+        if self.throttle.busy_remaining_ms() > 0 {
+            return Err(ZuSvcErr::End(End::Retry("busy")));
+        }
         let nonce = random::<16>().map_err(ZuSvcErr::End)?;
         let origin = self.server.trim_end_matches('/');
         let statement = auth::sign(&self.me.key, &self.me.did, origin, wall_ms() as i64, &nonce)
@@ -715,6 +846,7 @@ impl Ours {
             .await
             .map_err(|_| ZuSvcErr::End(End::Retry("offline")))?;
         let status = reply.status();
+        let retry_after = retry_after_seconds(reply.headers());
         let is_drisl = reply
             .headers()
             .get(CONTENT_TYPE)
@@ -730,6 +862,7 @@ impl Ours {
         }
         backend.store(BACKEND_ZU_SVC, Relaxed);
         if status.is_success() {
+            self.throttle.note_ok();
             let decoded = Value::decode(&bytes).map_err(|_| ZuSvcErr::End(End::Retry("server")))?;
             return Ok(Some(decoded));
         }
@@ -746,7 +879,7 @@ impl Ours {
         if word == "gone" {
             return Err(ZuSvcErr::Gone);
         }
-        Err(ZuSvcErr::End(match word {
+        let end = match word {
             "quota" if text.contains("daily") => End::Fatal("keys.quota.daily"),
             "quota" => End::Fatal("keys.quota"),
             "deny" => End::Fatal("keys.refused"),
@@ -757,7 +890,11 @@ impl Ours {
             "busy" => End::Retry("busy"),
             _ if status == StatusCode::TOO_MANY_REQUESTS => End::Retry("busy"),
             _ => End::Retry("server"),
-        }))
+        };
+        if end == End::Retry("busy") {
+            self.throttle.note_busy(retry_after);
+        }
+        Err(ZuSvcErr::End(end))
     }
 
     /// Calls `POST {server}/.well-known/zu-svc/zutalk/{call}` with a fresh `zu::auth` statement
@@ -894,6 +1031,7 @@ pub struct Chain {
     refused: Mutex<Vec<Service>>,
     issuer: Option<Ours>,
     backend: Arc<AtomicU8>,
+    quota_gate: tokio::sync::Mutex<()>,
     live_gate: tokio::sync::Mutex<()>,
     live: Mutex<LiveSession>,
     live_sent_ms: AtomicU64,
@@ -907,6 +1045,7 @@ impl Chain {
             refused: Mutex::default(),
             issuer,
             backend: Arc::new(AtomicU8::new(BACKEND_UNKNOWN)),
+            quota_gate: tokio::sync::Mutex::new(()),
             live_gate: tokio::sync::Mutex::new(()),
             live: Mutex::new(LiveSession::default()),
             live_sent_ms: AtomicU64::new(0),
@@ -917,6 +1056,40 @@ impl Chain {
 
     pub fn backend(&self) -> &Arc<AtomicU8> {
         &self.backend
+    }
+
+    /// Serializes `quota` fetches so startup `net.quota` and concurrent `write` workers never
+    /// issue duplicate `zu-svc/zutalk/quota` probes while the backend kind is still unknown.
+    pub async fn fetch_quota_serialized(&self, ours: &Ours) -> Result<(u64, Quota), End> {
+        let _gate = self.quota_gate.lock().await;
+        quota::fetch_with(ours, &self.backend).await
+    }
+
+    /// Probes the city host's `quota` endpoint at most once when `backend` is still unknown.
+    pub async fn probe_backend_once(&self) -> Option<(u64, Quota)> {
+        if self.backend.load(Relaxed) != BACKEND_UNKNOWN {
+            return None;
+        }
+        let ours = self.issuer.as_ref()?;
+        let _gate = self.quota_gate.lock().await;
+        if self.backend.load(Relaxed) != BACKEND_UNKNOWN {
+            return None;
+        }
+        let (left, q) = quota::fetch_with(ours, &self.backend).await.ok()?;
+        self.set_quota(left, q.clone());
+        Some((left, q))
+    }
+
+    /// Remaining shared host cooldown in ms (`0` when using own keys or host is not cooling down).
+    pub fn busy_remaining_ms(&self) -> u64 {
+        self.issuer.as_ref().map_or(0, Ours::busy_remaining_ms)
+    }
+
+    /// Clears any active shared host cooldown on explicit user reconnect.
+    pub fn clear_busy_cooldown(&self) {
+        if let Some(issuer) = self.issuer.as_ref() {
+            issuer.clear_busy_cooldown();
+        }
     }
 
     /// True once this chain's issuer is confirmed to be a `pol` `zu-svc` city host.
@@ -1326,5 +1499,16 @@ impl Keys for Chain {
         if !self.has_own(Service::Soniox) {
             self.live_sent_ms.fetch_add(ms, Relaxed);
         }
+    }
+
+    fn busy_remaining_ms(&self) -> u64 {
+        if self.has_own(Service::Soniox) {
+            return 0;
+        }
+        Chain::busy_remaining_ms(self)
+    }
+
+    fn clear_busy_cooldown(&self) {
+        Chain::clear_busy_cooldown(self);
     }
 }

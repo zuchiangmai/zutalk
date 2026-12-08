@@ -506,22 +506,64 @@ async fn open<K: Keys>(mut lane: OwnedMutexGuard<Lane<K>>) -> Result<Conn<K>, En
         lane.say(Link::Connecting).await;
     }
     let stream = lane.stream;
-    let t_keys = Instant::now();
-    let leased = tokio::select! {
-        biased;
-        _ = stop_mode.wait_for(|m| *m == Mode::Stopped) => return Err(End::Done),
-        res = timeout(Duration::from_millis(PATIENCE_MS), lane.keys.lease(Service::Soniox)) => res,
+    lane.kick.mark_unchanged();
+    let (lease, keys_ms) = loop {
+        let cooldown_ms = lane.keys.busy_remaining_ms();
+        if cooldown_ms > 0 {
+            lane.why = "busy";
+            lane.gauges.sent.because("busy");
+            lane.say(Link::Connecting).await;
+            let wait = Duration::from_millis(cooldown_ms);
+            tokio::select! {
+                biased;
+                _ = stop_mode.wait_for(|m| *m == Mode::Stopped) => return Err(End::Done),
+                res = lane.kick.changed() => {
+                    if res.is_ok() {
+                        lane.kick.mark_unchanged();
+                    }
+                }
+                () = tokio::time::sleep(wait) => {}
+            }
+            if *stop_mode.borrow() == Mode::Stopped {
+                return Err(End::Done);
+            }
+        }
+        let t_keys = Instant::now();
+        let leased = tokio::select! {
+            biased;
+            _ = stop_mode.wait_for(|m| *m == Mode::Stopped) => return Err(End::Done),
+            res = timeout(Duration::from_millis(PATIENCE_MS), lane.keys.lease(Service::Soniox)) => res,
+        };
+        let keys_ms = t_keys.elapsed().as_millis() as u64;
+        lane.keys_ms.note(keys_ms);
+        match leased {
+            Ok(Ok(lease)) => break (lease, keys_ms),
+            Ok(Err(End::Retry("busy"))) if lane.keys.busy_remaining_ms() > 0 => {
+                lane.why = "busy";
+                lane.gauges.sent.because("busy");
+                warn!("lane.open", lane = stream, code = "busy", keys_ms = keys_ms, dial_ms = 0u64,);
+                continue;
+            }
+            Ok(Err(End::Done)) => return Err(End::Done),
+            Ok(Err(end)) => {
+                warn!(
+                    "lane.open",
+                    lane = stream,
+                    code = end_code(end),
+                    keys_ms = keys_ms,
+                    dial_ms = 0u64,
+                );
+                return Err(end);
+            }
+            Err(_) => {
+                warn!("lane.open", lane = stream, code = "keys", keys_ms = keys_ms, dial_ms = 0u64,);
+                return Err(End::Retry("keys"));
+            }
+        }
     };
-    let keys_ms = t_keys.elapsed().as_millis() as u64;
-    lane.keys_ms.note(keys_ms);
     let mut dial_ms = 0u64;
 
     let result: Result<Conn<K>, End> = async {
-        let lease = match leased {
-            Ok(Ok(lease)) => lease,
-            Ok(Err(end)) => return Err(end),
-            Err(_) => return Err(End::Retry("keys")),
-        };
         let dialed = Instant::now(); // before the socket opens: the service's count starts later
         let dial = tokio::select! {
             biased;

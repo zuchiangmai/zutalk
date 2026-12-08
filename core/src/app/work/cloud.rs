@@ -15,7 +15,7 @@ use crate::app::proto::{From, Quota, Writing};
 use crate::app::recording;
 use crate::capture::tape;
 use crate::id::identity;
-use crate::id::keys::{self, Chain, Keys, Ours, Secret, Service, Who};
+use crate::id::keys::{self, Chain, Ours, Secret, Service, Who};
 use crate::id::quota;
 use crate::knowledge::topic;
 use crate::live::frame::Frame;
@@ -307,7 +307,7 @@ pub(super) fn spawn_quota_net(
         if notify {
             chain.retire_idle_warm().await;
         }
-        let outcome = quota::fetch_with(&ours, chain.backend()).await;
+        let outcome = chain.fetch_quota_serialized(&ours).await;
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok((left, quota_info)) => {
@@ -731,6 +731,20 @@ impl TitlePool {
         }
     }
 
+    pub(super) fn drain_auto(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = VecDeque::with_capacity(state.queue.len());
+        while let Some((task, queued_at)) = state.queue.pop_front() {
+            if task.manual {
+                kept.push_back((task, queued_at));
+            } else {
+                state.titling.remove(&task.id);
+                task.progress.remove(ProgressLane::Title, &task.id);
+            }
+        }
+        state.queue = kept;
+    }
+
     fn release_and_pump(self: &Arc<Self>, finished_id: &str) {
         let mut to_spawn = Vec::new();
         {
@@ -772,7 +786,11 @@ impl Drop for TitlingGuard {
 fn spawn_title_worker(pool: Arc<TitlePool>, task: TitleTask, queued_at: tokio::time::Instant) {
     let work_tree = task.work_tree.clone();
     work_tree.spawn("job.titles", async move {
-        let _guard = TitlingGuard { pool, id: task.id.clone(), progress: task.progress.clone() };
+        let _guard = TitlingGuard {
+            pool: pool.clone(),
+            id: task.id.clone(),
+            progress: task.progress.clone(),
+        };
         let waited_ms = queued_at.elapsed().as_millis() as u64;
         let read_shelf = task.shelf.clone();
         let read_id = task.id.clone();
@@ -903,6 +921,15 @@ fn spawn_title_worker(pool: Arc<TitlePool>, task: TitleTask, queued_at: tokio::t
                 );
                 warn!("job.done", kind = "titles", job = seq, code = c, ms = ms);
                 task.jobs_failed.add(1);
+                if matches!(
+                    end,
+                    End::Retry("busy")
+                        | End::Fatal(
+                            "keys.quota" | "keys.quota.daily" | "keys.none" | "keys.refused"
+                        )
+                ) {
+                    pool.drain_auto();
+                }
                 if task.manual {
                     task.said.say(c);
                 }
@@ -1221,11 +1248,7 @@ impl WriteCtx {
                             .await
                             .unwrap_or((false, false));
                         if has_draft_lines && !has_incomplete_draft {
-                            if self.keys.backend().load(Ordering::Relaxed) == keys::BACKEND_UNKNOWN
-                                && let Some((ours, backend)) = self.keys.city_svc(Service::Soniox)
-                                && let Ok((left, q)) = quota::fetch_with(&ours, &backend).await
-                            {
-                                self.keys.set_quota(left, q);
+                            if self.keys.probe_backend_once().await.is_some() {
                                 sync_refine_limit(&self.refine_bg, &self.keys);
                             }
                             if self.keys.is_zu_svc() {

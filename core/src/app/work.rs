@@ -56,8 +56,9 @@ pub const DESK_QUEUE_JOBS: usize = 64;
 pub const IMPORT_AT_ONCE_JOBS: usize = 2;
 /// Concurrent city archive upload workers (`file_bg`), ordered through single-writer `desk`.
 pub const FILE_AT_ONCE_JOBS: usize = 4;
-/// Independent concurrent semaphore for background AI title/tag generation (`title_bg`).
-pub const TITLE_AT_ONCE_JOBS: usize = 2;
+/// Independent concurrent semaphore for background AI title/tag generation (`title_bg`),
+/// kept single-lane so startup auto-titling never bursts host POST rate limits.
+pub const TITLE_AT_ONCE_JOBS: usize = 1;
 /// Local disk background jobs (0.8 migration, deferred local-shelf adoption) run one at a time
 /// independently of cloud/import pools (`K1`).
 pub const LOCAL_AT_ONCE_JOBS: usize = 1;

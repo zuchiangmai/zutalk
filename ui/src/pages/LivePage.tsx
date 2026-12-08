@@ -171,6 +171,15 @@ export type LiveViewProps = {
   onOpenSettings?: () => void;
 };
 
+const SETUP_AUDIO_ONLY_CODES = new Set([
+  'captions.no_key',
+  'keys.none',
+  'keys.quota',
+  'keys.quota.daily',
+  'keys.refused',
+  'id.refused',
+]);
+
 /** Pure props Live recording view with paired bilingual scrollback, A-/A+ zoom, M hotkey, and LiveNotes rail. */
 export function LiveView({
   session,
@@ -453,21 +462,38 @@ export function LiveView({
               {audioOnlyWhy !== null && (
                 <div className="live-audio-only">
                   <p className="live-audio-only-text">{word('code', audioOnlyWhy)}</p>
-                  <Button
-                    size="lg"
-                    className="live-audio-only-btn"
-                    onClick={() => {
-                      if (!signedIn && audioOnlyWhy === 'captions.no_key') {
-                        onSignIn?.();
-                      } else {
-                        onOpenSettings?.();
-                      }
-                    }}
-                  >
-                    {!signedIn && audioOnlyWhy === 'captions.no_key'
-                      ? t('signin')
-                      : t('nav.settings')}
-                  </Button>
+                  <div className="live-audio-only-actions">
+                    {SETUP_AUDIO_ONLY_CODES.has(audioOnlyWhy) ? (
+                      <Button
+                        size="lg"
+                        className="live-audio-only-btn"
+                        onClick={() => {
+                          if (!signedIn && audioOnlyWhy === 'captions.no_key') {
+                            onSignIn?.();
+                          } else {
+                            onOpenSettings?.();
+                          }
+                        }}
+                      >
+                        {!signedIn && audioOnlyWhy === 'captions.no_key'
+                          ? t('signin')
+                          : t('nav.settings')}
+                      </Button>
+                    ) : (
+                      <>
+                        <Button
+                          size="lg"
+                          className="live-audio-only-btn"
+                          onClick={onReconnect}
+                        >
+                          {t('reconnect')}
+                        </Button>
+                        <Pill className="live-audio-only-btn" onClick={() => onOpenSettings?.()}>
+                          {t('nav.settings')}
+                        </Pill>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
 

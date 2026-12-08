@@ -691,4 +691,35 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
       stop();
     }
   });
+
+  it('shows primary Reconnect and secondary Settings for transient AudioOnly busy state', () => {
+    const onReconnect = vi.fn();
+    const onOpenSettings = vi.fn();
+    render(
+      <LiveView
+        session={makeSession({ is: 'AudioOnly', why: 'busy' })}
+        frame={null}
+        level={{ rms: 0.2, peak: 0.3 }}
+        notes={[]}
+        elapsedMs={5_000}
+        captionsOpen={false}
+        host={{ is: 'Idle' }}
+        update={null}
+        signedIn
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onStop={vi.fn()}
+        onReconnect={onReconnect}
+        onToggleCaptions={vi.fn()}
+        onAddNote={vi.fn()}
+        onRemoveNote={vi.fn()}
+        onUpdate={vi.fn()}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
 });

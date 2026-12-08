@@ -1042,7 +1042,7 @@ struct WatchArgs {
     mode: watch::Receiver<Mode>,
     stop: watch::Receiver<bool>,
     health_tx: watch::Sender<Vec<Health>>,
-    kicks: Vec<watch::Sender<u64>>,
+    kicks: Vec<Arc<watch::Sender<u64>>>,
     ended_tx: watch::Sender<Option<&'static str>>,
     said: Voice,
     session: Register<Option<Session>>,
@@ -1225,7 +1225,13 @@ pub(crate) async fn run(mut start: Start) -> Done {
     let mut capture = None;
     let mut audio_fanout = None;
     let mut lane_tx_hold: Option<Tx<lane::Event>> = None;
-    let mut lane_specs: Vec<(Stream, lane::Setup, watch::Receiver<u64>)> = Vec::new();
+    struct LaneSpec {
+        stream: Stream,
+        setup: lane::Setup,
+        kick_tx: Arc<watch::Sender<u64>>,
+        kick_rx: watch::Receiver<u64>,
+    }
+    let mut lane_specs: Vec<LaneSpec> = Vec::new();
     let mut lane_dones: Vec<oneshot::Receiver<()>> = Vec::new();
     let mut tape_done: Option<Kept> = None;
     let mut frame_done: Option<Kept> = None;
@@ -1427,8 +1433,14 @@ pub(crate) async fn run(mut start: Start) -> Done {
                 for (n, stream) in streams.iter().cloned().enumerate() {
                     let setup = topic::apply_live(&start.context, &stream, base_setup.clone());
                     let (kick_tx, kick_rx) = watch::channel(0u64);
-                    kicks.push(kick_tx);
-                    lane_specs.push((stream.clone(), setup.clone(), kick_rx.clone()));
+                    let kick_tx = Arc::new(kick_tx);
+                    kicks.push(kick_tx.clone());
+                    lane_specs.push(LaneSpec {
+                        stream: stream.clone(),
+                        setup: setup.clone(),
+                        kick_tx,
+                        kick_rx: kick_rx.clone(),
+                    });
                     let (keys, dial, lane_stats, lane_gauges, lane_audio, lane_mode, lane_out) = (
                         start.keys.clone(),
                         start.config.dial.clone(),
@@ -1552,13 +1564,17 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     internal_mode_tx.send_replace(Mode::Recording);
                 }
                 Effect::Reconnect => {
+                    start.keys.clear_busy_cooldown();
                     if let (Some(audio), Some(lane_tx)) = (&audio_fanout, &lane_tx_hold) {
-                        for (n, (stream, setup, kick_rx)) in lane_specs.iter().enumerate() {
+                        for (n, spec) in lane_specs.iter().enumerate() {
                             let (sent_at, _, ended) = gauges.lanes[n].sent.read();
                             let (heard_at, _, _) = gauges.lanes[n].heard.read();
                             let Some(ended_why) = ended else {
+                                spec.kick_tx.send_modify(|c| *c += 1);
                                 continue;
                             };
+                            let (stream, setup, kick_rx) =
+                                (&spec.stream, &spec.setup, &spec.kick_rx);
                             let why = if ended_why.is_empty() || ended_why == "done" {
                                 "reconnect"
                             } else {

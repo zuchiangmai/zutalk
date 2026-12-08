@@ -34,7 +34,7 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 ts-rs = "12.0.1"
 url = "2.5.8"
 zeroize = "1.9.1"
-zu = { version = "0.9.20", path = "../zu" }
+zu = { version = "0.9.21", path = "../zu" }
 zutalk-log = { path = "../log" }
 
 [dev-dependencies]

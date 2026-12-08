@@ -1098,3 +1098,61 @@ async fn pol_host_error_codes_warm_refresh_and_offline_ws_zero_settlement() {
         Err(End::Retry("busy"))
     );
 }
+
+#[tokio::test]
+async fn zu_svc_429_triggers_shared_cooldown_until_cleared_by_reconnect() {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use zutalk_core::id::keys::{BACKEND_UNKNOWN, Me, Ours};
+    use zutalk_core::rt::supervise::End;
+
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let calls = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/quota"))
+            .respond_with(move |_req: &Request| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(429)
+                        .insert_header("content-type", "text/plain; charset=utf-8")
+                        .set_body_string("Too Many Requests")
+                } else {
+                    drisl_reply(Value::Map(BTreeMap::from([("left".into(), Value::Int(3_600))])))
+                }
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let ours = Ours::new(
+        server.uri(),
+        Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[6; 32])) },
+        zutalk_core::rt::http::client().expect("http"),
+    );
+    let cloned = ours.clone();
+    let backend = AtomicU8::new(BACKEND_UNKNOWN);
+
+    assert_eq!(
+        ours.call_zu_svc("quota", Value::Map(BTreeMap::new()), &backend).await,
+        Err(End::Retry("busy"))
+    );
+    assert!(ours.busy_remaining_ms() > 0, "429 must arm shared host cooldown");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        cloned.call_zu_svc("quota", Value::Map(BTreeMap::new()), &backend).await,
+        Err(End::Retry("busy"))
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "cloned Ours must fail fast during cooldown without sending another HTTP POST"
+    );
+
+    ours.clear_busy_cooldown();
+    assert_eq!(ours.busy_remaining_ms(), 0);
+    let recovered = cloned.call_zu_svc("quota", Value::Map(BTreeMap::new()), &backend).await;
+    assert!(recovered.is_ok(), "clearing cooldown on reconnect must let fresh probe succeed");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
