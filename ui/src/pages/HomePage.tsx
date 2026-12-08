@@ -212,6 +212,7 @@ export function HomeView({
               }))}
               searchLabel={t('setup.spoken')}
               onSelect={addSpoken}
+              onClose={() => setPicker(null)}
             />
           )}
         </div>
@@ -252,6 +253,7 @@ export function HomeView({
               }))}
               searchLabel={t('setup.shown')}
               onSelect={addShown}
+              onClose={() => setPicker(null)}
             />
           )}
         </div>

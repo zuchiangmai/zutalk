@@ -503,7 +503,7 @@ describe('SettingsPage', () => {
     expect(screen.getByText('@demo.zuzalu.ink')).toBeTruthy();
     expect(screen.getByText('did:zu:7kq2mxw4…f9a')).toBeTruthy();
     expect(screen.getByText('Resets monthly')).toBeTruthy();
-    expect(screen.getByText('1-lane rate')).toBeTruthy();
+    expect(screen.getByText('1 caption streams')).toBeTruthy();
     expect(screen.getByText('20:00:00 left')).toBeTruthy();
     expect(container.querySelector('.quota-grid')).toBeNull();
     expect(screen.queryByText(/left today/i)).toBeNull();

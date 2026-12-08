@@ -131,7 +131,7 @@ export function Sidebar({
             title={t('import')}
             onClick={() => {
               setMobileOpen(false);
-              onImport();
+              onImport?.();
             }}
           >
             <Icon name="upload" />

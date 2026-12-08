@@ -354,6 +354,7 @@ export function HostView({
                     }))}
                     searchLabel={t('setup.spoken')}
                     onSelect={addSpoken}
+                    onClose={() => setLangPicker(null)}
                   />
                 )}
               </>
@@ -406,6 +407,7 @@ export function HostView({
                     }))}
                     searchLabel={t('setup.shown')}
                     onSelect={addShown}
+                    onClose={() => setLangPicker(null)}
                   />
                 )}
               </>

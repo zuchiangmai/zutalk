@@ -321,6 +321,7 @@ export function CaptionScenesView({
                     toggleLanguage(code);
                     setMoreOpen(false);
                   }}
+                  onClose={() => setMoreOpen(false)}
                 />
               )}
             </div>
