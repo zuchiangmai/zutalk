@@ -20,6 +20,7 @@ use crate::capture::audio::Source;
 use crate::capture::clock::wall_ms;
 use crate::id::identity::{self, AuthEvent, auth_step};
 use crate::id::keys::Service;
+use crate::id::quota;
 use crate::knowledge::topic;
 use crate::live::frame::{Frame, MAX_COLUMNS};
 use crate::live::lane::{self, Mode};
@@ -128,6 +129,7 @@ pub(crate) enum Msg {
     HostReady { host_gen: u64, link: String },
     HostFailed { host_gen: u64, code: &'static str },
     HostViewers { host_gen: u64, viewers: u32 },
+    HostGone { host_gen: u64, code: &'static str },
     HostStopped { host_gen: u64 },
     UpdateReported(UpdateReport),
     City(Result<Calendar, End>),
@@ -166,6 +168,7 @@ impl Msg {
             Msg::HostReady { .. } => "HostReady",
             Msg::HostFailed { .. } => "HostFailed",
             Msg::HostViewers { .. } => "HostViewers",
+            Msg::HostGone { .. } => "HostGone",
             Msg::HostStopped { .. } => "HostStopped",
             Msg::UpdateReported(_) => "UpdateReported",
             Msg::City(_) => "City",
@@ -473,9 +476,12 @@ impl Hub {
         {
             return;
         }
-        if let Ok(streams) =
-            lane::captions(false, &self.state.setup.shown, self.has_key(Service::Soniox))
-        {
+        if let Ok(streams) = lane::captions_for(
+            false,
+            &self.state.setup.spoken,
+            &self.state.setup.shown,
+            self.has_key(Service::Soniox),
+        ) {
             self.work.warm_live_keys(streams.len());
         }
     }
@@ -616,6 +622,26 @@ impl Hub {
                         self.session_reg.change(|cur| {
                             let s = cur.as_ref()?;
                             (s.viewers != viewers).then(|| Some(Session { viewers, ..s.clone() }))
+                        });
+                    }
+                }
+            }
+            Msg::HostGone { host_gen, code } => {
+                if host_gen != self.host_gen {
+                    let _ = code; // dropped: stale room gone from superseded host session
+                } else {
+                    let event = match &self.state.host {
+                        HostState::Armed { event: None, .. } => {
+                            HostStepEvent::Cancel { wait_gone: false }
+                        }
+                        _ => HostStepEvent::StopOutbound,
+                    };
+                    self.set_host(event, code);
+                    if self.recording.is_some() {
+                        self.session_reg.change(|cur| {
+                            let s = cur.as_ref()?;
+                            (s.outbound || s.viewers != 0)
+                                .then(|| Some(Session { outbound: false, viewers: 0, ..s.clone() }))
                         });
                     }
                 }
@@ -1019,11 +1045,22 @@ impl Hub {
     }
 
     fn has_key(&self, service: Service) -> bool {
-        self.state
+        let from = self
+            .state
             .keys
             .iter()
             .find(|(name, _)| name == service.name())
-            .is_some_and(|(_, from)| *from != From::Nowhere)
+            .map_or(From::Nowhere, |(_, from)| *from);
+        match from {
+            From::Nowhere => false,
+            From::Own => true,
+            From::Granted => {
+                if service == Service::Soniox && self.state.left == Some(0) {
+                    return false;
+                }
+                !self.state.quota.as_ref().is_some_and(|q| quota::is_exhausted(q, service, now()))
+            }
+        }
     }
 
     /// A recording from the sound the person chose, or from a file: a file has no live
@@ -1052,7 +1089,7 @@ impl Hub {
             Vec::new()
         };
         let (spoken, shown, topics) = (setup.spoken, setup.shown, setup.topics);
-        let captions = lane::captions(file, &shown, self.has_key(Service::Soniox));
+        let captions = lane::captions_for(file, &spoken, &shown, self.has_key(Service::Soniox));
         let initial = match &captions {
             Ok(_) => Status::Connecting,
             Err(why) => Status::AudioOnly { why: (*why).into() },

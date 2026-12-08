@@ -1474,3 +1474,56 @@ async fn start_recording_while_arming_cancels_in_flight_room_without_leak() {
     assert_eq!(app.seen.refused(), 0);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_slot_room_gone_stops_looping_and_clears_state_and_lock() {
+    let _store = STORE.lock().await;
+    store(true);
+    let server = MockServer::start().await;
+    let slot_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slot_ref = slot_calls.clone();
+
+    Mock::given(method("POST"))
+        .and(path("/rooms"))
+        .respond_with(move |req: &Request| {
+            let body: Json = req.body_json().expect("room request json");
+            match body["body"]["do"].as_str() {
+                Some("make") => ResponseTemplate::new(200).set_body_json(json!({ "viewers": 0 })),
+                Some("slot") => {
+                    slot_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ResponseTemplate::new(404).set_body_json(json!({ "error": "room" }))
+                }
+                _ => ResponseTemplate::new(200).set_body_json(json!({})),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut app = App::with(config(dir.path(), &server.uri()));
+    app.until(|s| s.me.is_some()).await;
+
+    app.send(Command::HostArm { event: None, captions: true });
+    app.until(|s| matches!(s.host, HostState::Armed { link: Some(_), .. })).await;
+    assert!(app.core.is_hosting());
+
+    app.send(Command::Start);
+    app.until(|s| {
+        s.host == HostState::Live { event: None, outbound: false, link: None, viewers: 0 }
+    })
+    .await;
+    app.session(|s| s.is_some_and(|s| !s.outbound)).await;
+
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while dir.path().join(HOST_LOCK_FILE).exists() || app.core.is_hosting() {
+        assert!(tokio::time::Instant::now() < lock_deadline, "host.lock/host_busy did not clear");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(slot_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    assert!(app.core.is_recording_or_hosting());
+    app.send(Command::Stop);
+    app.core.wait_exit_idle(5_000).await;
+    assert!(!app.core.is_recording_or_hosting());
+    assert!(!app.core.is_hosting());
+}

@@ -151,6 +151,7 @@ struct ColState {
     language: String,
     stream: usize,
     own: bool,
+    primary: bool,
     rate: f32,
     said: Vec<Caption>,
     open_said: Vec<Caption>,
@@ -158,13 +159,36 @@ struct ColState {
     tail_written: String,
 }
 
+fn pick_caption<'a>(
+    col_lang: &'a str,
+    own: bool,
+    primary: bool,
+    line: &'a Line,
+    col_langs: &[String],
+) -> Option<(&'a str, &'a str)> {
+    if let Some(translated) = line.translations.get(col_lang) {
+        return Some((translated.as_str(), col_lang));
+    }
+    if own || line.language == col_lang {
+        return Some((line.text.as_str(), line.language.as_str()));
+    }
+    if primary
+        && line.translations.is_empty()
+        && !col_langs.iter().any(|lang| lang == &line.language)
+    {
+        return Some((line.text.as_str(), line.language.as_str()));
+    }
+    None
+}
+
 impl ColState {
-    fn new(language: String, stream: usize, own: bool) -> Self {
+    fn new(language: String, stream: usize, own: bool, primary: bool) -> Self {
         let rate = profile(&language).reveal_per_s;
         Self {
             language,
             stream,
             own,
+            primary,
             rate,
             said: Vec::new(),
             open_said: Vec::new(),
@@ -173,16 +197,17 @@ impl ColState {
         }
     }
 
-    fn take_lines(&mut self, lines: &[Line]) {
+    fn take_lines(&mut self, lines: &[Line], col_langs: &[String]) {
         let visible: Vec<Caption> = lines
             .iter()
             .filter_map(|line| {
-                let text = match line.translations.get(&self.language) {
-                    Some(translated) => translated.clone(),
-                    None if self.own || line.language == self.language => line.text.clone(),
-                    None => return None,
-                };
-                Some(Caption { speaker: line.speaker.clone(), text, units: Vec::new() })
+                let (text, _) =
+                    pick_caption(&self.language, self.own, self.primary, line, col_langs)?;
+                Some(Caption {
+                    speaker: line.speaker.clone(),
+                    text: text.to_owned(),
+                    units: Vec::new(),
+                })
             })
             .collect();
         let start = visible.len().saturating_sub(KEEP_LINES);
@@ -192,15 +217,13 @@ impl ColState {
         }
     }
 
-    fn take_tail(&mut self, open: &[Line]) {
+    fn take_tail(&mut self, open: &[Line], col_langs: &[String]) {
         let mut visible: Vec<(&Line, &str, &str)> = open
             .iter()
-            .filter_map(|line| match line.translations.get(&self.language) {
-                Some(text) => Some((line, text.as_str(), self.language.as_str())),
-                None if self.own || line.language == self.language => {
-                    Some((line, line.text.as_str(), line.language.as_str()))
-                }
-                None => None,
+            .filter_map(|line| {
+                let (text, written) =
+                    pick_caption(&self.language, self.own, self.primary, line, col_langs)?;
+                Some((line, text, written))
             })
             .collect();
 
@@ -263,6 +286,7 @@ impl ColState {
 /// Composes bounded [`Frame`]s incrementally: cost depends only on what changed since the last frame.
 pub struct Composer {
     cols: Vec<ColState>,
+    col_langs: Vec<String>,
     links: Vec<Link>,
     judged: Vec<Health>,
     t_audio: u32,
@@ -293,13 +317,15 @@ impl Composer {
                 .enumerate()
                 .filter_map(|(j, lang)| {
                     let (s, kind) = column_stream(&streams, j)?;
-                    Some(ColState::new(lang.clone(), s, *kind == Stream::Transcribe))
+                    Some(ColState::new(lang.clone(), s, *kind == Stream::Transcribe, j == 0))
                 })
                 .collect()
         };
+        let col_langs = cols.iter().map(|col| col.language.clone()).collect();
         let col_count = cols.len();
         Self {
             cols,
+            col_langs,
             links: vec![Link::Connecting; n],
             judged: vec![Health::Live; col_count],
             t_audio: 0,
@@ -320,7 +346,7 @@ impl Composer {
                 }
                 for col in &mut self.cols {
                     if col.stream == stream {
-                        col.take_lines(&lines);
+                        col.take_lines(&lines, &self.col_langs);
                     }
                 }
             }
@@ -333,7 +359,7 @@ impl Composer {
                 }
                 for col in &mut self.cols {
                     if col.stream == stream {
-                        col.take_tail(&tail);
+                        col.take_tail(&tail, &self.col_langs);
                     }
                 }
             }

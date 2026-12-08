@@ -136,7 +136,15 @@ impl Assembler {
     fn speak(&mut self, t: &Token) {
         let unique = lang::written_in(&t.text, &self.spoken);
         let lettered = t.text.chars().any(char::is_alphabetic);
-        let mut language = unique.unwrap_or(if lettered { &t.language } else { "" });
+        let tagged = lettered && !t.language.is_empty() && t.language != "und";
+        let script_fits = tagged
+            && lang::script(t.text.chars())
+                .is_none_or(|script| profile(&t.language).scripts.contains(&script));
+        let mut language = if script_fits {
+            t.language.as_str()
+        } else {
+            unique.unwrap_or(if lettered { &t.language } else { "" })
+        };
         let mut raw_candidate = lettered && !t.language.is_empty();
         let mut replace_raw = false;
         let mut next = Line { t0: t.start_ms, t1: t.start_ms, ..Line::default() };

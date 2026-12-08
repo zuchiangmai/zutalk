@@ -1280,11 +1280,7 @@ fn run_sign(
         Arc::new(Shelf::new(records.join(me.did.replace(':', "-")), &me.did, me.key.clone()))
     };
     let shelf = who.me().ok().map(make_shelf);
-    let ours = who.person().cloned().map(|me| Ours {
-        server: config.server.clone(),
-        me,
-        http: http.clone(),
-    });
+    let ours = who.person().cloned().map(|me| Ours::new(config.server.clone(), me, http.clone()));
     let keys = Arc::new(Chain::new(ours.clone()));
     let me = who.person().map(|me| me.did.clone());
     let rotation_unsaved = me.as_deref().is_some_and(keys::unsaved_for);
@@ -1525,10 +1521,21 @@ fn run_survey(
         if audio && write::Journal::load(&tapes.join(&id)).is_ok_and(|j| j.failed.is_some()) {
             continue;
         }
-        let has_draft_lines = soniox_from == From::Granted
-            && zu_svc_city
-            && takes::read(shelf, &id, 0).is_ok_and(|v| !v.is_empty());
-        match write::owed_for(draft, audio, moved, soniox_from, zu_svc_city, has_draft_lines) {
+        let (has_draft_lines, has_incomplete_draft) = if soniox_from == From::Granted && zu_svc_city
+        {
+            takes::draft_coverage(shelf, &id)
+        } else {
+            (false, false)
+        };
+        match write::owed_for(
+            draft,
+            audio,
+            moved,
+            soniox_from,
+            zu_svc_city,
+            has_draft_lines,
+            has_incomplete_draft,
+        ) {
             write::Owed::Yes => writes.push(id),
             write::Owed::Waits(reason) => {
                 skipped += 1;

@@ -222,6 +222,30 @@ fn a_language_nobody_named_keeps_the_services_label() {
     assert_eq!(lines[1].text, "الحاجة أم الاختراع");
 }
 
+#[test]
+fn japanese_kanji_and_kana_stay_together_under_chinese_and_english_spoken() {
+    let mut lines = pair();
+    let out = lines.push(
+        &[said("会議", "ja", "1", 0, 400), said("を始めます。", "ja", "1", 400, 1_100)],
+        Boundary::Provider,
+    );
+    let line = only(out);
+    assert_eq!(line.language, "ja");
+    assert_eq!(line.text, "会議を始めます。");
+}
+
+#[test]
+fn ukrainian_keeps_explicit_tag_under_russian_and_english_spoken() {
+    let mut lines = Assembler::new(&["ru", "en"]);
+    let out = lines.push(
+        &[said("Привіт", "uk", "1", 0, 500), said(" світе.", "uk", "1", 500, 1_000)],
+        Boundary::Provider,
+    );
+    let line = only(out);
+    assert_eq!(line.language, "uk");
+    assert_eq!(line.text, "Привіт світе.");
+}
+
 // ---- 4. Latin words inside a sentence in another script ----
 
 /// An English sentence right after a Thai one, under the same speaker label: its first two

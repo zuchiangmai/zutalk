@@ -3,7 +3,10 @@
 
 use super::desk::Job;
 use super::local::{set_refine_progress, set_title_progress, writing};
-use super::{Desk, IndexSync, code, now, replace_signing};
+use super::{
+    ActiveHost, Desk, IndexSync, clear_active_if_gen, clear_host_busy_if_idle, code, now,
+    replace_signing,
+};
 use crate::ai::titles::{self, TitleAction, TitleInput};
 use crate::ai::write::{self, MAX_TRANSCRIBE_WAIT_MS};
 use crate::app::core::{Config, Voice};
@@ -27,7 +30,7 @@ use crate::rt::supervise::{End, Tree, again};
 use crate::view::query::ViewEngine;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
@@ -295,6 +298,7 @@ pub(super) fn spawn_host_slot(
     next_seq: &Arc<AtomicU64>,
     jobs_done: &Counter,
     host_gen: u64,
+    data: PathBuf,
     ours: Ours,
     room_id: String,
     key: Zeroizing<[u8; 32]>,
@@ -303,15 +307,21 @@ pub(super) fn spawn_host_slot(
     cancel: CancellationToken,
     frame: Reading<Frame>,
     voice: Voice,
+    host_live: Arc<Mutex<Option<ActiveHost>>>,
+    host_ops: Arc<AtomicUsize>,
+    host_busy: Register<bool>,
     results: Tx<Msg>,
 ) {
     let seq = next_seq.fetch_add(1, Ordering::Relaxed);
     let jobs_done = jobs_done.clone();
+    let slot_tree = tree.clone();
     tree.spawn("host.slot", async move {
         info!("job.start", kind = "host.slot", job = seq, waited_ms = 0u64);
         let started = std::time::Instant::now();
         host_slot_loop(
+            slot_tree,
             host_gen,
+            data,
             ours,
             room_id,
             key,
@@ -320,6 +330,9 @@ pub(super) fn spawn_host_slot(
             cancel,
             frame,
             voice,
+            host_live,
+            host_ops,
+            host_busy,
             results,
         )
         .await;
@@ -330,8 +343,29 @@ pub(super) fn spawn_host_slot(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn host_slot_loop(
+async fn finish_host_fatal(
+    tree: &Tree,
     host_gen: u64,
+    data: PathBuf,
+    room_id: String,
+    c: &'static str,
+    host_live: &Mutex<Option<ActiveHost>>,
+    host_ops: &AtomicUsize,
+    host_busy: &Register<bool>,
+    results: &Tx<Msg>,
+) {
+    clear_active_if_gen(host_live, host_gen);
+    clear_host_busy_if_idle(host_ops, host_live, host_busy);
+    let res = tree.blocking("host.lock", move || host::clear_lock_if(&data, &room_id)).await;
+    let _ = res; // dropped: best-effort lock cleanup after fatal room error
+    let _ = results.send(Msg::HostGone { host_gen, code: c }).await; // dropped: the hub has ended
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn host_slot_loop(
+    tree: Tree,
+    host_gen: u64,
+    data: PathBuf,
     ours: Ours,
     room_id: String,
     key: Zeroizing<[u8; 32]>,
@@ -340,6 +374,9 @@ async fn host_slot_loop(
     cancel: CancellationToken,
     mut live: Reading<Frame>,
     voice: Voice,
+    host_live: Arc<Mutex<Option<ActiveHost>>>,
+    host_ops: Arc<AtomicUsize>,
+    host_busy: Register<bool>,
     results: Tx<Msg>,
 ) {
     let mut said: Option<End> = None;
@@ -353,6 +390,17 @@ async fn host_slot_loop(
                     Ok(viewers) => {
                         said = None;
                         let _ = results.send(Msg::HostViewers { host_gen, viewers }).await; // dropped: the hub has ended
+                    }
+                    Err(end @ End::Fatal(c)) => {
+                        if said != Some(end) {
+                            voice.say(c);
+                        }
+                        finish_host_fatal(
+                            &tree, host_gen, data, room_id, c, &host_live, &host_ops, &host_busy,
+                            &results,
+                        )
+                        .await;
+                        return;
                     }
                     Err(end) => {
                         if said != Some(end) {
@@ -376,6 +424,16 @@ async fn host_slot_loop(
             Ok(viewers) => {
                 said = None;
                 let _ = results.send(Msg::HostViewers { host_gen, viewers }).await; // dropped: the hub has ended
+            }
+            Err(end @ End::Fatal(c)) => {
+                if said != Some(end) {
+                    voice.say(c);
+                }
+                finish_host_fatal(
+                    &tree, host_gen, data, room_id, c, &host_live, &host_ops, &host_busy, &results,
+                )
+                .await;
+                return;
             }
             Err(end) => {
                 if said != Some(end) {
@@ -693,13 +751,13 @@ impl WriteCtx {
                     .unwrap_or(false);
                 let initial_shelf = self.shelf.clone();
                 let initial_id = self.id.clone();
-                let mut has_draft_lines = self
+                let (mut has_draft_lines, mut has_incomplete_draft) = self
                     .work_tree
                     .blocking("takes.draft", move || {
-                        takes::read(&initial_shelf, &initial_id, 0).is_ok_and(|v| !v.is_empty())
+                        takes::draft_coverage(&initial_shelf, &initial_id)
                     })
                     .await
-                    .unwrap_or(false);
+                    .unwrap_or((false, false));
                 let sealed_target = self
                     .index_sync
                     .recording_sealed(self.id.clone(), self.started_by.clone())
@@ -710,13 +768,13 @@ impl WriteCtx {
                     self.keys = target.keys;
                     let adopted_shelf = self.shelf.clone();
                     let adopted_id = self.id.clone();
-                    has_draft_lines = self
+                    (has_draft_lines, has_incomplete_draft) = self
                         .work_tree
                         .blocking("takes.draft", move || {
-                            takes::read(&adopted_shelf, &adopted_id, 0).is_ok_and(|v| !v.is_empty())
+                            takes::draft_coverage(&adopted_shelf, &adopted_id)
                         })
                         .await
-                        .unwrap_or(has_draft_lines);
+                        .unwrap_or((has_draft_lines, has_incomplete_draft));
                 }
                 let soniox_from = self.keys.from(Service::Soniox);
                 match write::owed_for(
@@ -726,6 +784,7 @@ impl WriteCtx {
                     soniox_from,
                     self.keys.is_zu_svc(),
                     has_draft_lines,
+                    has_incomplete_draft,
                 ) {
                     write::Owed::Yes => {
                         if on_write_task {
@@ -804,14 +863,14 @@ impl WriteCtx {
                     if !self.manual && self.keys.from(Service::Soniox) == From::Granted {
                         let read_shelf = self.shelf.clone();
                         let read_id = self.id.clone();
-                        let has_draft_lines = self
+                        let (has_draft_lines, has_incomplete_draft) = self
                             .work_tree
                             .blocking("takes.draft", move || {
-                                takes::read(&read_shelf, &read_id, 0).is_ok_and(|v| !v.is_empty())
+                                takes::draft_coverage(&read_shelf, &read_id)
                             })
                             .await
-                            .unwrap_or(false);
-                        if has_draft_lines {
+                            .unwrap_or((false, false));
+                        if has_draft_lines && !has_incomplete_draft {
                             if self.keys.backend().load(Ordering::Relaxed) == keys::BACKEND_UNKNOWN
                                 && let Some((ours, backend)) = self.keys.city_svc(Service::Soniox)
                                 && let Ok((left, q)) = quota::fetch_with(&ours, &backend).await

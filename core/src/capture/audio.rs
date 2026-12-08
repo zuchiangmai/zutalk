@@ -655,6 +655,7 @@ fn hold(
     let reopens = stats.counter("capture.reopens");
     let lost = stats.counter("capture.ring.lost_samples");
     let (mut backoff, mut due) = (Backoff::default(), 0);
+    let mut told_retry: Option<&'static str> = None;
     while !over.load(Relaxed) {
         if now_ms() < due {
             thread::sleep(Duration::from_millis(TICK_MS));
@@ -679,20 +680,31 @@ fn hold(
         };
         let notice = match end {
             Some(End::Retry(why)) => {
-                let wait_ms = backoff.next(now_ms().saturating_sub(opened));
+                let ran_ms = now_ms().saturating_sub(opened);
+                if ran_ms >= Backoff::HEALTHY_MS {
+                    told_retry = None;
+                }
+                let wait_ms = backoff.next(ran_ms);
                 due = now_ms() + wait_ms;
                 reopens.add(1);
                 warn!("capture.source.broke", source = i, why = why, wait_ms = wait_ms);
-                Notice::Restarted(why)
+                if told_retry == Some(why) {
+                    None
+                } else {
+                    told_retry = Some(why);
+                    Some(Notice::Restarted(why))
+                }
             }
             Some(End::Fatal(why)) => {
                 error!("capture.source.ended", source = i, why = why);
-                Notice::Fatal(why)
+                Some(Notice::Fatal(why))
             }
             _ => return,
         };
         // Said before the device is let go: closing one can hang, and then only this waits.
-        if !deliver(tx, Msg::Notice(notice), over) || matches!(notice, Notice::Fatal(_)) {
+        if let Some(notice) = notice
+            && (!deliver(tx, Msg::Notice(notice), over) || matches!(notice, Notice::Fatal(_)))
+        {
             return;
         }
         drop(device);

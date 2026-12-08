@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::{fmt, fs, time::Duration};
 use ts_rs::TS;
@@ -613,6 +613,7 @@ pub struct Ours {
     pub server: String,
     pub me: Me,
     pub http: Client,
+    last_at_ms: Arc<AtomicI64>,
 }
 
 /// The server's refusals that mean something here, by their stable code; the rest is trouble
@@ -659,6 +660,31 @@ enum ZuSvcErr {
 }
 
 impl Ours {
+    /// Creates an authenticated server client with a per-instance monotonic timestamp clock.
+    pub fn new(server: String, me: Me, http: Client) -> Self {
+        Self { server, me, http, last_at_ms: Arc::new(AtomicI64::new(0)) }
+    }
+
+    /// Clones this client targeting another origin while sharing its monotonic timestamp counter.
+    pub fn with_server(&self, server: String) -> Self {
+        Self {
+            server,
+            me: self.me.clone(),
+            http: self.http.clone(),
+            last_at_ms: self.last_at_ms.clone(),
+        }
+    }
+
+    /// Strictly monotonic wall-clock timestamp in milliseconds for signed `ask` records.
+    fn next_at_ms(&self) -> i64 {
+        let now = wall_ms() as i64;
+        self.last_at_ms
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+                Some(now.max(prev.saturating_add(1)))
+            })
+            .map_or(now, |prev| now.max(prev.saturating_add(1)))
+    }
+
     async fn call_zu_svc_raw(
         &self,
         call: &str,
@@ -749,7 +775,7 @@ impl Ours {
         body["aud"] = json!(self.server);
         let value = Value::from_json(&body.to_string()).map_err(failed)?;
         let path = zu::Path::new(&self.me.did, ty, &fresh()?);
-        let (cid, at) = (Cid::of(Codec::Drisl, &value.encode()), wall_ms() as i64);
+        let (cid, at) = (Cid::of(Codec::Drisl, &value.encode()), self.next_at_ms());
         let record = Record::sign(&self.me.key, path.map_err(failed)?, Some(cid), [], at, None);
         let header = record.map_err(failed)?.header().to_json().map_err(failed)?;
         let header: Json = serde_json::from_str(&header).map_err(|_| End::Fatal("id.sign"))?;
@@ -1223,6 +1249,7 @@ impl Chain {
         }
         let reply = match issuer.call_zu_svc_raw("live", Value::Map(args), &self.backend).await {
             Err(ZuSvcErr::Gone) if existing_session.is_some() => {
+                self.live_sent_ms.store(0, Relaxed);
                 {
                     let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.session_id = None;

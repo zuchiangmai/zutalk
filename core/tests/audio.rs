@@ -1151,6 +1151,27 @@ fn mic_access_rule_grants_authorized_refuses_denied_and_asks_only_when_undetermi
     }
 }
 
+#[test]
+fn consecutive_open_failures_emit_restarted_once_until_code_changes() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = attempts.clone();
+    let flaky: Open = Box::new(move |_, _| {
+        let n = counted.fetch_add(1, SeqCst);
+        if n < 3 { Err(End::Retry("audio.mic.open")) } else { Err(End::Retry("audio.mic.busy")) }
+    });
+    let mut run = Run::start(vec![flaky]);
+    assert_eq!(run.notice(), Notice::Restarted("audio.mic.open"));
+    run.play(None, 260, 0.0);
+    run.wait("second open attempt", |_| (attempts.load(SeqCst) >= 2).then_some(()));
+    run.play(None, 520, 0.0);
+    run.wait("third open attempt", |_| (attempts.load(SeqCst) >= 3).then_some(()));
+    assert!(nothing_from(&run.notices), "identical consecutive open failure must not spam notices");
+    run.play(None, 1_020, 0.0);
+    assert_eq!(run.notice(), Notice::Restarted("audio.mic.busy"));
+    let done = run.stop();
+    assert!(stat_count(&done.stats, "capture.reopens") >= 4);
+}
+
 // ---- By hand ----
 
 /// Records `source` and prints, for every second, how loud it was, the pitch if it was a

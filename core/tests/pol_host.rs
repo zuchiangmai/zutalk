@@ -1076,11 +1076,11 @@ async fn pol_host_error_codes_warm_refresh_and_offline_ws_zero_settlement() {
         .mount(&err_server)
         .await;
 
-    let ours = Ours {
-        server: err_server.uri(),
-        me: Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) },
-        http: zutalk_core::rt::http::client().expect("http"),
-    };
+    let ours = Ours::new(
+        err_server.uri(),
+        Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) },
+        zutalk_core::rt::http::client().expect("http"),
+    );
     let backend = AtomicU8::new(BACKEND_UNKNOWN);
     assert_eq!(
         ours.call_zu_svc("deny", Value::Map(BTreeMap::new()), &backend).await,

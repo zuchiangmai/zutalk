@@ -587,8 +587,7 @@ async fn refresh_quota_and_daily_exhaustion_are_visible() {
     );
 
     // Lease once directly via Chain, then hit daily cap -> keys.quota.daily.
-    let ours =
-        Ours { server: server_url.clone(), me: keys::kept().unwrap().unwrap(), http: http.clone() };
+    let ours = Ours::new(server_url.clone(), keys::kept().unwrap().unwrap(), http.clone());
     let chain = keys::Chain::new(Some(ours));
     assert!(chain.lease(Service::Soniox).await.is_ok());
     assert_eq!(chain.lease(Service::Soniox).await.err(), Some(End::Fatal("keys.quota.daily")));
@@ -1242,4 +1241,56 @@ fn sign_in_poll_ms_backs_off_on_rate_limits_and_slows_idle_room_polling() {
 
     assert_eq!(sign_in_poll_ms(Some(429), Some(4), 1, 5_000), 4_000);
     assert_eq!(sign_in_poll_ms(Some(429), Some(60), 1, 5_000), 10_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_quota_granted_key_starts_audio_only_without_dialing_soniox() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::path;
+    use zutalk_core::app::proto::{Command, Status};
+    use zutalk_core::live::wire::Dial;
+
+    let _store = STORE.lock().await;
+    store(false);
+    let user_seed = [21u8; 32];
+    let user_did = "did:zu:ewvi7nxzyoun6zhxrhs64oiz";
+    keys::set("identity", Some(&[&user_seed[..], user_did.as_bytes()].concat())).expect("keep me");
+
+    let server = MockServer::start().await;
+    let future_reset = zutalk_core::capture::clock::wall_ms() as i64 + 86_400_000;
+    Mock::given(method("POST"))
+        .and(path("/quota"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "left": 0,
+            "resets_at": future_reset,
+            "services": {
+                "soniox": { "used": 10, "limit": 10, "remaining": 0 },
+                "openrouter": { "used": 0, "limit": 10, "remaining": 10 }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let dialed = Arc::new(AtomicUsize::new(0));
+    let dialed_ref = dialed.clone();
+    let dial: Dial = Arc::new(move |_| {
+        dialed_ref.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(End::Fatal("unexpected.dial")) })
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = config_on(dir.path(), &server.uri());
+    cfg.directory = server.uri();
+    cfg.dial = dial;
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.is_some() && s.left == Some(0)).await;
+
+    app.send(Command::Start);
+    let session = app.session(|s| s.is_some()).await.expect("session started");
+    assert_eq!(session.status, Status::AudioOnly { why: "captions.no_key".into() });
+    assert_eq!(dialed.load(Ordering::SeqCst), 0);
+
+    app.send(Command::Stop);
+    app.core.wait_exit_idle(5_000).await;
+    assert!(!app.core.is_recording_or_hosting());
 }

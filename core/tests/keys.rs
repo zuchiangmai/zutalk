@@ -213,14 +213,14 @@ fn a_key_comes_from_the_person_from_a_grant_or_from_nowhere() {
     store(dir.path());
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let ours = Ours {
-        server: "https://127.0.0.1:9".into(),
-        me: Me {
+    let ours = Ours::new(
+        "https://127.0.0.1:9".into(),
+        Me {
             did: "did:zu:ewvi7nxzyoun6zhxrhs64oiz".into(),
             key: Arc::new(SecretKey::from_seed(&[5; 32])),
         },
-        http: reqwest::Client::new(),
-    };
+        reqwest::Client::new(),
+    );
     let alone = Chain::new(None);
     let granted = Chain::new(Some(ours));
 
@@ -267,4 +267,115 @@ async fn chain_leases_own_keys_from_memory_without_touching_secrets_file_on_live
     fs::write(&secrets_file, saved_bytes).expect("restore valid secrets");
     chain.own(Service::Soniox, None).expect("clear own key");
     assert!(!chain.has_own(Service::Soniox));
+}
+
+#[tokio::test]
+async fn ours_ask_stamps_strictly_monotonic_record_timestamps() {
+    use std::sync::{Arc, Mutex};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zu::SecretKey;
+    use zutalk_core::id::keys::{Me, Ours};
+
+    let server = MockServer::start().await;
+    let seen_at = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let seen_ref = seen_at.clone();
+    Mock::given(method("POST"))
+        .and(path("/ping"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = req.body_json().expect("json");
+            let at = body["record"]["at"].as_i64().expect("record.at");
+            seen_ref.lock().unwrap().push(at);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))
+        })
+        .mount(&server)
+        .await;
+
+    let ours = Ours::new(
+        server.uri(),
+        Me {
+            did: "did:zu:ewvi7nxzyoun6zhxrhs64oiz".into(),
+            key: Arc::new(SecretKey::from_seed(&[9; 32])),
+        },
+        zutalk_core::rt::http::client().expect("http"),
+    );
+    let cloned = ours.with_server(server.uri());
+    for i in 0..8 {
+        let client = if i % 2 == 0 { &ours } else { &cloned };
+        client.ask("ping", "talk/ping", serde_json::json!({ "n": i })).await.expect("ask");
+    }
+    let stamps = seen_at.lock().unwrap();
+    assert_eq!(stamps.len(), 8);
+    for pair in stamps.windows(2) {
+        assert!(pair[1] > pair[0], "timestamps must be strictly monotonic: {stamps:?}");
+    }
+}
+
+#[tokio::test]
+async fn chain_resets_live_sent_ms_when_reopening_after_zu_svc_gone() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zu::{SecretKey, Value};
+    use zutalk_core::id::keys::{Chain, Keys, Me, Ours, Service};
+
+    let _one = STORE.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    store(dir.path());
+
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/live"))
+        .respond_with(move |_req: &Request| {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            let drisl = |m: BTreeMap<String, Value>| {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/vnd.ipld.drisl")
+                    .set_body_bytes(Value::Map(m).encode())
+            };
+            match n {
+                0 => drisl(BTreeMap::from([
+                    ("session".into(), Value::Str("sess-1".into())),
+                    ("keys".into(), Value::List(vec![Value::Str("sk-1".into())])),
+                    ("left".into(), Value::Int(50_000)),
+                ])),
+                1 => ResponseTemplate::new(410)
+                    .insert_header("content-type", "application/vnd.ipld.drisl")
+                    .set_body_bytes(
+                        Value::Map(BTreeMap::from([
+                            ("err".into(), Value::Str("gone".into())),
+                            ("text".into(), Value::Str("session expired".into())),
+                        ]))
+                        .encode(),
+                    ),
+                _ => drisl(BTreeMap::from([
+                    ("session".into(), Value::Str("sess-2".into())),
+                    ("keys".into(), Value::List(vec![Value::Str("sk-2".into())])),
+                    ("left".into(), Value::Int(50_000)),
+                ])),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let ours = Ours::new(
+        server.uri(),
+        Me {
+            did: "did:zu:ewvi7nxzyoun6zhxrhs64oiz".into(),
+            key: Arc::new(SecretKey::from_seed(&[11; 32])),
+        },
+        zutalk_core::rt::http::client().expect("http"),
+    );
+    let chain = Chain::new(Some(ours));
+    chain.begin_live(1);
+    let first = chain.lease(Service::Soniox).await.expect("first session");
+    assert_eq!(first.key.expose(), "sk-1");
+    chain.note_live_sent_ms(12_000);
+    let second = chain.lease(Service::Soniox).await.expect("reopened fresh session");
+    assert_eq!(second.key.expose(), "sk-2");
+    assert_eq!(chain.live_sent_seconds(), 0);
 }

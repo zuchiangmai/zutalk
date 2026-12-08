@@ -265,3 +265,12 @@ pub fn read(shelf: &Shelf, id: &str, take: u32) -> Result<Vec<(String, Said)>, E
     lines.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(lines.into_iter().map(|(_, key, said)| (key, said)).collect())
 }
+
+/// Reports whether take 0 has at least one live draft line and whether any draft line is marked
+/// incomplete (such as a live gap `"…"` or speculative seam tail).
+pub fn draft_coverage(shelf: &Shelf, id: &str) -> (bool, bool) {
+    match read(shelf, id, 0) {
+        Ok(lines) => (!lines.is_empty(), lines.iter().any(|(_, said)| said.line.incomplete)),
+        Err(_) => (false, false),
+    }
+}
