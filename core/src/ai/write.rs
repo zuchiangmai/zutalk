@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::atomic::AtomicU8;
 use std::{fs, path::Path, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 /// WAV chunks buffered between the tape reader and the HTTP uploader (~3.2 s of 100 ms blocks).
 pub const WAV_QUEUE_CHUNKS: usize = 32;
@@ -736,6 +737,42 @@ impl<'a, K: Keys> Port<'a, K> {
         journal.save(dir)
     }
 
+    async fn clear_on_cancel(&self, dir: &Path, journal: &mut Journal) {
+        let mut owed = std::mem::take(&mut journal.owed);
+        if let Some(name) = journal.name.take() {
+            for kind in ["files", "transcriptions"] {
+                let mut page = format!("{kind}?limit=1000");
+                loop {
+                    let Ok(listed) = self.ask(self.to(Method::GET, &page)).await else {
+                        break;
+                    };
+                    let all = listed[kind].as_array().into_iter().flatten();
+                    let named =
+                        all.filter(|e| e["filename"] == name || e["client_reference_id"] == name);
+                    for id in named.filter_map(|e| e["id"].as_str()) {
+                        let entry = format!("{kind}/{id}");
+                        if !owed.contains(&entry) {
+                            owed.push(entry);
+                        }
+                    }
+                    match listed["next_page_cursor"].as_str() {
+                        Some(next) if !next.is_empty() => {
+                            page = format!("{kind}?limit=1000&cursor={next}")
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        owed.sort_by_key(|path| path.starts_with("files/"));
+        for path in owed {
+            let sent = self.to(Method::DELETE, &path).send().await;
+            let _ = sent; // dropped: best-effort remote cleanup on cancel
+        }
+        let removed = fs::remove_file(dir.join(Journal::FILE));
+        let _ = removed; // dropped: best-effort journal removal on cancel
+    }
+
     /// Upload, transcribe, fetch: the transcript's tokens.
     async fn transcribe(
         &self,
@@ -1165,6 +1202,35 @@ pub(crate) struct CommitTake {
     pub at: i64,
 }
 
+async fn wait_cancelled(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Best-effort cleanup of any remote Soniox transcription or file recorded in `<dir>/write.json`
+/// when a refinement is cancelled between retry attempts.
+pub(crate) async fn cleanup_cancelled(http: &Client, dir: &Path, soniox: &str, keys: &impl Keys) {
+    if !dir.join(Journal::FILE).exists() {
+        return;
+    }
+    let Ok(mut journal) = Journal::load(dir) else {
+        let removed = fs::remove_file(dir.join(Journal::FILE));
+        let _ = removed; // dropped: best-effort corrupt journal removal on cancel
+        return;
+    };
+    if (journal.name.is_some() || !journal.owed.is_empty())
+        && keys.city_svc(Service::Soniox).is_none()
+        && let Ok(port) = Port::open(http, keys, Service::Soniox, soniox).await
+    {
+        port.clear_on_cancel(dir, &mut journal).await;
+        return;
+    }
+    let removed = fs::remove_file(dir.join(Journal::FILE));
+    let _ = removed; // dropped: best-effort journal removal on cancel
+}
+
 /// Writes the recording's next take and commits the `RECORDING` `About` switch through `commit`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_with_commit<C, Fut>(
@@ -1175,6 +1241,7 @@ pub(crate) async fn write_with_commit<C, Fut>(
     tape: (&Path, &[u8; 32]),
     plan: &Plan,
     keys: &impl Keys,
+    cancel: Option<&CancellationToken>,
     now: impl Fn() -> i64,
     mut progress: impl FnMut(&'static str, usize, usize),
     mut commit: C,
@@ -1183,46 +1250,54 @@ where
     C: FnMut(CommitTake) -> Fut,
     Fut: Future<Output = Result<(), End>>,
 {
-    let attempt = async {
-        let (dir, shelved) = (tape.0, |_| End::Retry("shelf"));
-        let expects_translation = !plan.into.is_empty()
-            && (plan.spoken.is_empty()
-                || plan.into.iter().any(|into| plan.spoken.iter().any(|spoken| spoken != into)));
-        let city_soniox = keys.city_svc(Service::Soniox);
-        let soniox = if city_soniox.is_none() {
-            Some(Port::open(http, keys, Service::Soniox, &plan.soniox).await?)
-        } else {
-            None
-        };
-        let mut translator = if expects_translation && keys.city_svc(Service::OpenRouter).is_none()
-        {
-            Some(Port::open(http, keys, Service::OpenRouter, &plan.openrouter).await?)
-        } else {
-            None
-        };
-        let mut journal = Journal::load(dir)?;
-        journal.failed = None;
-        if let Some(ref port) = soniox {
-            port.clear(dir, &mut journal).await?;
-        }
-        let (path, key) = (dir.to_path_buf(), *tape.1);
-        let length = tree.blocking("write.length", move || tape::recover(&path, &key)).await;
-        let length_ms = length.ok().and_then(Result::ok).filter(|ms| *ms > 0);
-        let length_ms = length_ms.ok_or(End::Fatal("tape"))?;
-        progress("transcribing", 0, 0);
+    let dir = tape.0;
+    let mut journal = match Journal::load(dir) {
+        Ok(journal) => journal,
+        Err(end) => return end,
+    };
+    journal.failed = None;
+    let mut soniox: Option<Port<'_, _>> = None;
+    let outcome = tokio::select! {
+        biased;
+        () = wait_cancelled(cancel) => None,
+        res = async {
+            let shelved = |_| End::Retry("shelf");
+            let expects_translation = !plan.into.is_empty()
+                && (plan.spoken.is_empty()
+                    || plan
+                        .into
+                        .iter()
+                        .any(|into| plan.spoken.iter().any(|spoken| spoken != into)));
+            let city_soniox = keys.city_svc(Service::Soniox);
+            if city_soniox.is_none() {
+                soniox = Some(Port::open(http, keys, Service::Soniox, &plan.soniox).await?);
+            }
+            let mut translator =
+                if expects_translation && keys.city_svc(Service::OpenRouter).is_none() {
+                    Some(Port::open(http, keys, Service::OpenRouter, &plan.openrouter).await?)
+                } else {
+                    None
+                };
+            if let Some(ref port) = soniox {
+                port.clear(dir, &mut journal).await?;
+            }
+            let (path, key) = (dir.to_path_buf(), *tape.1);
+            let length = tree.blocking("write.length", move || tape::recover(&path, &key)).await;
+            let length_ms = length.ok().and_then(Result::ok).filter(|ms| *ms > 0);
+            let length_ms = length_ms.ok_or(End::Fatal("tape"))?;
+            progress("transcribing", 0, 0);
 
-        let city_heard = if let Some((ref ours, ref backend)) = city_soniox {
-            transcribe_via_city(ours, backend, tree, tape, length_ms, plan, max_poll_ms).await?
-        } else {
-            None
-        };
+            let city_heard = if let Some((ref ours, ref backend)) = city_soniox {
+                transcribe_via_city(ours, backend, tree, tape, length_ms, plan, max_poll_ms)
+                    .await?
+            } else {
+                None
+            };
 
-        let (via_model, heard) = if let Some((used_model, tokens)) = city_heard {
-            (used_model, tokens)
-        } else {
-            let port = match soniox {
-                Some(p) => p,
-                None => {
+            let (via_model, heard) = if let Some((used_model, tokens)) = city_heard {
+                (used_model, tokens)
+            } else {
+                if soniox.is_none() {
                     let p = Port::open(http, keys, Service::Soniox, &plan.soniox).await?;
                     if expects_translation && translator.is_none() {
                         translator = Some(
@@ -1230,74 +1305,98 @@ where
                         );
                     }
                     p.clear(dir, &mut journal).await?;
-                    p
+                    soniox = Some(p);
                 }
+                let port = soniox.as_ref().expect("soniox port initialized");
+                let direct =
+                    port.transcribe(tree, tape, length_ms, plan, &mut journal, max_poll_ms).await;
+                let cleared = port.clear(dir, &mut journal).await;
+                let (tokens, ()) = (direct?, cleared?);
+                (plan.model.clone(), tokens)
             };
-            let direct =
-                port.transcribe(tree, tape, length_ms, plan, &mut journal, max_poll_ms).await;
-            let cleared = port.clear(dir, &mut journal).await;
-            let (tokens, ()) = (direct?, cleared?);
-            (plan.model.clone(), tokens)
-        };
 
-        let via = BTreeMap::from([("text".to_string(), via_model)]);
-        let lines = lines(&heard, &plan.spoken).into_iter();
-        let mut said: Vec<Said> = lines.map(|line| Said { line, via: via.clone() }).collect();
-        let foreign = |said: &Said| plan.into.iter().any(|into| *into != said.line.language);
-        let todo: Vec<usize> = (0..said.len()).filter(|&i| foreign(&said[i])).collect();
-        if !todo.is_empty() {
-            let mut handled_by_city = false;
-            if let Some((ours, backend)) = keys.city_svc(Service::OpenRouter) {
-                let mut legacy_fallback = false;
-                for (n, batch) in todo.chunks(BATCH).enumerate() {
-                    progress("translating", n * BATCH, todo.len());
-                    match translate_via_city(&ours, &backend, plan, &mut said, batch).await? {
-                        Some(rem) => {
-                            for i in rem {
-                                let _ = translate_via_city(&ours, &backend, plan, &mut said, &[i]) // dropped: single-line retry judges directly into said
-                                    .await?;
-                            }
-                        }
-                        None => {
-                            legacy_fallback = true;
-                            break;
-                        }
-                    }
-                }
-                if !legacy_fallback {
-                    handled_by_city = true;
-                }
-            }
-            if !handled_by_city {
-                if translator.is_none() {
-                    translator =
-                        Some(Port::open(http, keys, Service::OpenRouter, &plan.openrouter).await?);
-                }
-                if let Some(port) = &translator {
+            let via = BTreeMap::from([("text".to_string(), via_model)]);
+            let lines = lines(&heard, &plan.spoken).into_iter();
+            let mut said: Vec<Said> = lines.map(|line| Said { line, via: via.clone() }).collect();
+            let foreign = |said: &Said| plan.into.iter().any(|into| *into != said.line.language);
+            let todo: Vec<usize> = (0..said.len()).filter(|&i| foreign(&said[i])).collect();
+            if !todo.is_empty() {
+                let mut handled_by_city = false;
+                if let Some((ours, backend)) = keys.city_svc(Service::OpenRouter) {
+                    let mut legacy_fallback = false;
                     for (n, batch) in todo.chunks(BATCH).enumerate() {
                         progress("translating", n * BATCH, todo.len());
-                        for i in port.translate(plan, &mut said, batch).await? {
-                            port.translate(plan, &mut said, &[i]).await?;
+                        match translate_via_city(&ours, &backend, plan, &mut said, batch).await? {
+                            Some(rem) => {
+                                for i in rem {
+                                    let _ = translate_via_city(&ours, &backend, plan, &mut said, &[i]) // dropped: single-line retry judges directly into said
+                                        .await?;
+                                }
+                            }
+                            None => {
+                                legacy_fallback = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !legacy_fallback {
+                        handled_by_city = true;
+                    }
+                }
+                if !handled_by_city {
+                    if translator.is_none() {
+                        translator = Some(
+                            Port::open(http, keys, Service::OpenRouter, &plan.openrouter).await?,
+                        );
+                    }
+                    if let Some(port) = &translator {
+                        for (n, batch) in todo.chunks(BATCH).enumerate() {
+                            progress("translating", n * BATCH, todo.len());
+                            for i in port.translate(plan, &mut said, batch).await? {
+                                port.translate(plan, &mut said, &[i]).await?;
+                            }
                         }
                     }
                 }
             }
-        }
-        progress("signing", 0, 0);
-        // Read now: the person may have renamed or removed the recording meanwhile.
-        let about = shelf.about(&plan.id).map_err(shelved)?.ok_or(End::Fatal("no-recording"))?;
-        journal.take = journal.take.max(about.about.take) + 1;
-        journal.save(dir)?;
-        let (take, preview) = (journal.take, shelf::preview(&said));
-        let key = |n: usize| format!("{}.{take}.{n:05}", plan.id);
-        let keyed: Vec<_> = said.into_iter().enumerate().map(|(n, s)| (key(n), Some(s))).collect();
-        shelf.put(&plan.id, LINE, &keyed, now()).map_err(shelved)?;
-        commit(CommitTake { take, length_ms, preview, at: now() }).await?;
-        // Nothing is owed: a journal left behind would only name a take already used.
-        let _ = fs::remove_file(dir.join(Journal::FILE)); // dropped: left behind if removal fails; the take is already recorded
-        Ok(())
+            progress("signing", 0, 0);
+            let about = shelf.about(&plan.id).map_err(shelved)?.ok_or(End::Fatal("no-recording"))?;
+            journal.take = journal.take.max(about.about.take) + 1;
+            journal.save(dir)?;
+            let (take, preview) = (journal.take, shelf::preview(&said));
+            let key = |n: usize| format!("{}.{take}.{n:05}", plan.id);
+            let keyed: Vec<_> =
+                said.into_iter().enumerate().map(|(n, s)| (key(n), Some(s))).collect();
+            shelf.put(&plan.id, LINE, &keyed, now()).map_err(shelved)?;
+            commit(CommitTake { take, length_ms, preview, at: now() }).await?;
+            let _ = fs::remove_file(dir.join(Journal::FILE)); // dropped: left behind if removal fails; the take is already recorded
+            Ok(())
+        } => Some(res),
     };
-    attempt.await.err().unwrap_or(End::Done)
+    match outcome {
+        Some(Ok(())) => End::Done,
+        Some(Err(end)) => end,
+        None => {
+            if journal.name.is_some() || !journal.owed.is_empty() {
+                if soniox.is_none()
+                    && keys.city_svc(Service::Soniox).is_none()
+                    && let Ok(port) = Port::open(http, keys, Service::Soniox, &plan.soniox).await
+                {
+                    soniox = Some(port);
+                }
+                if let Some(ref port) = soniox {
+                    port.clear_on_cancel(dir, &mut journal).await;
+                } else {
+                    let removed = fs::remove_file(dir.join(Journal::FILE));
+                    let _ = removed; // dropped: best-effort journal removal on cancel
+                }
+            } else {
+                let removed = fs::remove_file(dir.join(Journal::FILE));
+                let _ = removed; // dropped: best-effort journal removal on cancel
+            }
+            End::Done
+        }
+    }
 }
 
 /// Writes the recording's next take using a caller-supplied bounded `Client` and poll budget.
@@ -1314,23 +1413,35 @@ pub async fn write_with(
     progress: impl FnMut(&'static str, usize, usize),
 ) -> End {
     let commit_id = plan.id.clone();
-    write_with_commit(http, max_poll_ms, tree, shelf, tape, plan, keys, &now, progress, |staged| {
-        let commit_id = commit_id.clone();
-        async move {
-            let shelved = |_| End::Retry("shelf");
-            let about =
-                shelf.about(&commit_id).map_err(shelved)?.ok_or(End::Fatal("no-recording"))?;
-            let about = About {
-                take: staged.take,
-                length_ms: staged.length_ms,
-                preview: staged.preview,
-                ..about.about
-            };
-            shelf
-                .put(&commit_id, RECORDING, &[(commit_id.clone(), Some(about))], staged.at)
-                .map_err(shelved)
-        }
-    })
+    write_with_commit(
+        http,
+        max_poll_ms,
+        tree,
+        shelf,
+        tape,
+        plan,
+        keys,
+        None,
+        &now,
+        progress,
+        |staged| {
+            let commit_id = commit_id.clone();
+            async move {
+                let shelved = |_| End::Retry("shelf");
+                let about =
+                    shelf.about(&commit_id).map_err(shelved)?.ok_or(End::Fatal("no-recording"))?;
+                let about = About {
+                    take: staged.take,
+                    length_ms: staged.length_ms,
+                    preview: staged.preview,
+                    ..about.about
+                };
+                shelf
+                    .put(&commit_id, RECORDING, &[(commit_id.clone(), Some(about))], staged.at)
+                    .map_err(shelved)
+            }
+        },
+    )
     .await
 }
 

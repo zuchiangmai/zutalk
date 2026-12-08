@@ -157,16 +157,23 @@ async fn audio_destroyed_at_the_persons_word_is_gone_for_good_and_its_text_stays
     let (data, now) = (dir.path(), wall_ms() as i64);
     kept(data, "written", now, 1);
     kept(data, "draft", now, 0);
+    let owed = vec!["files/file-1".to_string()];
+    let journal = Journal {
+        name: Some("zutalk-draft.wav".into()),
+        owed,
+        take: 0,
+        failed: Some(zutalk_core::record::takes::RefineFailure {
+            code: "out-of-credit".into(),
+            at: now,
+        }),
+    };
+    journal.save(&data.join("tape/draft")).expect("the journal is kept");
     let mut app = App::with(config(data));
     let rows = app.wait_library(|rows| rows.len() == 2).await;
     assert_eq!((audio(&rows, "written"), audio(&rows, "draft")), (Some(true), Some(true)));
     app.send(Command::DestroyAudio { id: "written".into() });
     app.wait_library(|rows| audio(rows, "written") == Some(false)).await;
     assert!(!data.join("tape/written").exists());
-    // A draft whose write left something at the service: the journal stays for the sweep.
-    let owed = vec!["files/file-1".to_string()];
-    let journal = Journal { name: Some("zutalk-draft.wav".into()), owed, take: 0, failed: None };
-    journal.save(&data.join("tape/draft")).expect("the journal is kept");
     app.send(Command::DestroyAudio { id: "draft".into() });
     let rows = app.wait_library(|rows| audio(rows, "draft") == Some(false)).await;
     assert!(rows.iter().all(|row| !row.audio));
@@ -180,6 +187,7 @@ async fn audio_destroyed_at_the_persons_word_is_gone_for_good_and_its_text_stays
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
     drop(app);
+    zutalk_core::ai::write::clear_failure(&data.join("tape/draft")).expect("clear failure");
     // Started again, the draft without its audio is not written again: its text stays.
     let app = App::with(config(data));
     let rows = app.wait_library(|rows| rows.iter().any(|row| row.id == "draft")).await;
@@ -328,12 +336,13 @@ async fn transcripts_run_in_parallel_within_slot_bound() {
         .mount(&server)
         .await;
 
-    let app = App::with(zutalk_core::app::hub::Config {
+    let mut app = App::with(zutalk_core::app::hub::Config {
         soniox: format!("{}/v1", server.uri()),
         ..config(data)
     });
     app.wait_library(|rows| ids.iter().all(|id| rows.iter().any(|r| r.id == *id && !r.draft)))
         .await;
+    app.wait_progress(|p| p.refines.is_empty() && p.queued_refines == 0).await;
 
     let observed_peak = peak.load(Ordering::SeqCst);
     assert!(
@@ -435,7 +444,7 @@ async fn one_that_waits_to_try_again_does_not_hold_up_the_next() {
         .await;
 
     let started = Instant::now();
-    let app = App::with(zutalk_core::app::hub::Config {
+    let mut app = App::with(zutalk_core::app::hub::Config {
         soniox: format!("{}/v1", server.uri()),
         ..config(data)
     });
@@ -448,6 +457,8 @@ async fn one_that_waits_to_try_again_does_not_hold_up_the_next() {
         "second draft should finish long before AGAIN_MS ({AGAIN_MS} ms), took {elapsed:?}"
     );
     let retried_id = failed_id.lock().unwrap().clone().expect("first upload recorded failed id");
+    app.wait_progress(|p| p.refines.iter().all(|w| w.id == retried_id) && p.queued_refines == 0)
+        .await;
     let retried = app
         .wait_recording(&retried_id, |r| {
             r.is_some_and(|v| {

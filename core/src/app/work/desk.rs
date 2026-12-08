@@ -3,9 +3,9 @@
 
 use super::local::DeferredAdopt;
 use super::{
-    BootOut, DIAGNOSE_KEPT_DIRS, DIAGNOSE_LOG_FILES, DeskJob, Facts, Identity, ImportSealOutcome,
-    OwnKeyOut, Refreshed, SealTarget, SignedOut, Snapshot, Survey, SyncKind, cancel_signing, code,
-    fail, index_path, now, snapshot,
+    BootOut, DIAGNOSE_KEPT_DIRS, DIAGNOSE_LOG_FILES, DeskJob, Facts, Identity, ImportCancelMap,
+    ImportSealOutcome, OwnKeyOut, RecordingSealOutcome, Refreshed, SealTarget, SignedOut, Snapshot,
+    Survey, SyncKind, cancel_signing, code, fail, index_path, now, snapshot,
 };
 use crate::ai::write::{self, CommitTake};
 use crate::app::core::Config;
@@ -85,6 +85,7 @@ pub(super) enum Job {
     Refresh {
         rev: u64,
         retain: Option<Option<u32>>,
+        protected: Vec<String>,
     },
     Change {
         id: String,
@@ -265,6 +266,9 @@ pub(super) struct DeskEnv {
     pub confirm_gen: Arc<AtomicU64>,
     pub keep_hint: Arc<Mutex<Option<u32>>>,
     pub local_shelf_lock: Arc<Mutex<()>>,
+    pub import_cancels: ImportCancelMap,
+    pub refine_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    pub file_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
     pub root: Tree,
     pub water: Reading<Water>,
     pub started_at: std::time::Instant,
@@ -282,6 +286,36 @@ impl DeskEnv {
     fn survey_rows(&self) -> Option<Vec<crate::view::index::SurveyRow>> {
         let guard = self.index.lock().unwrap_or_else(PoisonError::into_inner);
         guard.as_ref()?.survey_rows().ok()
+    }
+
+    fn is_audio_busy(&self, id: &str) -> bool {
+        self.import_cancels.lock().unwrap_or_else(PoisonError::into_inner).contains_key(id)
+            || self.refine_cancels.lock().unwrap_or_else(PoisonError::into_inner).contains_key(id)
+            || self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner).contains_key(id)
+    }
+
+    fn protected_audio_set(&self, shelf: &Shelf, extra: &[String]) -> BTreeSet<String> {
+        let mut set: BTreeSet<String> = extra.iter().cloned().collect();
+        if let Some(active) = self.views.active_recording() {
+            set.insert(active);
+        }
+        set.extend(
+            self.import_cancels.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned(),
+        );
+        set.extend(
+            self.refine_cancels.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned(),
+        );
+        set.extend(
+            self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned(),
+        );
+        if let Ok(filings) = shelf.kept::<Filing>(FILING) {
+            for (fid, filing) in filings {
+                if filing.state.is_empty() && filing.audio {
+                    set.insert(fid);
+                }
+            }
+        }
+        set
     }
 }
 
@@ -440,9 +474,9 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             }
             Ok(DeskOut::RotationSaved)
         }
-        Job::Refresh { rev, retain } => {
+        Job::Refresh { rev, retain, protected } => {
             let snap = snapshot(identity);
-            run_refresh(env, &snap, rev, retain).map(DeskOut::Refreshed)
+            run_refresh(env, &snap, rev, retain, &protected).map(DeskOut::Refreshed)
         }
         Job::Change { id, change } => {
             let shelf = snapshot(identity).shelf?;
@@ -787,9 +821,19 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             Ok(DeskOut::Silent)
         }
         Job::DestroyAudio { id, under_way } => {
+            if under_way.as_deref() == Some(id.as_str())
+                || env.views.active_recording().as_deref() == Some(id.as_str())
+            {
+                return Err("recording.under_way");
+            }
             let shelf = snapshot(identity).shelf?;
+            let pending_audio_filing = shelf.kept::<Filing>(FILING).is_ok_and(|filings| {
+                filings.iter().any(|(fid, item)| fid == &id && item.state.is_empty() && item.audio)
+            });
+            if env.is_audio_busy(&id) || pending_audio_filing {
+                return Err("recording.writing");
+            }
             let tapes = config.tapes();
-            // Look up only the target recording instead of scanning all shelf packs (`K3`).
             let entries: Vec<retain::Entry> = match shelf.about(&id).map_err(fail)? {
                 Some(r) => vec![retain::Entry {
                     id: r.id,
@@ -960,20 +1004,80 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
 
 fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportSealOutcome) {
     let snap = snapshot(&env.identity);
-    let Ok(shelf) = snap.shelf else {
-        return (None, ImportSealOutcome::Background);
-    };
     let tapes = env.config.tapes();
     match kind {
         SyncKind::RecordingOpened { id } => {
-            env.with_index(|idx| {
-                let _ = idx.upsert_recording(&shelf, &tapes, &id); // dropped: index.sync logged error
-            });
-            env.views.invalidate(ViewKind::Library, None);
-            env.views.invalidate(ViewKind::Recording, Some(id));
+            if let Ok(shelf) = &snap.shelf {
+                env.with_index(|idx| {
+                    let _ = idx.upsert_recording(shelf, &tapes, &id); // dropped: index.sync logged error
+                });
+                env.views.invalidate(ViewKind::Library, None);
+                env.views.invalidate(ViewKind::Recording, Some(id));
+            }
             (None, ImportSealOutcome::Background)
         }
-        SyncKind::RecordingSealed { id, started_by } => {
+        SyncKind::RecordingSealed { id, started_shelf, recovered_ms, reply } => {
+            let length_ms = match recovered_ms {
+                Ok(ms) => ms,
+                Err(c) => {
+                    let sent = reply.send(RecordingSealOutcome::Failed(c));
+                    let _ = sent; // dropped: caller ended on shutdown
+                    return (None, ImportSealOutcome::Background);
+                }
+            };
+            if length_ms == 0 {
+                if started_shelf.about(&id).ok().flatten().is_some() {
+                    let tomb =
+                        started_shelf.put::<About>(&id, RECORDING, &[(id.clone(), None)], now());
+                    let _ = tomb; // dropped: best-effort removal of zero-length placeholder
+                }
+                if snap.shelf.as_ref().is_ok_and(|active| active.by() == started_shelf.by()) {
+                    env.with_index(|idx| {
+                        let _ = idx.remove_recording(&id); // dropped: index.sync logged error
+                    });
+                    env.views.invalidate(ViewKind::Library, None);
+                    env.views.invalidate(ViewKind::Search, None);
+                    env.views.invalidate(ViewKind::Recording, Some(id));
+                }
+                let sent = reply.send(RecordingSealOutcome::Empty);
+                let _ = sent; // dropped: caller ended on shutdown
+                return (None, ImportSealOutcome::Background);
+            }
+            let rec = match started_shelf.about(&id) {
+                Ok(Some(rec)) => rec,
+                Ok(None) => {
+                    let sent = reply.send(RecordingSealOutcome::Gone);
+                    let _ = sent; // dropped: caller ended on shutdown
+                    return (None, ImportSealOutcome::Background);
+                }
+                Err(_) => {
+                    let sent = reply.send(RecordingSealOutcome::Failed("shelf"));
+                    let _ = sent; // dropped: caller ended on shutdown
+                    return (None, ImportSealOutcome::Background);
+                }
+            };
+            let mut latest_about = rec.about;
+            if latest_about.length_ms != length_ms {
+                latest_about.length_ms = length_ms;
+                if started_shelf
+                    .put(&id, RECORDING, &[(id.clone(), Some(latest_about.clone()))], now())
+                    .is_err()
+                {
+                    let sent = reply.send(RecordingSealOutcome::Failed("shelf"));
+                    let _ = sent; // dropped: caller ended on shutdown
+                    return (None, ImportSealOutcome::Background);
+                }
+            }
+            let Ok(shelf) = snap.shelf else {
+                let sent = reply.send(RecordingSealOutcome::Ready {
+                    take: latest_about.take,
+                    moved: latest_about.moved,
+                    target: None,
+                });
+                let _ = sent; // dropped: caller ended on shutdown
+                return (None, ImportSealOutcome::Background);
+            };
+            let started_by = started_shelf.by();
             let person_did = {
                 let guard = env.identity.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.who.person().map(|me| me.did.clone())
@@ -983,50 +1087,62 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
             {
                 let _local_guard =
                     env.local_shelf_lock.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Ok(Some(local_me)) = keys::local_kept()
-                    && local_me.did == started_by
-                {
-                    let local_shelf = Shelf::new(
-                        env.config.data.join("records").join(local_me.did.replace(':', "-")),
-                        &local_me.did,
-                        local_me.key,
-                    );
-                    match adopt::run_one(&env.config.data, &local_shelf, &shelf, &id, now()) {
-                        Ok(sum) if sum.recordings > 0 => {
-                            info!(
-                                "identity.adopt",
-                                recordings = sum.recordings,
-                                terms = sum.terms,
-                                code = "ok"
-                            );
-                            env.with_index(|idx| {
-                                let _ = idx.upsert_recording(&shelf, &tapes, &id); // dropped: index.sync logged error
-                            });
-                            env.views.invalidate(ViewKind::Library, None);
-                            env.views.invalidate(ViewKind::Search, None);
-                            env.views.invalidate(ViewKind::Recording, Some(id.clone()));
-                            env.views.invalidate(ViewKind::Transcript, Some(id));
-                            let local_status = adopt::status(
-                                &env.config.data,
-                                Some(&local_shelf),
-                                Some(&person_did),
-                            );
-                            let target = SealTarget { shelf, keys: snap.keys };
-                            return (Some(local_status), ImportSealOutcome::Active(target));
+                match adopt::run_one(&env.config.data, &started_shelf, &shelf, &id, now()) {
+                    Ok(sum) if sum.recordings > 0 => {
+                        info!(
+                            "identity.adopt",
+                            recordings = sum.recordings,
+                            terms = sum.terms,
+                            code = "ok"
+                        );
+                        if let Ok(Some(adopted)) = shelf.about(&id) {
+                            latest_about = adopted.about;
                         }
-                        Ok(_) => {
-                            let local_status = adopt::status(
-                                &env.config.data,
-                                Some(&local_shelf),
-                                Some(&person_did),
-                            );
-                            return (Some(local_status), ImportSealOutcome::Background);
-                        }
-                        Err(c) => {
-                            warn!("identity.adopt", recordings = 0u32, terms = 0u32, code = c);
-                        }
+                        env.with_index(|idx| {
+                            let _ = idx.upsert_recording(&shelf, &tapes, &id); // dropped: index.sync logged error
+                        });
+                        env.views.invalidate(ViewKind::Library, None);
+                        env.views.invalidate(ViewKind::Search, None);
+                        env.views.invalidate(ViewKind::Recording, Some(id.clone()));
+                        env.views.invalidate(ViewKind::Transcript, Some(id));
+                        let local_status = adopt::status(
+                            &env.config.data,
+                            Some(&started_shelf),
+                            Some(&person_did),
+                        );
+                        let target = SealTarget { shelf, keys: snap.keys };
+                        let sent = reply.send(RecordingSealOutcome::Ready {
+                            take: latest_about.take,
+                            moved: latest_about.moved,
+                            target: Some(target),
+                        });
+                        let _ = sent; // dropped: caller ended on shutdown
+                        return (Some(local_status), ImportSealOutcome::Background);
+                    }
+                    Ok(_) => {
+                        let local_status = adopt::status(
+                            &env.config.data,
+                            Some(&started_shelf),
+                            Some(&person_did),
+                        );
+                        let sent = reply.send(RecordingSealOutcome::Ready {
+                            take: latest_about.take,
+                            moved: latest_about.moved,
+                            target: None,
+                        });
+                        let _ = sent; // dropped: caller ended on shutdown
+                        return (Some(local_status), ImportSealOutcome::Background);
+                    }
+                    Err(c) => {
+                        warn!("identity.adopt", recordings = 0u32, terms = 0u32, code = c);
                     }
                 }
+                let sent = reply.send(RecordingSealOutcome::Ready {
+                    take: latest_about.take,
+                    moved: latest_about.moved,
+                    target: None,
+                });
+                let _ = sent; // dropped: caller ended on shutdown
                 return (None, ImportSealOutcome::Background);
             }
             if shelf.by() == started_by {
@@ -1037,11 +1153,27 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                 env.views.invalidate(ViewKind::Search, None);
                 env.views.invalidate(ViewKind::Recording, Some(id.clone()));
                 env.views.invalidate(ViewKind::Transcript, Some(id));
-                return (None, ImportSealOutcome::Active(SealTarget { shelf, keys: snap.keys }));
+                let target = SealTarget { shelf, keys: snap.keys };
+                let sent = reply.send(RecordingSealOutcome::Ready {
+                    take: latest_about.take,
+                    moved: latest_about.moved,
+                    target: Some(target),
+                });
+                let _ = sent; // dropped: caller ended on shutdown
+                return (None, ImportSealOutcome::Background);
             }
+            let sent = reply.send(RecordingSealOutcome::Ready {
+                take: latest_about.take,
+                moved: latest_about.moved,
+                target: None,
+            });
+            let _ = sent; // dropped: caller ended on shutdown
             (None, ImportSealOutcome::Background)
         }
         SyncKind::ImportSealed { id, started_shelf, length_ms } => {
+            let Ok(shelf) = snap.shelf else {
+                return (None, ImportSealOutcome::Background);
+            };
             let Some(rec) = started_shelf.about(&id).ok().flatten() else {
                 return (None, ImportSealOutcome::Gone);
             };
@@ -1115,16 +1247,18 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
             if target_shelf.about(&id).ok().flatten().is_some() {
                 let _ = target_shelf.put::<About>(&id, RECORDING, &[(id.clone(), None)], now()); // dropped: best-effort cleanup of failed import placeholder
             }
-            env.with_index(|idx| {
-                let _ = idx.remove_recording(&id); // dropped: index.sync logged error
-            });
-            env.views.invalidate(ViewKind::Library, None);
-            env.views.invalidate(ViewKind::Search, None);
-            env.views.invalidate(ViewKind::Recording, Some(id));
+            if snap.shelf.as_ref().is_ok_and(|active| active.by() == target_shelf.by()) {
+                env.with_index(|idx| {
+                    let _ = idx.remove_recording(&id); // dropped: index.sync logged error
+                });
+                env.views.invalidate(ViewKind::Library, None);
+                env.views.invalidate(ViewKind::Search, None);
+                env.views.invalidate(ViewKind::Recording, Some(id));
+            }
             (None, ImportSealOutcome::Background)
         }
         SyncKind::RefineFailed { id, shelf_by, failure } => {
-            if shelf.by() == shelf_by {
+            if snap.shelf.as_ref().is_ok_and(|active| active.by() == shelf_by) {
                 env.with_index(|idx| {
                     let _ = idx.update_refine_error(&id, Some(&failure)); // dropped: index.sync logged error
                 });
@@ -1133,12 +1267,25 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
             }
             (None, ImportSealOutcome::Background)
         }
-        SyncKind::FilingUpdated { id, shelf: target_shelf, filing } => {
-            let exists = target_shelf.about(&id).ok().flatten().is_some();
-            if exists {
-                let _ = target_shelf.put("", FILING, &[(id.clone(), Some(filing.clone()))], now()); // dropped: filing pack write failed; next retry writes
+        SyncKind::FilingUpdated { id, shelf: target_shelf, filing, reply } => {
+            let exists = match target_shelf.about(&id) {
+                Ok(opt) => opt.is_some(),
+                Err(_) => {
+                    let sent = reply.send(Err("shelf"));
+                    let _ = sent; // dropped: caller ended on shutdown
+                    return (None, ImportSealOutcome::Background);
+                }
+            };
+            if exists
+                && target_shelf
+                    .put("", FILING, &[(id.clone(), Some(filing.clone()))], now())
+                    .is_err()
+            {
+                let sent = reply.send(Err("shelf"));
+                let _ = sent; // dropped: caller ended on shutdown
+                return (None, ImportSealOutcome::Background);
             }
-            if shelf.by() == target_shelf.by() {
+            if snap.shelf.as_ref().is_ok_and(|active| active.by() == target_shelf.by()) {
                 let state = if exists { filing.state.as_str() } else { "" };
                 env.with_index(|idx| {
                     let _ = idx.update_filing(&id, state); // dropped: index.sync logged error
@@ -1147,12 +1294,16 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                 env.views.invalidate(ViewKind::Recording, Some(id));
                 env.views.invalidate(ViewKind::Outbound, None);
             }
+            let sent = reply.send(Ok(()));
+            let _ = sent; // dropped: caller ended on shutdown
             (None, ImportSealOutcome::Background)
         }
         SyncKind::Migrated { by } => {
-            if shelf.by() == by {
+            if let Ok(shelf) = &snap.shelf
+                && shelf.by() == by
+            {
                 env.with_index(|idx| {
-                    let _ = idx.reconcile(&shelf, &tapes); // dropped: next boot reconciles if sqlite failed
+                    let _ = idx.reconcile(shelf, &tapes); // dropped: next boot reconciles if sqlite failed
                 });
                 env.views.invalidate(ViewKind::Library, None);
                 env.views.invalidate(ViewKind::Search, None);
@@ -1162,10 +1313,12 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
             (None, ImportSealOutcome::Background)
         }
         SyncKind::Adopted { by } => {
-            if shelf.by() == by {
-                refresh_topic_caches(env, &shelf);
+            if let Ok(shelf) = &snap.shelf
+                && shelf.by() == by
+            {
+                refresh_topic_caches(env, shelf);
                 env.with_index(|idx| {
-                    let _ = idx.reconcile(&shelf, &tapes); // dropped: next boot reconciles if sqlite failed
+                    let _ = idx.reconcile(shelf, &tapes); // dropped: next boot reconciles if sqlite failed
                 });
                 env.views.invalidate(ViewKind::Library, None);
                 env.views.invalidate(ViewKind::Search, None);
@@ -1565,7 +1718,7 @@ fn run_sign(
         env.views.set_source(None, None, false, true);
     }
 
-    let refreshed = match run_refresh(env, &snap, 0, Some(keep)) {
+    let refreshed = match run_refresh(env, &snap, 0, Some(keep), busy) {
         Ok(refreshed) => refreshed,
         Err(c) => {
             say.push(c);
@@ -1606,6 +1759,7 @@ fn run_refresh(
     snap: &Snapshot,
     rev: u64,
     retain: Option<Option<u32>>,
+    protected: &[String],
 ) -> Result<Refreshed, &'static str> {
     let config = &env.config;
     let keys: Vec<(String, From)> =
@@ -1615,12 +1769,13 @@ fn run_refresh(
     let Ok(shelf) = &snap.shelf else {
         return Ok(Refreshed { rev, keys, left, quota });
     };
-    // `keep == None` never destroys audio (`retain::goes` is always false), so skip disk scans.
     if let Some(Some(days)) = retain {
         let tapes = config.tapes();
+        let protected_set = env.protected_audio_set(shelf, protected);
         let mut entries: Vec<retain::Entry> = match env.survey_rows() {
             Some(rows) => rows
                 .into_iter()
+                .filter(|r| !protected_set.contains(&r.id))
                 .map(|r| retain::Entry {
                     audio: r.audio && tape::kept(&tapes.join(&r.id)),
                     id: r.id,
@@ -1632,6 +1787,7 @@ fn run_refresh(
                 .list()
                 .map_err(fail)?
                 .iter()
+                .filter(|r| !protected_set.contains(&r.id))
                 .map(|r| retain::Entry {
                     id: r.id.clone(),
                     started: r.about.started,

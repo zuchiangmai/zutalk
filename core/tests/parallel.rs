@@ -1257,3 +1257,492 @@ async fn concurrent_first_derive_uses_single_master_secret() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_64_file_import_batch_completes_without_stats_full_task_overflow() {
+    let _store = STORE.lock().await;
+    signed_in();
+    keys::set("openrouter", Some(b"sk-or-test")).expect("openrouter key");
+
+    let stt = MockServer::start().await;
+    let file_seq = Arc::new(AtomicUsize::new(0));
+    {
+        let file_seq = file_seq.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/files"))
+            .respond_with(move |_req: &Request| {
+                let n = file_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(201).set_body_json(json!({ "id": format!("f64-{n}") }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    let tr_seq = Arc::new(AtomicUsize::new(0));
+    {
+        let tr_seq = tr_seq.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/transcriptions"))
+            .respond_with(move |_req: &Request| {
+                let n = tr_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(201).set_body_json(json!({ "id": format!("t64-{n}") }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/transcriptions/[^/]+$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "completed" })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/transcriptions/[^/]+/transcript$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tokens": [
+                { "text": "Batch item.", "start_ms": 0, "end_ms": 250, "speaker": "1", "language": "en" }
+            ]
+        })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex("^/v1/(files|transcriptions)/"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({ "files": [], "transcriptions": [], "next_page_cursor": null }),
+            ),
+        )
+        .mount(&stt)
+        .await;
+
+    let openrouter = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "titles": ["Batch Note"],
+                        "tags": [{ "label": "batch", "at_ms": 0 }]
+                    })).expect("json")
+                },
+                "finish_reason": "stop"
+            }]
+        })))
+        .mount(&openrouter)
+        .await;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let mut cfg = config(dir.path());
+    cfg.soniox = format!("{}/v1", stt.uri());
+    cfg.openrouter = format!("{}/api/v1", openrouter.uri());
+
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.as_deref() == Some(ME)).await;
+
+    let mut paths = Vec::with_capacity(IMPORT_BATCH_MAX_FILES);
+    for i in 0..IMPORT_BATCH_MAX_FILES {
+        let p = dir.path().join(format!("Batch64_{i:02}.wav"));
+        let samples = 300 * 16;
+        let pcm = vec![0u8; samples * 2];
+        fs::write(&p, [wav_header(samples as u32), pcm].concat()).expect("wav");
+        paths.push(p.to_string_lossy().into_owned());
+    }
+
+    app.send(Command::Import { paths });
+    app.wait_library(|rows| {
+        rows.len() == IMPORT_BATCH_MAX_FILES && rows.iter().all(|r| !r.draft && r.length_ms == 300)
+    })
+    .await;
+    app.wait_progress(|p| {
+        p.imports.is_empty()
+            && p.queued_imports == 0
+            && p.refines.is_empty()
+            && p.queued_refines == 0
+            && p.title.is_none()
+    })
+    .await;
+
+    let full_events = app.seen.of("stats.full");
+    assert!(
+        full_events.is_empty(),
+        "64-file import batch must never overflow TREE_MOST_TASKS: {full_events:?}"
+    );
+    assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_mid_refine_deletes_remote_soniox_transcription_and_file_and_clears_journal() {
+    let _store = STORE.lock().await;
+    signed_in();
+
+    let stt = MockServer::start().await;
+    let poll_entered = Arc::new(AtomicBool::new(false));
+    let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "file-orphan-1" })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "tr-orphan-1" })))
+        .mount(&stt)
+        .await;
+    {
+        let entered = poll_entered.clone();
+        Mock::given(method("GET"))
+            .and(path("/v1/transcriptions/tr-orphan-1"))
+            .respond_with(move |_req: &Request| {
+                entered.store(true, Ordering::Release);
+                ResponseTemplate::new(200).set_body_json(json!({ "status": "queued" }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({ "files": [], "transcriptions": [], "next_page_cursor": null }),
+            ),
+        )
+        .mount(&stt)
+        .await;
+    {
+        let deleted = deleted.clone();
+        Mock::given(method("DELETE"))
+            .and(path_regex("^/v1/(files|transcriptions)/"))
+            .respond_with(move |req: &Request| {
+                deleted.lock().expect("deleted lock").push(format!(
+                    "{} {}",
+                    req.method,
+                    req.url.path()
+                ));
+                ResponseTemplate::new(204)
+            })
+            .mount(&stt)
+            .await;
+    }
+
+    let dir = tempfile::tempdir().expect("dir");
+    let data = dir.path();
+    let rec_id = format!("{NOW:011x}0000aa01");
+    seed_finished_recording(data, &rec_id, "Cancel Remote Cleanup", 1_000);
+
+    let mut cfg = config(data);
+    cfg.soniox = format!("{}/v1", stt.uri());
+    cfg.openrouter = NOWHERE.into();
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.as_deref() == Some(ME)).await;
+
+    app.send(Command::Refine { id: rec_id.clone() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !poll_entered.load(Ordering::Acquire) {
+        assert!(tokio::time::Instant::now() < deadline, "refine did not reach Soniox poll");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    app.send(Command::Remove { id: rec_id.clone() });
+    app.wait_library(|rows| rows.iter().all(|r| r.id != rec_id)).await;
+
+    let clean_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while deleted.lock().expect("deleted lock").len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < clean_deadline,
+            "remote DELETE requests did not arrive on cancel: {:?}",
+            deleted.lock().expect("deleted lock")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        *deleted.lock().expect("deleted lock"),
+        vec![
+            "DELETE /v1/transcriptions/tr-orphan-1".to_string(),
+            "DELETE /v1/files/file-orphan-1".to_string(),
+        ]
+    );
+    assert!(
+        !data.join("tape").join(&rec_id).join(zutalk_core::ai::write::Journal::FILE).exists(),
+        "write.json must be cleaned up when refinement is cancelled"
+    );
+    assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destroy_audio_and_zero_day_retain_protect_in_flight_refining_and_filing_audio() {
+    let _store = STORE.lock().await;
+    signed_in();
+
+    let (city, city_server) = MockCity::open().await;
+    let event = city.event("protect", json!({ "title": "Protected Audio", "start": NOW }));
+
+    let stt = MockServer::start().await;
+    let hold_refine = Arc::new(AtomicBool::new(true));
+    let refine_entered = Arc::new(AtomicBool::new(false));
+    let held_job_id = Arc::new(Mutex::new(String::new()));
+
+    let dir = tempfile::tempdir().expect("dir");
+    let data = dir.path();
+    let refine_id = format!("{NOW:011x}0000bb01");
+    let file_id = format!("{NOW:011x}0000bb02");
+    seed_finished_recording(data, &refine_id, "InFlight Refine", 1_000);
+    seed_finished_recording(data, &file_id, "InFlight Filing", 1_000);
+
+    let file_seq = Arc::new(AtomicUsize::new(0));
+    {
+        let file_seq = file_seq.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/files"))
+            .respond_with(move |_req: &Request| {
+                let n = file_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(201).set_body_json(json!({ "id": format!("pf-{n}") }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    let tr_seq = Arc::new(AtomicUsize::new(0));
+    {
+        let tr_seq = tr_seq.clone();
+        let refine_target = format!("zutalk-{refine_id}.wav");
+        let held_job_id = held_job_id.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/transcriptions"))
+            .respond_with(move |req: &Request| {
+                let n = tr_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("pt-{n}");
+                let body = String::from_utf8_lossy(&req.body);
+                if body.contains(&refine_target) {
+                    *held_job_id.lock().expect("job lock") = id.clone();
+                }
+                ResponseTemplate::new(201).set_body_json(json!({ "id": id }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    {
+        let hold_refine = hold_refine.clone();
+        let refine_entered = refine_entered.clone();
+        let held_job_id = held_job_id.clone();
+        Mock::given(method("GET"))
+            .and(path_regex("^/v1/transcriptions/pt-[0-9]+$"))
+            .respond_with(move |req: &Request| {
+                let target_job = held_job_id.lock().expect("job lock").clone();
+                if !target_job.is_empty()
+                    && req.url.path() == format!("/v1/transcriptions/{target_job}")
+                {
+                    refine_entered.store(true, Ordering::Release);
+                    if hold_refine.load(Ordering::Acquire) {
+                        return ResponseTemplate::new(200)
+                            .set_body_json(json!({ "status": "queued" }));
+                    }
+                }
+                ResponseTemplate::new(200).set_body_json(json!({ "status": "completed" }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/transcriptions/[^/]+/transcript$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tokens": [{ "text": "Protected transcript.", "start_ms": 0, "end_ms": 400, "speaker": "1", "language": "en" }]
+        })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex("^/v1/(files|transcriptions)/"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({ "files": [], "transcriptions": [], "next_page_cursor": null }),
+            ),
+        )
+        .mount(&stt)
+        .await;
+
+    let mut cfg = config(data);
+    cfg.soniox = format!("{}/v1", stt.uri());
+    cfg.openrouter = NOWHERE.into();
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.as_deref() == Some(ME)).await;
+
+    let setup = Setup { spoken: vec!["en".into()], keep: Some(0), ..Setup::default() };
+    app.send(Command::Setup { setup });
+    app.until(|s| s.setup.keep == Some(0)).await;
+
+    app.send(Command::City { address: city_server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+
+    app.send(Command::Refine { id: refine_id.clone() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !refine_entered.load(Ordering::Acquire) {
+        assert!(tokio::time::Instant::now() < deadline, "re-refine did not enter poll");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let post_gate = city.hold_next_post();
+    app.send(Command::File { id: file_id.clone(), event, audio: true });
+    app.wait_progress(|p| p.files.iter().any(|w| w.id == file_id)).await;
+
+    app.send(Command::DestroyAudio { id: refine_id.clone() });
+    app.notice("recording.writing").await;
+    app.send(Command::DestroyAudio { id: file_id.clone() });
+    app.notice("recording.writing").await;
+
+    let trigger_wav = data.join("SweepTrigger.wav");
+    wav(&trigger_wav, 600);
+    app.send(Command::Import { paths: vec![trigger_wav.to_string_lossy().into()] });
+    let rows = app
+        .wait_library(|rows| rows.iter().any(|r| r.title == "SweepTrigger" && !r.draft && !r.audio))
+        .await;
+
+    assert!(
+        tape::kept(&data.join("tape").join(&refine_id)),
+        "in-flight refining recording audio must survive keep=Some(0) sweep"
+    );
+    assert!(
+        tape::kept(&data.join("tape").join(&file_id)),
+        "in-flight filing recording audio must survive keep=Some(0) sweep"
+    );
+    assert!(rows.iter().any(|r| r.id == refine_id && r.audio));
+    assert!(rows.iter().any(|r| r.id == file_id && r.audio));
+
+    hold_refine.store(false, Ordering::Release);
+    drop(post_gate);
+
+    app.wait_library(|rows| {
+        rows.iter().any(|r| r.id == file_id && r.filed && !r.audio)
+            && rows.iter().any(|r| r.id == refine_id && !r.audio)
+    })
+    .await;
+    let view = app.recording(&refine_id).await.expect("refined recording");
+    assert_eq!(view.row.preview, "Protected transcript.");
+    assert!(!city.0.lock().expect("city lock").files.is_empty(), "city must receive audio blob");
+    assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filing_commit_failure_on_desk_surfaces_shelf_error_without_false_filed_state() {
+    let _store = STORE.lock().await;
+    signed_in();
+
+    let (city, city_server) = MockCity::open().await;
+    let event = city.event("shelf-err", json!({ "title": "Shelf Failure", "start": NOW }));
+
+    let dir = tempfile::tempdir().expect("dir");
+    let data = dir.path();
+    let file_id = format!("{NOW:011x}0000cc01");
+    seed_finished_recording(data, &file_id, "Unwritable Filing", 1_000);
+
+    let mut app = App::with(config(data));
+    app.until(|s| s.me.as_deref() == Some(ME)).await;
+    app.send(Command::City { address: city_server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+
+    let post_gate = city.hold_next_post();
+    app.send(Command::File { id: file_id.clone(), event, audio: false });
+    app.wait_progress(|p| p.files.iter().any(|w| w.id == file_id)).await;
+
+    let filings_pack = shelf(data).pack_path("", FILING);
+    fs::remove_file(&filings_pack).expect("remove initial filings.jsonl");
+    fs::create_dir(&filings_pack).expect("block filings.jsonl with directory");
+
+    drop(post_gate);
+    app.notice("shelf").await;
+    app.wait_progress(|p| p.files.is_empty() && p.queued_files == 0).await;
+
+    let rows = app.library().await;
+    let row = rows.iter().find(|r| r.id == file_id).expect("filing row");
+    assert!(!row.filed, "failed FILING pack commit must not mark SQLite row as filed");
+    assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_stop_title_edit_is_preserved_when_recording_sealed_commits_on_desk() {
+    let _store = STORE.lock().await;
+    store(false);
+
+    let sync_gate = Arc::new((Mutex::new(true), Condvar::new()));
+    let sync_entered = Arc::new(AtomicBool::new(false));
+
+    struct PauseSyncReel {
+        writer: Writer,
+        entered: Arc<AtomicBool>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Reel for PauseSyncReel {
+        fn append(&mut self, block: &Block) -> std::io::Result<()> {
+            self.writer.append(block)
+        }
+
+        fn sync(&mut self) -> std::io::Result<()> {
+            self.writer.sync()?;
+            self.entered.store(true, Ordering::Release);
+            let (lock, cv) = &*self.gate;
+            let guard = lock.lock().expect("sync lock");
+            let _ =
+                cv.wait_timeout_while(guard, Duration::from_secs(10), |hold| *hold).expect("wait");
+            Ok(())
+        }
+    }
+
+    let gate_cb = sync_gate.clone();
+    let entered_cb = sync_entered.clone();
+    let reels: Reels = Arc::new(move |dir, key, _format| {
+        let writer = Writer::create(dir, key)?;
+        Ok(Box::new(PauseSyncReel { writer, entered: entered_cb.clone(), gate: gate_cb.clone() })
+            as Box<dyn Reel>)
+    });
+
+    let dir = tempfile::tempdir().expect("dir");
+    let mut app = App::with(Config { reels, ..config(dir.path()) });
+    app.until(|_| true).await;
+
+    app.send(Command::Start);
+    let rec_id = app.session(|s| s.is_some()).await.expect("session").id;
+    app.wait_library(|rows| rows.iter().any(|r| r.id == rec_id)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !sync_entered.load(Ordering::Acquire) {
+        assert!(tokio::time::Instant::now() < deadline, "recording did not enter tape sync");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    app.send(Command::Change {
+        id: rec_id.clone(),
+        change: Change::Title { text: "Post-Stop Title".into() },
+    });
+    app.wait_recording(&rec_id, |v| {
+        v.is_some_and(|r| r.row.title == "Post-Stop Title" && r.row.title_by == TitleBy::Hand)
+    })
+    .await;
+
+    {
+        let (lock, cv) = &*sync_gate;
+        *lock.lock().expect("sync lock") = false;
+        cv.notify_all();
+    }
+
+    let sealed_view = app
+        .wait_recording(&rec_id, |v| v.is_some_and(|r| r.row.length_ms > 0))
+        .await
+        .expect("sealed recording view");
+    assert_eq!(sealed_view.row.title, "Post-Stop Title");
+    assert_eq!(sealed_view.row.title_by, TitleBy::Hand);
+    assert!(sealed_view.row.length_ms >= 100);
+    assert_eq!(app.seen.refused(), 0);
+}

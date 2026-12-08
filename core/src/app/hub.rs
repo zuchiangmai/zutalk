@@ -428,7 +428,8 @@ impl Hub {
     fn maybe_refresh(&mut self) {
         if let Some(rev) = next_refresh(self.dirty, self.refresh_in_flight, self.refresh_synced) {
             let retain = self.need_retain.then_some(self.state.setup.keep);
-            if self.work.refresh(rev, retain).is_ok() {
+            let protected = if retain.is_some() { self.protected_audio_ids() } else { Vec::new() };
+            if self.work.refresh(rev, retain, protected).is_ok() {
                 self.refresh_in_flight = Some(rev);
                 self.need_retain = false;
             }
@@ -722,6 +723,10 @@ impl Hub {
                     if let Some(code) = said {
                         self.said.say(code);
                     }
+                    if self.state.setup.keep.is_some() {
+                        self.need_retain = true;
+                        self.mark_dirty();
+                    }
                 }
             }
             Msg::Claimed(done) => {
@@ -996,7 +1001,7 @@ impl Hub {
                 if self.under_way(&id) {
                     return Err("recording.under_way");
                 }
-                if self.importing.contains_key(&id) {
+                if self.busy(&id) || self.filing.contains_key(&id) {
                     return Err("recording.writing");
                 }
                 let under_way = self.recording.as_ref().map(|(rec, _, _, _)| rec.clone());
@@ -1076,6 +1081,20 @@ impl Hub {
     fn busy_ids(&self) -> Vec<String> {
         let mut ids: BTreeSet<String> =
             self.importing.keys().chain(self.refining.keys()).cloned().collect();
+        if let Some((id, _, _, _)) = &self.recording {
+            ids.insert(id.clone());
+        }
+        ids.into_iter().collect()
+    }
+
+    fn protected_audio_ids(&self) -> Vec<String> {
+        let mut ids: BTreeSet<String> = self
+            .importing
+            .keys()
+            .chain(self.refining.keys())
+            .chain(self.filing.keys())
+            .cloned()
+            .collect();
         if let Some((id, _, _, _)) = &self.recording {
             ids.insert(id.clone());
         }

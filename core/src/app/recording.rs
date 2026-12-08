@@ -340,9 +340,9 @@ pub(crate) struct Start {
     pub index_sync: IndexSync,
 }
 
-/// Outcome of one recording after sealing its tape.
+/// Outcome of one recording after recovering its final tape duration.
 pub(crate) struct Done {
-    pub sealed: Result<Option<About>, &'static str>,
+    pub sealed: Result<u32, &'static str>,
 }
 
 fn end_code(end: End) -> &'static str {
@@ -434,25 +434,17 @@ fn emit_phase(id: &str, from: Phase, to: Phase, why: &'static str, ms: u64) {
     }
 }
 
-/// Seals a recording's tape on `tree` via `Tree::blocking`, writes its final length on the record,
-/// and removes empty recordings from the shelf.
-pub(crate) async fn seal(
+/// Recovers a recording's final tape duration on `tree` via `Tree::blocking` without mutating
+/// `<id>/about.jsonl` off-`desk`.
+pub(crate) async fn recover_tape(
     tree: &Tree,
-    shelf: Arc<Shelf>,
     tape_dir: PathBuf,
     id: &str,
-) -> Result<Option<About>, &'static str> {
+) -> Result<u32, &'static str> {
     let id = id.to_owned();
     tree.blocking("recording.seal", move || {
         let key = keys::derive("tape", &id).map_err(end_code)?;
-        let length_ms = tape::recover(&tape_dir, &key).map_err(|_| "tape")?;
-        let Some(recording) = shelf.about(&id).map_err(shelf_err)? else { return Ok(None) };
-        let updated = About { length_ms, ..recording.about };
-        if length_ms == 0 || recording.about.length_ms != length_ms {
-            let about = (length_ms > 0).then_some(updated.clone());
-            shelf.put(&id, RECORDING, &[(id.clone(), about)], now()).map_err(shelf_err)?;
-        }
-        Ok(Some(updated))
+        tape::recover(&tape_dir, &key).map_err(|_| "tape")
     })
     .await
     .map_err(|_| "tape")?
@@ -1054,7 +1046,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
     let mut tape_done: Option<Kept> = None;
     let mut frame_done: Option<Kept> = None;
     let mut draft_done: Option<Kept> = None;
-    let mut sealed: Result<Option<About>, &'static str> = Ok(None);
+    let mut sealed: Result<u32, &'static str> = Ok(0);
 
     let open_about = {
         let (shelf, id, about, started) =
@@ -1503,7 +1495,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                         step_done = true;
                     } else {
                         let tape_dir = start.config.data.join("tape").join(&start.id);
-                        sealed = seal(&start.root, start.shelf.clone(), tape_dir, &start.id).await;
+                        sealed = recover_tape(&start.root, tape_dir, &start.id).await;
                         match &sealed {
                             Ok(_) => step_done = true,
                             Err(code) => seal_failed = Some(*code),

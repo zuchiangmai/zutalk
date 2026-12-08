@@ -976,15 +976,14 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
             if c.total_lines == 1 && c.lines[0].1.line.text == "refined wording here"
     ));
 
-    // Command::DestroyAudio on `imported_id` and `rec_cmp` -> flips `row.audio` to false and
-    // keeps `imported_id` out of OwnKey's auto-survey.
     app.send(Command::DestroyAudio { id: imported_id.clone() });
+    app.notice("recording.writing").await;
     app.send(Command::DestroyAudio { id: "rec_cmp".into() });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(r1) = app.core.query(Query::Recording { id: imported_id.clone() }).await
             && let Ok(r2) = app.core.query(Query::Recording { id: "rec_cmp".into() }).await
-            && matches!(r1.value, QueryValue::Recording(Some(ref v)) if !v.row.audio)
+            && matches!(r1.value, QueryValue::Recording(Some(ref v)) if v.row.audio)
             && matches!(r2.value, QueryValue::Recording(Some(ref v)) if !v.row.audio)
         {
             break;

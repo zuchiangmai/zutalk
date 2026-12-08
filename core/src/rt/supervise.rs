@@ -375,6 +375,37 @@ where
     }
 }
 
+/// Like [`again`], waking immediately with `Err(End::Done)` if `cancel` fires during a retry sleep
+/// without dropping an in-flight `attempt` mid-cleanup.
+pub async fn again_until<T, F>(
+    cancel: &CancellationToken,
+    mut attempt: impl FnMut() -> F,
+    mut on_wait: impl FnMut(&'static str, u64, u32),
+) -> Result<T, End>
+where
+    F: Future<Output = Result<T, End>>,
+{
+    let mut n: u32 = 0;
+    loop {
+        match attempt().await {
+            Err(End::Retry(why)) => {
+                if cancel.is_cancelled() {
+                    return Err(End::Done);
+                }
+                n = n.saturating_add(1);
+                let wait_ms = again_wait_ms(n);
+                on_wait(why, wait_ms, n);
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(End::Done),
+                    () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                }
+            }
+            done => return done,
+        }
+    }
+}
+
 /// The most running entries one tree tracks: P1 runs under twenty tasks at once, so 64 leaves
 /// room while bounding snapshots and diagnosis files.
 pub const TREE_MOST_TASKS: usize = 64;

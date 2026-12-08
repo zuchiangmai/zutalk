@@ -629,17 +629,20 @@ async fn pol_host_three_language_concurrent_lanes_single_flight_under_tight_dail
     });
 
     let dir = tempfile::tempdir().expect("data dir");
+    let tri_setup = Setup {
+        spoken: vec!["th".into(), "zh".into(), "en".into()],
+        shown: vec!["en".into(), "zh".into(), "th".into()],
+        ..Setup::default()
+    };
+    std::fs::write(
+        dir.path().join("settings.json"),
+        serde_json::to_vec(&tri_setup).expect("serialize setup"),
+    )
+    .expect("seed 3-lane settings before boot prewarm");
     let cfg = Config { realtime, ..config_on(dir.path(), &server.uri()) };
     let mut app = App::with(cfg);
-    app.until(|s| s.me.is_some()).await;
+    app.until(|s| s.me.is_some() && s.setup.shown.len() == 3).await;
 
-    app.send(Command::Setup {
-        setup: Setup {
-            spoken: vec!["th".into(), "zh".into(), "en".into()],
-            shown: vec!["en".into(), "zh".into(), "th".into()],
-            ..Setup::default()
-        },
-    });
     app.send(Command::Start);
     let _rec_id = app.session(|s| s.is_some()).await.expect("session").id;
     let frame =
