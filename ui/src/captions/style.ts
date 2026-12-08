@@ -13,6 +13,9 @@ export const CAPTION_AUTO_HIDE_MS = 10_000;
 /** Poll interval for checking caption silence state when `auto_hide` is enabled. */
 export const CAPTION_AUTO_HIDE_TICK_MS = 1_000;
 
+/** Confirmation window (ms) requiring a second Stop click in the caption window to avoid accidental stop. */
+export const CAPTION_STOP_CONFIRM_MS = 3_000;
+
 /** Minimum and maximum lines shown per language column (matching 0.8 audience cap). */
 export const CAPTION_LINES_MIN = 1;
 export const CAPTION_LINES_MAX = 8;

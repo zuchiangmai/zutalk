@@ -125,6 +125,24 @@ export function CaptionScenesView({
   ];
 
   const selectScene = (nextScene: CaptionScene) => {
+    if (nextScene === 'Stage') {
+      onSetup({
+        ...setup,
+        caption: {
+          ...prefs,
+          scene: 'Stage',
+          scenes: {
+            ...prefs.scenes,
+            stage: {
+              ...prefs.scenes.stage,
+              click_through: false,
+              fullscreen: true,
+            },
+          },
+        },
+      });
+      return;
+    }
     onSetup({
       ...setup,
       caption: { ...prefs, scene: nextScene },
@@ -132,23 +150,23 @@ export function CaptionScenesView({
   };
 
   const patchStyle = (patch: Partial<typeof style>) => {
+    const normalized = patch.fullscreen ? { ...patch, click_through: false } : patch;
     onSetup({
       ...setup,
-      caption: updateActiveStyle(prefs, patch),
+      caption: updateActiveStyle(prefs, normalized),
     });
   };
 
   const toggleLanguage = (lang: string) => {
     const isOn = setup.shown.includes(lang);
-    // Keep at least one caption language active; Plan B keeps spoken and shown identical.
     if (isOn) {
       if (setup.shown.length <= 1) return;
       const next = setup.shown.filter((x) => x !== lang);
-      onSetup({ ...setup, spoken: next, shown: next });
+      onSetup({ ...setup, shown: next });
     } else {
       if (setup.shown.length >= MAX_CAPTION_COLUMNS) return;
       const next = [...setup.shown, lang];
-      onSetup({ ...setup, spoken: next, shown: next });
+      onSetup({ ...setup, shown: next });
     }
   };
 
@@ -211,7 +229,6 @@ export function CaptionScenesView({
       )}
 
       <div className="scenes-layout">
-        {/* Left: 16:10 desktop screen preview */}
         <section className="scenes-preview">
           <div className="screen" aria-label={t('captions.settings')}>
             <div className="slide" aria-hidden="true">
@@ -253,7 +270,6 @@ export function CaptionScenesView({
           </div>
         </section>
 
-        {/* Right: Scene & window controls */}
         <Card className="scenes-controls">
           <div>
             <h2 className="h">{t('captions.scene')}</h2>
@@ -425,13 +441,15 @@ export function CaptionScenesView({
             >
               {t('captions.flag.top')}
             </Pill>
-            <Pill
-              active={style.click_through}
-              aria-pressed={style.click_through}
-              onClick={() => patchStyle({ click_through: !style.click_through })}
-            >
-              {t('captions.flag.pass')}
-            </Pill>
+            {prefs.scene !== 'Stage' && !style.fullscreen && (
+              <Pill
+                active={style.click_through}
+                aria-pressed={style.click_through}
+                onClick={() => patchStyle({ click_through: !style.click_through })}
+              >
+                {t('captions.flag.pass')}
+              </Pill>
+            )}
             <Pill
               active={style.auto_hide}
               aria-pressed={style.auto_hide}
@@ -448,7 +466,7 @@ export function CaptionScenesView({
             </Pill>
           </div>
 
-          {style.click_through && (
+          {style.click_through && prefs.scene !== 'Stage' && !style.fullscreen && (
             <div className="banner" role="status">
               <Icon name="info" size="s" />
               <span>{t('captions.pass_hint')}</span>

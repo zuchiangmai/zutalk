@@ -815,6 +815,32 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open caption window' }));
     expect(onToggleCaptionsWindow).toHaveBeenCalledTimes(1);
 
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Captions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '日本語' }));
+    expect(onSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ spoken: ['zh', 'en'], shown: ['zh', 'en', 'ja'] }),
+    );
+
+    rerender(
+      <HostView
+        state={{
+          ...armedState,
+          setup: { ...armedState.setup, spoken: [], shown: ['zh'] },
+        }}
+        calendar={cal}
+        recording={false}
+        nowMs={now}
+        onLoadCity={onLoadCity}
+        onArm={onArm}
+        onStart={vi.fn()}
+        onCancel={vi.fn()}
+        onCopyLink={vi.fn()}
+        onSetup={onSetup}
+      />,
+    );
+    expect(screen.getByText('Auto')).toBeTruthy();
+    expect((screen.getByRole('button', { name: '中文' }) as HTMLButtonElement).disabled).toBe(true);
+
     // Inline error state with Retry button.
     rerender(
       <HostView

@@ -19,12 +19,21 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
-import { Card, LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
+import { Button, Card, LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
+import '../captions/live100x.css';
 import { AudioInputMenu } from './AudioInputMenu';
 import { MAX_SELECTED_TOPICS } from './KnowledgePage';
 
 /** Core enforces at most 4 simultaneous live caption columns (core/src/live/mod.rs). */
 export const MAX_CAPTION_COLUMNS = 4;
+
+/** Whether live captioning has a usable Soniox key or non-zero granted quota. */
+export function hasCaptionKey(state: Pick<State, 'keys' | 'left'>): boolean {
+  return state.keys.some(
+    ([svc, from]) =>
+      svc === 'soniox' && (from === 'Own' || (from === 'Granted' && state.left !== 0)),
+  );
+}
 
 function keepLabel(keep: number | null): string {
   if (keep === null) return t('keep.always');
@@ -43,6 +52,8 @@ export type HomeViewProps = {
   onHost?: () => void;
   onGoLive: () => void;
   onOpenSettings: () => void;
+  onOpenQuota?: () => void;
+  onSignIn?: () => void;
   onOpenKnowledge?: () => void;
   onRefreshDevices?: () => void;
 };
@@ -59,30 +70,43 @@ export function HomeView({
   onHost,
   onGoLive,
   onOpenSettings,
+  onOpenQuota,
+  onSignIn,
   onOpenKnowledge,
   onRefreshDevices,
 }: HomeViewProps) {
-  const [picker, setPicker] = useState<'languages' | 'topics' | null>(null);
+  const [picker, setPicker] = useState<'spoken' | 'shown' | 'topics' | null>(null);
   const { setup, devices, languages, unmoved } = state;
   const recording = session !== null;
+  const captionKeyReady = hasCaptionKey(state);
 
-  // Plan B: unified single language list drives both recognition hints (spoken) and live captions (shown).
-  const activeLanguages = (setup.shown.length > 0 ? setup.shown : setup.spoken).slice(
-    0,
-    MAX_CAPTION_COLUMNS,
-  );
-  const remainingLanguages = languages.filter((lang) => !activeLanguages.includes(lang));
-  const langsAtCap = activeLanguages.length >= MAX_CAPTION_COLUMNS;
+  const activeSpoken = setup.spoken;
+  const remainingSpoken = languages.filter((lang) => !activeSpoken.includes(lang));
 
-  const removeLang = (lang: string) => {
-    const next = activeLanguages.filter((x) => x !== lang);
-    onSetup({ ...setup, spoken: next, shown: next });
+  const activeShown = (
+    setup.shown.length > 0 ? setup.shown : setup.spoken.length > 0 ? setup.spoken : ['zh', 'en']
+  ).slice(0, MAX_CAPTION_COLUMNS);
+  const remainingShown = languages.filter((lang) => !activeShown.includes(lang));
+  const shownAtCap = activeShown.length >= MAX_CAPTION_COLUMNS;
+
+  const removeSpoken = (lang: string) => {
+    onSetup({ ...setup, spoken: activeSpoken.filter((x) => x !== lang) });
   };
 
-  const addLang = (lang: string) => {
-    if (langsAtCap || activeLanguages.includes(lang)) return;
-    const next = [...activeLanguages, lang];
-    onSetup({ ...setup, spoken: next, shown: next });
+  const addSpoken = (lang: string) => {
+    if (activeSpoken.includes(lang)) return;
+    onSetup({ ...setup, spoken: [...activeSpoken, lang] });
+    setPicker(null);
+  };
+
+  const removeShown = (lang: string) => {
+    if (activeShown.length <= 1) return;
+    onSetup({ ...setup, shown: activeShown.filter((x) => x !== lang) });
+  };
+
+  const addShown = (lang: string) => {
+    if (shownAtCap || activeShown.includes(lang)) return;
+    onSetup({ ...setup, shown: [...activeShown, lang] });
     setPicker(null);
   };
 
@@ -118,6 +142,31 @@ export function HomeView({
       </button>
       <div className="stage-t">{t('start')}</div>
 
+      {!captionKeyReady && (
+        <div className="home-key-guard">
+          <span className="home-key-guard-text">
+            <Icon name="info" size="s" />
+            {t('code.captions.no_key')}
+          </span>
+          <Button
+            size="sm"
+            className="home-key-guard-btn"
+            onClick={() => {
+              if (state.me) {
+                if (onOpenQuota) onOpenQuota();
+                else onOpenSettings();
+              } else if (onSignIn) {
+                onSignIn();
+              } else {
+                openIdentitySheet('ask');
+              }
+            }}
+          >
+            {state.me ? t('nav.settings') : t('signin')}
+          </Button>
+        </div>
+      )}
+
       {recording && (
         <Pill quiet onClick={onGoLive}>
           <span className="dot live" />
@@ -126,38 +175,83 @@ export function HomeView({
       )}
 
       <div className="setup">
-        <span className="set-k">{t('s.language')}</span>
+        <span className="set-k">{t('setup.spoken')}</span>
         <div className="set-v">
-          {activeLanguages.map((lang) => (
-            <Pill
-              key={lang}
-              active
-              aria-label={t('remove.one', langName(lang, lang))}
-              onClick={() => removeLang(lang)}
-            >
-              {langName(lang, lang)}
-              <Icon name="x" size="s" />
+          {activeSpoken.length === 0 ? (
+            <Pill active aria-pressed={true}>
+              {t('captions.size.Auto')}
             </Pill>
-          ))}
-          {!langsAtCap && remainingLanguages.length > 0 && (
+          ) : (
+            activeSpoken.map((lang) => (
+              <Pill
+                key={lang}
+                active
+                aria-label={t('remove.one', langName(lang, lang))}
+                onClick={() => removeSpoken(lang)}
+              >
+                {langName(lang, lang)}
+                <Icon name="x" size="s" />
+              </Pill>
+            ))
+          )}
+          {remainingSpoken.length > 0 && (
             <Pill
               add
-              aria-label={t('lang.add', t('s.language'))}
-              onClick={() => setPicker((prev) => (prev === 'languages' ? null : 'languages'))}
+              aria-label={t('lang.add', t('setup.spoken'))}
+              onClick={() => setPicker((prev) => (prev === 'spoken' ? null : 'spoken'))}
             >
               <Icon name="plus" size="s" />
             </Pill>
           )}
-          {langsAtCap && <span className="k">{t('code.captions.columns')}</span>}
-          {picker === 'languages' && !langsAtCap && (
+          {picker === 'spoken' && remainingSpoken.length > 0 && (
             <LanguagePickerMenu
-              items={remainingLanguages.map((code) => ({
+              items={remainingSpoken.map((code) => ({
                 code,
                 nativeName: langName(code, code),
                 localizedName: langName(code),
               }))}
-              searchLabel={t('s.language')}
-              onSelect={addLang}
+              searchLabel={t('setup.spoken')}
+              onSelect={addSpoken}
+            />
+          )}
+        </div>
+
+        <span className="set-k">{t('setup.shown')}</span>
+        <div className="set-v">
+          {activeShown.map((lang) => {
+            const isLast = activeShown.length <= 1;
+            return (
+              <Pill
+                key={lang}
+                active
+                disabled={isLast}
+                aria-label={isLast ? langName(lang, lang) : t('remove.one', langName(lang, lang))}
+                onClick={() => removeShown(lang)}
+              >
+                {langName(lang, lang)}
+                {!isLast && <Icon name="x" size="s" />}
+              </Pill>
+            );
+          })}
+          {!shownAtCap && remainingShown.length > 0 && (
+            <Pill
+              add
+              aria-label={t('lang.add', t('setup.shown'))}
+              onClick={() => setPicker((prev) => (prev === 'shown' ? null : 'shown'))}
+            >
+              <Icon name="plus" size="s" />
+            </Pill>
+          )}
+          {shownAtCap && <span className="k">{t('code.captions.columns')}</span>}
+          {picker === 'shown' && !shownAtCap && (
+            <LanguagePickerMenu
+              items={remainingShown.map((code) => ({
+                code,
+                nativeName: langName(code, code),
+                localizedName: langName(code),
+              }))}
+              searchLabel={t('setup.shown')}
+              onSelect={addShown}
             />
           )}
         </div>
@@ -336,6 +430,8 @@ export function HomePage() {
       }}
       onGoLive={() => go({ page: 'live' })}
       onOpenSettings={() => go({ page: 'settings', section: 'general' })}
+      onOpenQuota={() => go({ page: 'settings', section: 'quota' })}
+      onSignIn={() => openIdentitySheet('ask')}
       onOpenKnowledge={() => go({ page: 'knowledge' })}
       onRefreshDevices={() => void send({ do: 'RefreshDevices' })}
     />

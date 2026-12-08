@@ -7,6 +7,7 @@ import {
   reveal,
   revealCadence,
   rollAudienceColumn,
+  rollAudienceColumnMeta,
   upTo,
   wordBreakChunks,
 } from '../src/bus/reveal';
@@ -109,5 +110,57 @@ describe('reveal', () => {
     expect(rolled.lines.length).toBeGreaterThanOrEqual(1);
     expect(rolled.tail!.units.length).toBeLessThanOrEqual(cueMaxFor('en') * 2);
     expect(rolled.tail!.text.endsWith('w34')).toBe(true);
+  });
+
+  it('preserves already-revealed line 2 across rollAudienceColumnMeta boundary without wiping', () => {
+    const makeSeries = (count: number) => {
+      const words = Array.from({ length: count }, (_, i) => `w${i + 1}`);
+      const text = words.join(' ');
+      const units: number[] = [];
+      let offset = 0;
+      for (let i = 0; i < words.length; i++) {
+        offset += words[i].length + (i > 0 ? 1 : 0);
+        units.push(offset);
+      }
+      return { speaker: '1', text, units };
+    };
+
+    const raw28 = makeSeries(28);
+    const rolled28 = rollAudienceColumnMeta(
+      { language: 'en', rate: 4, lines: [], tail: raw28, health: { is: 'Live' } },
+      cueMaxFor('en'),
+    );
+    expect(rolled28.rolledUnits).toBe(0);
+
+    const pos28 = 27.5;
+    const rawShown = raw28.text.slice(0, upTo(raw28.units, pos28));
+    const raw29 = makeSeries(29);
+    const rolled29 = rollAudienceColumnMeta(
+      { language: 'en', rate: 4, lines: [], tail: raw29, health: { is: 'Live' } },
+      cueMaxFor('en'),
+    );
+    expect(rolled29.rolledUnits).toBeGreaterThan(0);
+
+    const rawCarried = carry(rawShown, pos28, raw29);
+    const adjustedFrom = Math.max(0, rawCarried - rolled29.rolledUnits);
+    const stillShown = rolled29.column.tail!.text.slice(
+      0,
+      upTo(rolled29.column.tail!.units, adjustedFrom),
+    );
+    expect(stillShown).toContain('w15');
+    expect(stillShown).toContain('w27');
+    expect(Math.floor(adjustedFrom)).toBe(27 - rolled29.rolledUnits);
+  });
+
+  it('accelerates revealCadence on large CJK bursts and detects Kanji-first Japanese', () => {
+    const chars = Array.from({ length: 28 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
+    const units = Array.from({ length: 28 }, (_, i) => i + 1);
+    const advanced = revealCadence(chars, units, 0, 1_000, 7);
+    expect(advanced).toBeGreaterThan(11);
+
+    expect(detectScriptLang('来月から共有キッチンを開きたいです', 'en')).toBe('ja');
+    expect(detectScriptLang('来月から共有キッチンを開きたいです', 'zh')).toBe('ja');
+    expect(detectScriptLang('共享厨房下周开放', 'en')).toBe('zh');
+    expect(detectScriptLang('한국어 漢字', 'en')).toBe('ko');
   });
 });

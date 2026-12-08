@@ -119,18 +119,25 @@ export function revealCadence(
   const total = units.length;
   if (rate <= 0 || total === 0) return total;
   let pos = Math.min(total, Math.max(0, from));
-  let budget = (Math.max(0, ms) * rate) / 1000;
-  while (pos < total && budget > 0) {
+  let budgetMs = Math.max(0, ms);
+  const threshold = 1.2 * rate;
+  while (pos < total && budgetMs > 0) {
     const idx = Math.floor(pos);
     const remInUnit = idx + 1 - pos;
     const cost = unitCost(text, units, idx);
-    const needed = remInUnit * cost;
-    if (budget >= needed) {
-      budget -= needed;
+    const remaining = total - pos;
+    const scale =
+      remaining > threshold
+        ? Math.min(2.5, 1.5 + ((remaining - threshold) / rate) * 0.5)
+        : 1;
+    const stepRatePerMs = (rate * scale) / 1000;
+    const neededMs = (remInUnit * cost) / stepRatePerMs;
+    if (budgetMs >= neededMs) {
+      budgetMs -= neededMs;
       pos = idx + 1;
     } else {
-      pos += budget / cost;
-      budget = 0;
+      pos += (budgetMs * stepRatePerMs) / cost;
+      budgetMs = 0;
     }
   }
   return Math.min(total, pos);
@@ -158,6 +165,7 @@ export function isRtlLang(lang: string): boolean {
 /** Infers actual script language tag for untranslated fallback lines so `:lang()` matches glyphs. */
 export function detectScriptLang(text: string, columnLang: string): string {
   const base = primaryTag(columnLang);
+  let sawCjk = false;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (code >= 0x0e00 && code <= 0x0e7f) return 'th';
@@ -173,14 +181,21 @@ export function detectScriptLang(text: string, columnLang: string): string {
     if (code >= 0x0c00 && code <= 0x0c7f) return 'te';
     if (code >= 0x0c80 && code <= 0x0cff) return 'kn';
     if (code >= 0x0d00 && code <= 0x0d7f) return 'ml';
-    if ((code >= 0xac00 && code <= 0xd7af) || (code >= 0x1100 && code <= 0x11ff)) return 'ko';
+    if (
+      (code >= 0xac00 && code <= 0xd7af) ||
+      (code >= 0x1100 && code <= 0x11ff) ||
+      (code >= 0x3130 && code <= 0x318f)
+    ) {
+      return 'ko';
+    }
     if (code >= 0x3040 && code <= 0x30ff) return 'ja';
     if (code >= 0x0400 && code <= 0x052f) {
       return ['ru', 'uk', 'bg', 'be', 'sr', 'mk', 'kk'].includes(base) ? columnLang : 'ru';
     }
     if (code >= 0x0370 && code <= 0x03ff) return 'el';
-    if (code >= 0x4e00 && code <= 0x9fff && base !== 'zh' && base !== 'ja') return 'zh';
+    if (code >= 0x4e00 && code <= 0x9fff) sawCjk = true;
   }
+  if (sawCjk && base !== 'zh' && base !== 'ja') return 'zh';
   return columnLang;
 }
 
@@ -226,11 +241,21 @@ export function cueMaxFor(lang: string): number {
   return CUE_MAX_BY_LANG[primaryTag(lang)] ?? 14;
 }
 
-/** Rolls an overlong nonstop live `tail` (> `2 * cueMax` units) into balanced 2-line Audience windows. */
-export function rollAudienceColumn(col: Column, cueMax = cueMaxFor(col.language)): Column {
+export type RolledColumn = {
+  column: Column;
+  rolledUnits: number;
+};
+
+/** Rolls an overlong nonstop live `tail` (> `2 * cueMax` units) into balanced 2-line Audience windows and reports how many prefix units rolled off. */
+export function rollAudienceColumnMeta(
+  col: Column,
+  cueMax = cueMaxFor(col.language),
+): RolledColumn {
   const tail = col.tail;
   const maxWindowUnits = Math.max(2, cueMax * 2);
-  if (!tail || tail.units.length <= maxWindowUnits) return col;
+  if (!tail || tail.units.length <= maxWindowUnits) {
+    return { column: col, rolledUnits: 0 };
+  }
 
   const units = tail.units;
   const text = tail.text;
@@ -267,14 +292,23 @@ export function rollAudienceColumn(col: Column, cueMax = cueMaxFor(col.language)
     .slice(startUnit)
     .map((u) => u - startOffset)
     .filter((u) => u > 0 && u <= activeText.length);
+  const rolledUnits = Math.max(0, units.length - activeUnits.length);
 
   return {
-    ...col,
-    lines: rolledLines,
-    tail: {
-      speaker: tail.speaker,
-      text: activeText,
-      units: activeUnits,
+    rolledUnits,
+    column: {
+      ...col,
+      lines: rolledLines,
+      tail: {
+        speaker: tail.speaker,
+        text: activeText,
+        units: activeUnits,
+      },
     },
   };
+}
+
+/** Rolls an overlong nonstop live `tail` (> `2 * cueMax` units) into balanced 2-line Audience windows. */
+export function rollAudienceColumn(col: Column, cueMax = cueMaxFor(col.language)): Column {
+  return rollAudienceColumnMeta(col, cueMax).column;
 }

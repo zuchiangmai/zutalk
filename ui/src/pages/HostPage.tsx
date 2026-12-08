@@ -93,7 +93,7 @@ export function HostView({
     return null;
   });
   const [clearedEvent, setClearedEvent] = useState(false);
-  const [langPickerOpen, setLangPickerOpen] = useState(false);
+  const [langPicker, setLangPicker] = useState<'spoken' | 'shown' | null>(null);
   const [qrExpanded, setQrExpanded] = useState(false);
 
   const events = calendar?.events ?? [];
@@ -133,24 +133,35 @@ export function HostView({
   const viewers = host.is === 'Armed' || host.is === 'Live' ? host.viewers : 0;
   const eventTitle = activeHostEvent?.title ?? null;
 
-  const activeLanguages = (setup.shown.length > 0 ? setup.shown : setup.spoken).slice(
-    0,
-    MAX_CAPTION_COLUMNS,
-  );
-  const remainingLanguages = languages.filter((lang) => !activeLanguages.includes(lang));
-  const langsAtCap = activeLanguages.length >= MAX_CAPTION_COLUMNS;
+  const activeSpoken = setup.spoken;
+  const remainingSpoken = languages.filter((lang) => !activeSpoken.includes(lang));
 
-  const removeLang = (lang: string) => {
+  const activeShown = (
+    setup.shown.length > 0 ? setup.shown : setup.spoken.length > 0 ? setup.spoken : ['zh', 'en']
+  ).slice(0, MAX_CAPTION_COLUMNS);
+  const remainingShown = languages.filter((lang) => !activeShown.includes(lang));
+  const shownAtCap = activeShown.length >= MAX_CAPTION_COLUMNS;
+
+  const removeSpoken = (lang: string) => {
     if (!onSetup) return;
-    const next = activeLanguages.filter((x) => x !== lang);
-    onSetup({ ...setup, spoken: next, shown: next });
+    onSetup({ ...setup, spoken: activeSpoken.filter((x) => x !== lang) });
   };
 
-  const addLang = (lang: string) => {
-    if (!onSetup || langsAtCap || activeLanguages.includes(lang)) return;
-    const next = [...activeLanguages, lang];
-    onSetup({ ...setup, spoken: next, shown: next });
-    setLangPickerOpen(false);
+  const addSpoken = (lang: string) => {
+    if (!onSetup || activeSpoken.includes(lang)) return;
+    onSetup({ ...setup, spoken: [...activeSpoken, lang] });
+    setLangPicker(null);
+  };
+
+  const removeShown = (lang: string) => {
+    if (!onSetup || activeShown.length <= 1) return;
+    onSetup({ ...setup, shown: activeShown.filter((x) => x !== lang) });
+  };
+
+  const addShown = (lang: string) => {
+    if (!onSetup || shownAtCap || activeShown.includes(lang)) return;
+    onSetup({ ...setup, shown: [...activeShown, lang] });
+    setLangPicker(null);
   };
 
   useEffect(() => {
@@ -220,7 +231,6 @@ export function HostView({
         <div className="stage-t">{t('host.start')}</div>
 
         <div className="sheet" style={{ marginTop: 22 }}>
-          {/* Event selection */}
           <div className="sheet-row" style={{ alignItems: 'start' }}>
             <span className="k" style={{ paddingTop: 8 }}>
               {t('city.event')}
@@ -244,7 +254,6 @@ export function HostView({
             />
           </div>
 
-          {/* Audience captions */}
           <div className="sheet-row" style={{ alignItems: 'start' }}>
             <span className="k" style={{ paddingTop: 6 }}>
               {t('host.audience')}
@@ -294,7 +303,6 @@ export function HostView({
             </div>
           </div>
 
-          {/* Archive note */}
           <div className="sheet-row">
             <span className="k">{t('host.archive')}</span>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
@@ -306,47 +314,103 @@ export function HostView({
           </div>
         </div>
 
-        {/* Unified recording setup (Plan B languages, sound source, device, local caption window) */}
         <div className="setup" style={{ maxWidth: 560, marginTop: 18, padding: '0 20px' }}>
-          <span className="set-k">{t('s.language')}</span>
+          <span className="set-k">{t('setup.spoken')}</span>
           <div className="set-v">
             {onSetup ? (
               <>
-                {activeLanguages.map((lang) => (
-                  <Pill
-                    key={lang}
-                    active
-                    aria-label={t('remove.one', langName(lang, lang))}
-                    onClick={() => removeLang(lang)}
-                  >
-                    {langName(lang, lang)}
-                    <Icon name="x" size="s" />
+                {activeSpoken.length === 0 ? (
+                  <Pill active aria-pressed={true}>
+                    {t('captions.size.Auto')}
                   </Pill>
-                ))}
-                {!langsAtCap && remainingLanguages.length > 0 && (
+                ) : (
+                  activeSpoken.map((lang) => (
+                    <Pill
+                      key={lang}
+                      active
+                      aria-label={t('remove.one', langName(lang, lang))}
+                      onClick={() => removeSpoken(lang)}
+                    >
+                      {langName(lang, lang)}
+                      <Icon name="x" size="s" />
+                    </Pill>
+                  ))
+                )}
+                {remainingSpoken.length > 0 && (
                   <Pill
                     add
-                    aria-label={t('lang.add', t('s.language'))}
-                    onClick={() => setLangPickerOpen((prev) => !prev)}
+                    aria-label={t('lang.add', t('setup.spoken'))}
+                    onClick={() => setLangPicker((prev) => (prev === 'spoken' ? null : 'spoken'))}
                   >
                     <Icon name="plus" size="s" />
                   </Pill>
                 )}
-                {langsAtCap && <span className="k">{t('code.captions.columns')}</span>}
-                {langPickerOpen && !langsAtCap && (
+                {langPicker === 'spoken' && remainingSpoken.length > 0 && (
                   <LanguagePickerMenu
-                    items={remainingLanguages.map((code) => ({
+                    items={remainingSpoken.map((code) => ({
                       code,
                       nativeName: langName(code, code),
                       localizedName: langName(code),
                     }))}
-                    searchLabel={t('s.language')}
-                    onSelect={addLang}
+                    searchLabel={t('setup.spoken')}
+                    onSelect={addSpoken}
+                  />
+                )}
+              </>
+            ) : activeSpoken.length === 0 ? (
+              <span className="pill on">{t('captions.size.Auto')}</span>
+            ) : (
+              activeSpoken.map((lang) => (
+                <span key={lang} className="pill on">
+                  {langName(lang, lang)}
+                </span>
+              ))
+            )}
+          </div>
+
+          <span className="set-k">{t('setup.shown')}</span>
+          <div className="set-v">
+            {onSetup ? (
+              <>
+                {activeShown.map((lang) => {
+                  const isLast = activeShown.length <= 1;
+                  return (
+                    <Pill
+                      key={lang}
+                      active
+                      disabled={isLast}
+                      aria-label={isLast ? langName(lang, lang) : t('remove.one', langName(lang, lang))}
+                      onClick={() => removeShown(lang)}
+                    >
+                      {langName(lang, lang)}
+                      {!isLast && <Icon name="x" size="s" />}
+                    </Pill>
+                  );
+                })}
+                {!shownAtCap && remainingShown.length > 0 && (
+                  <Pill
+                    add
+                    aria-label={t('lang.add', t('setup.shown'))}
+                    onClick={() => setLangPicker((prev) => (prev === 'shown' ? null : 'shown'))}
+                  >
+                    <Icon name="plus" size="s" />
+                  </Pill>
+                )}
+                {shownAtCap && <span className="k">{t('code.captions.columns')}</span>}
+                {langPicker === 'shown' && !shownAtCap && (
+                  <LanguagePickerMenu
+                    items={remainingShown.map((code) => ({
+                      code,
+                      nativeName: langName(code, code),
+                      localizedName: langName(code),
+                    }))}
+                    searchLabel={t('setup.shown')}
+                    onSelect={addShown}
                   />
                 )}
               </>
             ) : (
-              activeLanguages.map((lang) => (
+              activeShown.map((lang) => (
                 <span key={lang} className="pill on">
                   {langName(lang, lang)}
                 </span>
@@ -363,7 +427,7 @@ export function HostView({
                   devices={devices}
                   onSetup={onSetup}
                   onRefreshDevices={onRefreshDevices}
-                  onOpen={() => setLangPickerOpen(false)}
+                  onOpen={() => setLangPicker(null)}
                 />
               </div>
             </>
@@ -435,7 +499,6 @@ export function HostPage() {
 
   const calendar = calendarQuery.data;
 
-  // Auto-load remembered city calendar once per city address.
   useEffect(() => {
     const remembered = state?.setup.city?.trim();
     if (!remembered || calendar || loadedCityRef.current === remembered) return;
@@ -443,7 +506,6 @@ export function HostPage() {
     void send({ do: 'City', address: remembered });
   }, [state?.setup.city, calendar]);
 
-  // Auto-arm hosting with audience captions when entering signed-in while Idle.
   useEffect(() => {
     if (!state) return;
     if (!state.me) {
@@ -459,7 +521,6 @@ export function HostPage() {
     }
   }, [state, calendar]);
 
-  // Once a city calendar arrives, attach its nearest event once if still armed without one.
   useEffect(() => {
     if (!state || !calendar || calendar.events.length === 0) return;
     if (autoAttachedCityRef.current === calendar.address) return;
