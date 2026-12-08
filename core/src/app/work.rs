@@ -944,6 +944,7 @@ fn spawn_import_task(pool: Arc<ImportPool>, job: ImportJob) {
                     target_keys.from(Service::Soniox),
                     target_keys.is_zu_svc(),
                     false,
+                    false,
                 );
                 if let write::Owed::Waits(why) = owed {
                     info!("write.skipped", n = 1usize, why = why);

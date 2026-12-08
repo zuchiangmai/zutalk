@@ -340,7 +340,10 @@ fn main() {
                                 let recording_active =
                                     session.as_ref().is_some_and(|s| s.now().1.is_some());
                                 let hosting_active = core.is_hosting();
-                                if recording_active || hosting_active {
+                                if recording_active
+                                    || hosting_active
+                                    || core.is_recording_or_hosting()
+                                {
                                     api.prevent_exit();
                                     if recording_active {
                                         let _ = core.send(Command::Stop); // dropped: core closed on exit
@@ -358,12 +361,11 @@ fn main() {
                                                 EXIT_CLEANUP_WAIT_MS,
                                             )
                                             .await;
-                                        } else {
-                                            exit_handle
-                                                .state::<Core>()
-                                                .wait_host_idle(EXIT_CLEANUP_WAIT_MS)
-                                                .await;
                                         }
+                                        exit_handle
+                                            .state::<Core>()
+                                            .wait_exit_idle(EXIT_CLEANUP_WAIT_MS)
+                                            .await;
                                         let _ = zutalk_log::flush(LOG_FLUSH_WAIT_MS); // dropped: quitting goes on anyway
                                         exit_flag.store(EXIT_READY, Ordering::Release);
                                         exit_handle.exit(0);

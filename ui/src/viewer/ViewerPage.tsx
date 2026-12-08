@@ -25,13 +25,12 @@ import {
 /** Number of recent completed sentences retained above the live tail in single-language phone view (`ViewerLive.dc.html`). */
 const VIEWER_FOCUS_OLD_LINES = 3;
 
-/** Presbyopia-friendly mobile font bounds (px) and persistence keys. */
-export const VIEWER_FONT_MIN_PX = 22;
-export const VIEWER_FONT_MAX_PX = 48;
-export const VIEWER_FONT_STEP_PX = 3;
-export const VIEWER_FONT_DEFAULT_PX = 32;
-export const VIEWER_FONT_STORAGE_KEY = 'zutalk.viewer.fontPx';
-export const VIEWER_THEME_STORAGE_KEY = 'zutalk.viewer.theme';
+const VIEWER_FONT_MIN_PX = 22;
+const VIEWER_FONT_MAX_PX = 48;
+const VIEWER_FONT_STEP_PX = 3;
+const VIEWER_FONT_DEFAULT_PX = 32;
+const VIEWER_FONT_STORAGE_KEY = 'zutalk.viewer.fontPx';
+const VIEWER_THEME_STORAGE_KEY = 'zutalk.viewer.theme';
 
 function clampViewerFontPx(px: number): number {
   return Math.round(Math.min(VIEWER_FONT_MAX_PX, Math.max(VIEWER_FONT_MIN_PX, px)));

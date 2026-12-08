@@ -27,8 +27,7 @@ import { MAX_SELECTED_TOPICS } from './KnowledgePage';
 /** Core enforces at most 4 simultaneous live caption columns (core/src/live/mod.rs). */
 export const MAX_CAPTION_COLUMNS = 4;
 
-/** Whether live captioning has a usable Soniox key or non-zero granted quota. */
-export function hasCaptionKey(state: Pick<State, 'keys' | 'left'>): boolean {
+function hasCaptionKey(state: Pick<State, 'keys' | 'left'>): boolean {
   return state.keys.some(
     ([svc, from]) =>
       svc === 'soniox' && (from === 'Own' || (from === 'Granted' && state.left !== 0)),

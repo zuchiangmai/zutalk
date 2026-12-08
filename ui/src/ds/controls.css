@@ -305,6 +305,7 @@
   position: relative;
   background: var(--paper);
 }
+.zt-shell[data-page='live'] > .main,
 .zt-shell[data-page='reader'] > .main,
 .zt-shell[data-page='result'] > .main,
 .zt-shell[data-page='library'] > .main {
@@ -1233,12 +1234,17 @@
 
 .split {
   flex: 1;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 .split > .left {
-  flex: 999 1 420px;
+  flex: 1 1 0;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }

@@ -593,65 +593,6 @@ export function CaptionsWindowView({
               >
                 <Icon name="more" size="s" />
               </button>
-
-              {menuOpen && (
-                <div className="pop pop-right menu cap-more-menu" role="menu">
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={fontIsAuto}
-                    className="menu-i"
-                    onClick={toggleFontAuto}
-                  >
-                    <span>{t('captions.size_follows')}</span>
-                    {fontIsAuto && <Icon name="check" size="s" />}
-                  </button>
-                  <hr />
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={!style.light}
-                    className="menu-i"
-                    onClick={() => onPatchStyle?.({ light: false })}
-                  >
-                    <span>{t('captions.surface.dark')}</span>
-                    {!style.light && <Icon name="check" size="s" />}
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={style.light}
-                    className="menu-i"
-                    onClick={() => onPatchStyle?.({ light: true })}
-                  >
-                    <span>{t('captions.surface.light')}</span>
-                    {style.light && <Icon name="check" size="s" />}
-                  </button>
-                  <div className="cap-menu-slider">
-                    <label htmlFor="cap-opacity-slider">{t('captions.bg_opacity')}</label>
-                    <input
-                      id="cap-opacity-slider"
-                      type="range"
-                      min={CAPTION_OPACITY_MIN_PCT}
-                      max={CAPTION_OPACITY_MAX_PCT}
-                      step={2}
-                      value={opacityPct}
-                      aria-label={t('captions.bg_opacity')}
-                      onChange={(e) => onPatchStyle?.({ opacity: Number(e.target.value) })}
-                    />
-                    <span className="num">{opacityPct}%</span>
-                  </div>
-                  <hr />
-                  <button type="button" role="menuitem" className="menu-i" onClick={toggleFilled}>
-                    <span>{isFullscreen ? t('captions.restore') : t('captions.fill_screen')}</span>
-                    <kbd className="cap-kbd">⌃⌘F</kbd>
-                  </button>
-                  <button type="button" role="menuitem" className="menu-i" onClick={toggleBanner}>
-                    <span>{scene === 'Band' ? t('captions.restore') : t('captions.top_banner')}</span>
-                    <kbd className="cap-kbd">⌃⌘B</kbd>
-                  </button>
-                </div>
-              )}
             </div>
 
             <button
@@ -665,6 +606,65 @@ export function CaptionsWindowView({
             </button>
           </div>
         </div>
+
+        {menuOpen && (
+          <div className="pop pop-right menu cap-more-menu" role="menu" data-no-drag="">
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={fontIsAuto}
+              className="menu-i"
+              onClick={toggleFontAuto}
+            >
+              <span>{t('captions.size_follows')}</span>
+              {fontIsAuto && <Icon name="check" size="s" />}
+            </button>
+            <hr />
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={!style.light}
+              className="menu-i"
+              onClick={() => onPatchStyle?.({ light: false })}
+            >
+              <span>{t('captions.surface.dark')}</span>
+              {!style.light && <Icon name="check" size="s" />}
+            </button>
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={style.light}
+              className="menu-i"
+              onClick={() => onPatchStyle?.({ light: true })}
+            >
+              <span>{t('captions.surface.light')}</span>
+              {style.light && <Icon name="check" size="s" />}
+            </button>
+            <div className="cap-menu-slider">
+              <label htmlFor="cap-opacity-slider">{t('captions.bg_opacity')}</label>
+              <input
+                id="cap-opacity-slider"
+                type="range"
+                min={CAPTION_OPACITY_MIN_PCT}
+                max={CAPTION_OPACITY_MAX_PCT}
+                step={2}
+                value={opacityPct}
+                aria-label={t('captions.bg_opacity')}
+                onChange={(e) => onPatchStyle?.({ opacity: Number(e.target.value) })}
+              />
+              <span className="num">{opacityPct}%</span>
+            </div>
+            <hr />
+            <button type="button" role="menuitem" className="menu-i" onClick={toggleFilled}>
+              <span>{isFullscreen ? t('captions.restore') : t('captions.fill_screen')}</span>
+              <kbd className="cap-kbd">⌃⌘F</kbd>
+            </button>
+            <button type="button" role="menuitem" className="menu-i" onClick={toggleBanner}>
+              <span>{scene === 'Band' ? t('captions.restore') : t('captions.top_banner')}</span>
+              <kbd className="cap-kbd">⌃⌘B</kbd>
+            </button>
+          </div>
+        )}
       </div>
 
       <div

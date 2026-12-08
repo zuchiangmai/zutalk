@@ -24,7 +24,7 @@ use crate::out::host::{self, HOST_ARM_POLL_MS, HOST_KEEPALIVE_MS, HOST_SLOT_MS, 
 use crate::record::shelf::{Shelf, TitleBy};
 use crate::record::takes::{self, RefineEvent, RefineFailure, RefineStatus, refine_step};
 use crate::rt::queue::Tx;
-use crate::rt::signal::Reading;
+use crate::rt::signal::{Reading, Register};
 use crate::rt::stats::Counter;
 use crate::rt::supervise::{End, Tree, again, again_until};
 use crate::view::query::ViewEngine;
@@ -1012,27 +1012,25 @@ impl WriteCtx {
                 self.said.say("tape.destroy");
             }
         }
-        let (audio, mut has_draft_lines, mut has_incomplete_draft) =
-            if matches!(recovered, Ok(ms) if ms > 0) {
-                let tape_dir = self.tape();
-                let audio = self
-                    .work_tree
-                    .blocking("tape.kept", move || tape::kept(&tape_dir))
-                    .await
-                    .unwrap_or(false);
-                let initial_shelf = self.shelf.clone();
-                let initial_id = self.id.clone();
-                let (draft_lines, incomplete_draft) = self
-                    .work_tree
-                    .blocking("takes.draft", move || {
-                        takes::draft_coverage(&initial_shelf, &initial_id)
-                    })
-                    .await
-                    .unwrap_or((false, false));
-                (audio, draft_lines, incomplete_draft)
-            } else {
-                (false, false, false)
-            };
+        let (audio, mut has_draft_lines, mut has_incomplete_draft) = if matches!(recovered, Ok(ms) if ms > 0)
+        {
+            let tape_dir = self.tape();
+            let audio = self
+                .work_tree
+                .blocking("tape.kept", move || tape::kept(&tape_dir))
+                .await
+                .unwrap_or(false);
+            let initial_shelf = self.shelf.clone();
+            let initial_id = self.id.clone();
+            let (draft_lines, incomplete_draft) = self
+                .work_tree
+                .blocking("takes.draft", move || takes::draft_coverage(&initial_shelf, &initial_id))
+                .await
+                .unwrap_or((false, false));
+            (audio, draft_lines, incomplete_draft)
+        } else {
+            (false, false, false)
+        };
         let initial_by = self.shelf.by().to_owned();
         let outcome =
             self.index_sync.recording_sealed(self.id.clone(), self.shelf.clone(), recovered).await;

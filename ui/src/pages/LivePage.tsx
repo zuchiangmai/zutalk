@@ -42,15 +42,14 @@ export const CLOCK_TICK_MS = 250;
 /** Number of vertical bars in the floating capsule audio level meter (P3.md §3.4, zt.css). */
 export const LEVEL_BARS_COUNT = 5;
 
-/** Minimum, maximum, step, and default font size (px) for LivePage subtitle zoom. */
-export const LIVE_FONT_MIN_PX = 18;
-export const LIVE_FONT_MAX_PX = 44;
-export const LIVE_FONT_STEP_PX = 3;
+const LIVE_FONT_MIN_PX = 18;
+const LIVE_FONT_MAX_PX = 44;
+const LIVE_FONT_STEP_PX = 3;
+/** Default font size (px) and persistence key for LivePage subtitle zoom. */
 export const LIVE_FONT_DEFAULT_PX = 26;
 export const LIVE_FONT_STORAGE_KEY = 'zutalk.live.fontPx';
 
-/** Scroll distance (px) from the bottom edge beyond which live auto-scroll pauses for reading history. */
-export const LIVE_SCROLL_DETACH_PX = 60;
+const LIVE_SCROLL_DETACH_PX = 60;
 
 const LEVEL_BAR_MIN_SCALE = 0.2;
 const LEVEL_BAR_WEIGHTS = [0.55, 0.82, 1.0, 0.85, 0.6] as const;

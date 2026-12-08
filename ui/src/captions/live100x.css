@@ -274,9 +274,21 @@
   opacity: 1 !important;
 }
 
+.cap-win .cap-bar-row {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
 .cap-win .cap-more-menu {
-  max-height: calc(100vh - 54px);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 64px);
   overflow-y: auto;
+  z-index: 40;
 }
 
 .cap-win .cap-btn {
@@ -389,7 +401,7 @@
   --cap-scale: 0.96;
   --cap-lh: 1.46;
   --cap-lh-old: 1.5;
-  --f-cap: 'LXGW WenKai', 'LXGW WenKai TC', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', serif;
+  --f-cap: 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   line-break: strict;
 }
 

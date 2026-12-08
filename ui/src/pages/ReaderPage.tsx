@@ -42,11 +42,11 @@ import { exportExtension, exportLabel, exportersFor } from './exports';
 /** Max timestamp distance (ms) to accept an already-loaded line for a tag jump before fetching the target chunk. */
 const TAG_JUMP_TOLERANCE_MS = 30_000;
 
-/** Transcript font size bounds (px) and persistence key for ReaderView. */
-export const READER_FONT_MIN_PX = 15;
-export const READER_FONT_MAX_PX = 30;
-export const READER_FONT_DEFAULT_PX = 17;
-export const READER_FONT_STEP_PX = 2;
+const READER_FONT_MIN_PX = 15;
+const READER_FONT_MAX_PX = 30;
+const READER_FONT_DEFAULT_PX = 17;
+const READER_FONT_STEP_PX = 2;
+/** Persistence key for ReaderView transcript font size (px). */
 export const READER_FONT_STORAGE_KEY = 'zutalk.reader.fontPx';
 
 function clampReaderFontPx(px: number): number {
