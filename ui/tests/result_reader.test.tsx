@@ -14,7 +14,8 @@ import type { Writing } from '$proto/Writing';
 import { EMPTY } from '../dev/mock';
 import { type Bus, noticesSource, resetChannel, startBus } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
-import { parseLineIndex, ReaderPage, ReaderView } from '../src/pages/ReaderPage';
+import { parseLineIndex, READER_FONT_STORAGE_KEY, ReaderPage, ReaderView } from '../src/pages/ReaderPage';
+import { FileArchiveView } from '../src/pages/FileArchiveCard';
 import { REFINE_STEPS, ResultPage, ResultView, refineStepIndex } from '../src/pages/ResultPage';
 import {
   chunksForRange,
@@ -670,6 +671,101 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(capCanvasRule).not.toMatch(/justify-content:\s*flex-end/);
     const capWinCapsRule = css.slice(css.indexOf('.cap-win .caps {'), css.indexOf('.cap-win.rows .caps {'));
     expect(capWinCapsRule).toMatch(/margin-top:\s*auto/);
+
+    const capsRule = css.slice(css.indexOf('.caps {'), css.indexOf('.caps.Audience {'));
+    expect(capsRule).not.toMatch(/mask-image/);
+    const viewerFocusRule = css.slice(css.indexOf('.viewer-focus {'), css.indexOf('.viewer-old {'));
+    expect(viewerFocusRule).not.toMatch(/mask-image/);
+    expect(css.slice(css.indexOf('.cap-win {'), css.indexOf('.cap-win::before {'))).toMatch(/backdrop-filter:\s*blur\(14px\)/);
+
+    const tokensPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/ds/tokens.css');
+    const tokensCss = readFileSync(tokensPath, 'utf8');
+    expect(tokensCss).toMatch(/prefers-reduced-motion:\s*reduce[\s\S]*:not\(\.hold \.fill\):not\(\.ring \.fg\)/);
+  });
+
+  it('toggles spoken language visibility cleanly, guards last active language, scales A-/A+ font size, dismisses popovers, and skips edit on active text selection', async () => {
+    localStorage.removeItem(READER_FONT_STORAGE_KEY);
+    const rec = makeRecording();
+    const harness = createTestBus({ recording: rec, totalLines: 4 });
+    stopBus = startBus(harness.bus);
+
+    const { container } = render(<ReaderPage id="rec-1" />);
+    await waitFor(() => expect(screen.getByText('Line number 0 spoken text.')).toBeTruthy());
+
+    const enPill = screen.getByRole('button', { name: 'English' }) as HTMLButtonElement;
+    const zhPill = screen.getByRole('button', { name: '中文' }) as HTMLButtonElement;
+
+    fireEvent.click(enPill);
+    expect(screen.queryByText('Line number 0 spoken text.')).toBeNull();
+    expect(screen.getByText('第 0 句中文译文。')).toBeTruthy();
+    expect(zhPill.disabled).toBe(true);
+    fireEvent.click(zhPill);
+    expect(screen.getByText('第 0 句中文译文。')).toBeTruthy();
+
+    fireEvent.click(enPill);
+    expect(screen.getByText('Line number 0 spoken text.')).toBeTruthy();
+
+    const doc = container.querySelector('.doc') as HTMLElement;
+    expect(doc.style.getPropertyValue('--reader-font-px')).toBe('17px');
+    fireEvent.click(screen.getByRole('button', { name: 'Larger caption text' }));
+    expect(doc.style.getPropertyValue('--reader-font-px')).toBe('19px');
+    expect(localStorage.getItem(READER_FONT_STORAGE_KEY)).toBe('19');
+    fireEvent.click(screen.getByRole('button', { name: 'Smaller caption text' }));
+    expect(doc.style.getPropertyValue('--reader-font-px')).toBe('17px');
+
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    expect(screen.queryByRole('menuitem', { name: 'Delete' })).toBeNull();
+    expect(screen.getByRole('menuitem', { name: 'Markdown (.md)' })).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('menuitem', { name: 'Markdown (.md)' })).toBeNull();
+
+    const lineSpan = container.querySelector('li[data-line-key="k0"] .said span')!;
+    const range = document.createRange();
+    range.setStart(lineSpan.firstChild!, 0);
+    range.setEnd(lineSpan.firstChild!, 4);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.click(lineSpan.closest('p')!);
+    expect(container.querySelector('textarea.editing')).toBeNull();
+
+    sel.removeAllRanges();
+    const para = lineSpan.closest('p')!;
+    expect(para.getAttribute('tabindex')).toBe('0');
+    fireEvent.keyDown(para, { key: 'Enter' });
+    expect(container.querySelector('textarea.editing')).toBeTruthy();
+  });
+
+  it('shows inline hold hint when FileArchiveView is released before 1.4s', () => {
+    vi.useFakeTimers();
+    render(
+      <FileArchiveView
+        recording={makeRecording()}
+        calendar={{
+          address: 'chiangmai.zuzalu.ink',
+          did: 'did:zu:city',
+          events: [{ path: 'zu://did:zu:org/ev/1', title: 'Morning sync', start: 1_760_000_000_000 }],
+        }}
+        progressFile={null}
+        defaultOpen
+        signedIn
+        nowMs={1_760_000_000_000}
+        onLoadCity={vi.fn()}
+        onConfirmFile={vi.fn()}
+        onRequireSignIn={vi.fn()}
+      />,
+    );
+
+    const holdBtn = screen.getByRole('button', { name: 'Hold to file' });
+    fireEvent.pointerDown(holdBtn);
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    fireEvent.pointerUp(holdBtn);
+    expect(screen.getByText('Hold for 1.5 seconds to confirm.')).toBeTruthy();
+    vi.useRealTimers();
   });
 
   it('resolves multi-slot progressImports and progressRefines in ResultView and ReaderView', () => {

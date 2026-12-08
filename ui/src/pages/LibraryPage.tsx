@@ -23,7 +23,7 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
-import { Pill, Tag } from '../ds/primitives';
+import { LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
 import { findWriting } from '../ds/stateView';
 
 /** Page size for monthly library queries, matching core LIBRARY_PAGE_DEFAULT_ROWS (P3.md §3.4). */
@@ -66,7 +66,6 @@ export function buildMonthHeatmap(
   const mon = Number(match[2]);
   if (mon < 1 || mon > 12) return [];
 
-  // Monday = 0 .. Sunday = 6
   const firstDow = new Date(Date.UTC(year, mon - 1, 1)).getUTCDay();
   const leadingPad = (firstDow + 6) % 7;
   const daysInMonth = new Date(Date.UTC(year, mon, 0)).getUTCDate();
@@ -143,6 +142,7 @@ export function LibraryView({
   onRemoveRecording,
 }: LibraryViewProps) {
   const vlistRef = useRef<VListHandle | null>(null);
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
   const heatCells = useMemo(
     () => (activeMonth ? buildMonthHeatmap(activeMonth, rows, tzOffsetMin) : []),
     [activeMonth, rows, tzOffsetMin],
@@ -160,6 +160,11 @@ export function LibraryView({
     return base;
   }, [languages, filter.language]);
 
+  const extraFilterLangs = useMemo(
+    () => languages.filter((l) => !filterLangs.includes(l)),
+    [languages, filterLangs],
+  );
+
   const isSearching = searchText.trim().length > 0;
   const totalCount = summary?.total ?? rows.length;
 
@@ -173,7 +178,7 @@ export function LibraryView({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
+    <div className="lib-page">
       <header className="top" style={{ padding: '0 28px', gap: 10 }}>
         <h1 className="read" style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>
           {t('nav.library')}
@@ -237,6 +242,35 @@ export function LibraryView({
               </Pill>
             );
           })}
+          {extraFilterLangs.length > 0 && (
+            <span style={{ position: 'relative', display: 'inline-flex' }}>
+              <Pill
+                add
+                aria-label={t('lang.add', t('s.language'))}
+                aria-expanded={langMenuOpen}
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => setLangMenuOpen((prev) => !prev)}
+              >
+                <Icon name="plus" size="s" />
+              </Pill>
+              {langMenuOpen && (
+                <LanguagePickerMenu
+                  items={extraFilterLangs.map((code) => ({
+                    code,
+                    nativeName: langName(code, code),
+                    localizedName: langName(code),
+                  }))}
+                  searchLabel={t('s.language')}
+                  onSelect={(code) => {
+                    onFilterChange({ ...filter, language: code });
+                    setLangMenuOpen(false);
+                  }}
+                  onClose={() => setLangMenuOpen(false)}
+                />
+              )}
+            </span>
+          )}
           {filter.tag && (
             <Pill
               active

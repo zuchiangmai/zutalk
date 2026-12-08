@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { HostEvent } from '$proto/HostEvent';
 import type { RecordingView } from '$proto/RecordingView';
 import type { Said } from '$proto/Said';
@@ -91,10 +91,36 @@ export function ResultView({
   const { row } = recording;
   const [titleDraft, setTitleDraft] = useState(row.title);
   const [exportOpen, setExportOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setTitleDraft(row.title);
   }, [row.id, row.title]);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onPointerDown = (e: Event) => {
+      const target = e.target;
+      if (exportMenuRef.current && target instanceof Node && !exportMenuRef.current.contains(target)) {
+        setExportOpen(false);
+      }
+    };
+    const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setExportOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onDocKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown, true);
+    };
+  }, [exportOpen]);
 
   const activeImport = findWriting(progressImports, null, row.id);
   const activeRefine = findWriting(progressRefines, progressRefine, row.id);
@@ -180,7 +206,7 @@ export function ResultView({
             <Icon name="copy" size="s" />
             {t('act.copy')}
           </Button>
-          <div style={{ position: 'relative' }}>
+          <div ref={exportMenuRef} style={{ position: 'relative' }}>
             <Pill
               active={exportOpen}
               aria-expanded={exportOpen}

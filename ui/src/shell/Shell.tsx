@@ -116,6 +116,9 @@ export function Shell() {
       } else if (e.altKey && e.key.toLowerCase() === 'h') {
         e.preventDefault();
         toggleOverlay();
+      } else if (e.key === 'Escape' && paletteOpen) {
+        e.preventDefault();
+        setPaletteOpen(false);
       } else if (e.key === 'Escape' && inSettings && !paletteOpen && !e.defaultPrevented) {
         const target = e.target;
         if (
@@ -257,7 +260,7 @@ export function Shell() {
             <span>{t('captions.pass_hint')}</span>
             <span className="spacer" />
             <Pill active onClick={unlockCaptionsClickThrough}>
-              {t('captions.flag.pass')}
+              {t('captions.unlock_pass')}
             </Pill>
           </div>
         )}
@@ -321,7 +324,11 @@ export function Shell() {
         />
       </main>
 
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette
+        open={paletteOpen}
+        recentRows={recentQuery.data?.rows ?? []}
+        onClose={() => setPaletteOpen(false)}
+      />
 
       <IdentitySheet />
 

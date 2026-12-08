@@ -103,11 +103,12 @@ export function IdentitySheetView({
   const [handleInput, setHandleInput] = useState('');
   const [recoverDid, setRecoverDid] = useState('');
   const [recoverKey, setRecoverKey] = useState('');
+  const [showRecoverKey, setShowRecoverKey] = useState(false);
 
-  // Ensure sensitive recovery key input never lingers in component state after leaving recover step.
   useEffect(() => {
     if (step !== 'recover') {
       setRecoverKey('');
+      setShowRecoverKey(false);
     }
   }, [step]);
 
@@ -260,7 +261,12 @@ export function IdentitySheetView({
                   <Button variant="ghost" onClick={() => onStep('recover')}>
                     {t('identity.login.use_recovery')}
                   </Button>
-                  <Button onClick={onStartScan}>{t('identity.login.new_code')}</Button>
+                  <div className="dialog-a-group">
+                    <Button variant="ghost" onClick={() => onStep('create')}>
+                      {t('identity.ask.create')}
+                    </Button>
+                    <Button onClick={onStartScan}>{t('identity.login.new_code')}</Button>
+                  </div>
                 </div>
               </>
             )}
@@ -399,7 +405,7 @@ export function IdentitySheetView({
               >
                 ••••••••••••••••••••••••
               </span>
-              <Pill onClick={onCopyRotation} style={{ height: 34 }}>
+              <Pill onClick={onCopyRotation} style={{ minHeight: 40 }}>
                 {t('act.copy')}
               </Pill>
             </div>
@@ -427,8 +433,8 @@ export function IdentitySheetView({
               const trimmedDid = recoverDid.trim();
               const trimmedKey = recoverKey.trim();
               if (!trimmedDid || !trimmedKey || recovering) return;
-              // Clear secret recovery key immediately from React memory before dispatching (Principle 6).
               setRecoverKey('');
+              setShowRecoverKey(false);
               onRecover(trimmedDid, trimmedKey);
             }}
           >
@@ -454,16 +460,27 @@ export function IdentitySheetView({
             <label className="label" htmlFor="id-recover-key" style={{ marginTop: 14 }}>
               {t('recovery')}
             </label>
-            <input
-              id="id-recover-key"
-              className="field"
-              type="password"
-              autoComplete="off"
-              placeholder="z…"
-              value={recoverKey}
-              onChange={(e) => setRecoverKey(e.target.value)}
-              style={{ width: '100%' }}
-            />
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                id="id-recover-key"
+                className="field"
+                type={showRecoverKey ? 'text' : 'password'}
+                autoComplete="off"
+                placeholder="z…"
+                value={recoverKey}
+                onChange={(e) => setRecoverKey(e.target.value)}
+                style={{ flex: 1, minWidth: 0 }}
+              />
+              <Button
+                variant="ghost"
+                aria-pressed={showRecoverKey}
+                aria-label={showRecoverKey ? t('identity.recover.hide') : t('identity.recover.show')}
+                onClick={() => setShowRecoverKey((prev) => !prev)}
+                style={{ minHeight: 40 }}
+              >
+                {showRecoverKey ? t('identity.recover.hide') : t('identity.recover.show')}
+              </Button>
+            </div>
 
             <div className="dialog-a">
               <Button variant="ghost" disabled={recovering} onClick={() => onStep('ask')}>
@@ -501,7 +518,6 @@ export function IdentitySheet() {
     return () => clearInterval(id);
   }, [scanning]);
 
-  // Automatically start QR sign-in when entering the login step while Idle.
   useEffect(() => {
     const prev = prevStepRef.current;
     prevStepRef.current = step;

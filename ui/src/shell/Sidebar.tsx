@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { LibraryRow } from '$proto/LibraryRow';
 import type { LibrarySummary } from '$proto/LibrarySummary';
 import type { Progress } from '$proto/Progress';
@@ -94,7 +95,7 @@ export function Sidebar({
   onOpenSearch,
   onOpenIdentity,
 }: SidebarProps) {
-  // Exclude active live recording id from static recent rows so it only appears once at the top.
+  const [mobileOpen, setMobileOpen] = useState(false);
   const filteredRecent = session ? recent.filter((r) => r.id !== session.id) : recent;
   const groups = groupRecentByDay(filteredRecent.slice(0, LIBRARY_SIDEBAR_RECENT_ROWS), nowMs);
   const totalCount = summary?.total ?? recent.length;
@@ -113,17 +114,25 @@ export function Sidebar({
   const hasLaneActivity =
     importActive + importQueued + refineActive + refineQueued + fileActive + fileQueued > 0;
 
+  const goAndCloseDrawer = (target: Route) => {
+    setMobileOpen(false);
+    onGo(target);
+  };
+
   return (
-    <aside className="side">
+    <aside className={`side${mobileOpen ? ' open' : ''}`}>
       <div className="side-top">
         <span className="word">ZuTalk</span>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+        <div className="side-top-acts">
           <button
             type="button"
             className="icon-btn"
             aria-label={t('import')}
             title={t('import')}
-            onClick={onImport}
+            onClick={() => {
+              setMobileOpen(false);
+              onImport();
+            }}
           >
             <Icon name="upload" />
           </button>
@@ -132,14 +141,31 @@ export function Sidebar({
             className="icon-btn"
             aria-label={t('nav.new')}
             title={t('nav.new')}
-            onClick={() => onGo({ page: 'home' })}
+            onClick={() => goAndCloseDrawer({ page: 'home' })}
           >
             <Icon name="plus" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn side-menu-btn"
+            aria-label={t('nav.all')}
+            aria-expanded={mobileOpen}
+            onClick={() => setMobileOpen((prev) => !prev)}
+          >
+            <Icon name={mobileOpen ? 'x' : 'chevron-down'} />
           </button>
         </div>
       </div>
 
-      <button type="button" className="search" aria-label={t('search')} onClick={onOpenSearch}>
+      <button
+        type="button"
+        className="search"
+        aria-label={t('search')}
+        onClick={() => {
+          setMobileOpen(false);
+          onOpenSearch();
+        }}
+      >
         <Icon name="search" size="s" />
         <span className="spacer">{t('search')}</span>
         <span className="kbd">⌘K</span>
@@ -152,7 +178,7 @@ export function Sidebar({
             <button
               type="button"
               className={`row${route.page === 'live' ? ' on' : ''}`}
-              onClick={() => onGo({ page: 'live' })}
+              onClick={() => goAndCloseDrawer({ page: 'live' })}
             >
               <span className="row-t">{session.event_title || t('nav.live')}</span>
               <span className="row-m">
@@ -183,7 +209,7 @@ export function Sidebar({
                   key={r.id}
                   type="button"
                   className={`row${active ? ' on' : ''}`}
-                  onClick={() => onGo({ page: 'reader', id: r.id })}
+                  onClick={() => goAndCloseDrawer({ page: 'reader', id: r.id })}
                 >
                   <span className="row-t" title={r.title || r.preview || t('untitled')}>
                     {r.title || r.preview || t('untitled')}
@@ -222,7 +248,7 @@ export function Sidebar({
                   key={m.month}
                   type="button"
                   className={`fold${active ? ' on' : ''}`}
-                  onClick={() => onGo({ page: 'library', month: m.month })}
+                  onClick={() => goAndCloseDrawer({ page: 'library', month: m.month })}
                 >
                   <Icon name="chevron-right" size="s" />
                   <span>{formatMonth(m.month)}</span>
@@ -237,7 +263,7 @@ export function Sidebar({
           type="button"
           className={`fold${route.page === 'library' && !route.month ? ' on' : ''}`}
           style={{ marginTop: 8 }}
-          onClick={() => onGo({ page: 'library', month: null })}
+          onClick={() => goAndCloseDrawer({ page: 'library', month: null })}
         >
           <Icon name="folder" size="s" />
           <span>{t('nav.all')}</span>
@@ -281,7 +307,7 @@ export function Sidebar({
             className={`side-foot-btn${route.page === 'settings' ? ' on' : ''}`}
             aria-label={t('nav.settings')}
             aria-current={route.page === 'settings' ? 'page' : undefined}
-            onClick={() => onGo({ page: 'settings' })}
+            onClick={() => goAndCloseDrawer({ page: 'settings' })}
           >
             <Icon name="settings" size="s" />
             <span className="side-foot-label">{t('nav.settings')}</span>
@@ -294,7 +320,7 @@ export function Sidebar({
             type="button"
             className={`side-account${route.page === 'settings' ? ' on' : ''}`}
             title={identityLabel}
-            onClick={() => onGo({ page: 'settings' })}
+            onClick={() => goAndCloseDrawer({ page: 'settings' })}
           >
             <span className="avatar" aria-hidden="true">
               {avatarChar}
@@ -307,7 +333,10 @@ export function Sidebar({
             type="button"
             className="side-account local"
             aria-label={t('identity.local')}
-            onClick={onOpenIdentity}
+            onClick={() => {
+              setMobileOpen(false);
+              onOpenIdentity?.();
+            }}
           >
             <span className="avatar local" aria-hidden="true">
               {avatarChar}
