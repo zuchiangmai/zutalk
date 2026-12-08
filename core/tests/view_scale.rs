@@ -1116,3 +1116,118 @@ async fn surgical_edits_on_real_4_hour_zu_pack_avoid_full_reparse_and_preserve_a
         "surgical_4h_e2e: note={note_ms}ms title={title_ms}ms speaker={spk_ms}ms line={line_ms}ms"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_draft_cache_12h_stays_o1_and_concurrent_chunks_do_not_cancel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shelf = Arc::new(shelf_for(&dir.path().join("records"), ME, 5));
+    let tapes = dir.path().join("tapes");
+    let db = dir.path().join("index.sqlite3");
+    let stats = Stats::new();
+    let _idx = Index::open(&db, &shelf, &tapes, &stats).expect("open");
+    let tree = Tree::root("core", stats).child("work");
+    let (engine, _inv) = ViewEngine::new(tree.clone(), tapes);
+    engine.set_source(Some(shelf.clone()), Some(db), false, true);
+
+    let id = "rec_12h_live";
+    let base_at = utc_noon_ms(2026, 6, 1);
+    shelf
+        .put(
+            id,
+            RECORDING,
+            &[(id.into(), Some(About { started: base_at, ..About::default() }))],
+            base_at,
+        )
+        .expect("open recording");
+    engine.set_active_recording(Some(id.into()));
+
+    let mut draft = shelf.open_draft(id).expect("open draft");
+    let lines_per_hour = 1_200u32;
+    let hours = 12u32;
+    let mut n = 0u32;
+    for hour in 1..=hours {
+        for _ in 0..lines_per_hour {
+            let entry = Said {
+                line: Line {
+                    t0: n * 3_000,
+                    t1: n * 3_000 + 2_800,
+                    speaker: "1".into(),
+                    language: "zh".into(),
+                    text: format!("第{n}句 现场字幕的一行内容"),
+                    translations: BTreeMap::from([(
+                        "en".into(),
+                        format!("Line {n}: live caption sentence for meeting."),
+                    )]),
+                    incomplete: false,
+                },
+                via: BTreeMap::from([
+                    ("text".into(), "stt-rt".into()),
+                    ("en".into(), "stt-rt".into()),
+                ]),
+            };
+            draft.put(&format!("{id}.0.{n:05}"), &entry, base_at + i64::from(n)).expect("put");
+            n += 1;
+        }
+        let last_chunk = (n - 1) / TRANSCRIPT_CHUNK_LINES as u32;
+        let reply = engine
+            .query(Query::Transcript { id: id.into(), take: Some(0), chunk: last_chunk })
+            .await
+            .expect("tail chunk");
+        let QueryValue::Transcript(chunk) = reply.value else {
+            panic!("expected transcript chunk");
+        };
+        assert_eq!(chunk.total_lines, n, "hour {hour}");
+        assert_eq!(
+            chunk.lines.last().map(|(k, _)| k.as_str()),
+            Some(format!("{id}.0.{:05}", n - 1).as_str())
+        );
+    }
+
+    let last_chunk = (n - 1) / TRANSCRIPT_CHUNK_LINES as u32;
+    let polls = 20u32;
+    let started = Instant::now();
+    for _ in 0..polls {
+        let reply = engine
+            .query(Query::Transcript { id: id.into(), take: Some(0), chunk: last_chunk })
+            .await
+            .expect("poll 12h tail");
+        let QueryValue::Transcript(c) = reply.value else {
+            panic!("expected transcript chunk");
+        };
+        assert_eq!(c.total_lines, n);
+        assert!(!c.lines.is_empty());
+    }
+    let avg_ms = started.elapsed().as_secs_f64() * 1_000.0 / f64::from(polls);
+    assert!(avg_ms < 15.0, "12h live draft tail poll exceeded 15ms: {avg_ms:.3}ms");
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let b = barrier.clone();
+    engine.set_hook(Some(Arc::new(move |code, _cancel| {
+        if code == "transcript" {
+            b.wait();
+        }
+    })));
+    let (r0, r1) = tokio::join!(
+        engine.query(Query::Transcript { id: id.into(), take: Some(0), chunk: 0 }),
+        engine.query(Query::Transcript { id: id.into(), take: Some(0), chunk: 1 }),
+    );
+    engine.set_hook(None);
+    let c0 = match r0.expect("chunk 0 must not be cancelled by chunk 1").value {
+        QueryValue::Transcript(c) => c,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let c1 = match r1.expect("chunk 1 must not be cancelled by chunk 0").value {
+        QueryValue::Transcript(c) => c,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(c0.chunk, 0);
+    assert_eq!(c1.chunk, 1);
+    assert_eq!(c0.lines.len(), TRANSCRIPT_CHUNK_LINES);
+    assert_eq!(c1.lines.len(), TRANSCRIPT_CHUNK_LINES);
+    assert_eq!(c0.lines[0].0, format!("{id}.0.00000"));
+    assert_eq!(c1.lines[0].0, format!("{id}.0.{:05}", TRANSCRIPT_CHUNK_LINES));
+
+    assert!(engine.clear_active_recording_if(id));
+    tree.cancel();
+    tree.wait().await;
+}

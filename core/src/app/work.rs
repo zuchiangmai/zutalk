@@ -991,6 +991,20 @@ fn spawn_import_task(pool: Arc<ImportPool>, job: ImportJob) {
 
 /// In-memory active hosted room session: the 32-byte key lives only here (`Zeroizing`) and is
 /// never written to disk (`PLAN.md` §5.5, `P5.md` §3.3).
+pub(super) struct RecordingBusyGuard {
+    ops: Arc<AtomicUsize>,
+    busy: Register<bool>,
+}
+
+impl Drop for RecordingBusyGuard {
+    fn drop(&mut self) {
+        if self.ops.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.busy.set(false);
+        }
+    }
+}
+
+/// Active hosted room tracked by `Work`.
 pub(super) struct ActiveHost {
     pub host_gen: u64,
     pub room_id: String,
@@ -1031,6 +1045,8 @@ pub(crate) struct Work {
     host_live: Arc<Mutex<Option<ActiveHost>>>,
     host_busy: Register<bool>,
     host_ops: Arc<AtomicUsize>,
+    recording_busy: Register<bool>,
+    recording_ops: Arc<AtomicUsize>,
     devices_busy: Arc<AtomicBool>,
     warm_target: Arc<AtomicUsize>,
     warm_busy: Arc<AtomicBool>,
@@ -1052,6 +1068,7 @@ impl Work {
         frame: Reading<Frame>,
         water: Reading<Water>,
         host_busy: Register<bool>,
+        recording_busy: Register<bool>,
     ) -> Self {
         let stats = tree.stats();
         let jobs_done = stats.counter("jobs.done");
@@ -1077,6 +1094,7 @@ impl Work {
         let keep_hint: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         let host_live: Arc<Mutex<Option<ActiveHost>>> = Arc::new(Mutex::new(None));
         let host_ops = Arc::new(AtomicUsize::new(0));
+        let recording_ops = Arc::new(AtomicUsize::new(0));
 
         let run_env = Arc::new(DeskEnv {
             config: config.clone(),
@@ -1206,7 +1224,7 @@ impl Work {
                                     &jobs_done,
                                     &jobs_failed,
                                     config.data.clone(),
-                                    Ours { server: config.rooms.clone(), ..ours },
+                                    ours.with_server(config.rooms.clone()),
                                     stale_id,
                                 );
                             }
@@ -1306,7 +1324,7 @@ impl Work {
                                     &jobs_done,
                                     &jobs_failed,
                                     config.data.clone(),
-                                    Ours { server: config.rooms.clone(), ..ours },
+                                    ours.with_server(config.rooms.clone()),
                                     stale_id,
                                 );
                             }
@@ -1431,6 +1449,8 @@ impl Work {
             host_live,
             host_busy,
             host_ops,
+            recording_busy,
+            recording_ops,
             devices_busy: Arc::new(AtomicBool::new(false)),
             warm_target: Arc::new(AtomicUsize::new(0)),
             warm_busy: Arc::new(AtomicBool::new(false)),
@@ -1945,7 +1965,7 @@ impl Work {
     /// only the room id to `<data>/host.lock`, calls `make`, and starts `host.slot` on success.
     pub(crate) fn host_make(&self, host_gen: u64) -> Result<(), &'static str> {
         let base_ours = snapshot(&self.identity).ours.ok_or("sign_in.first")?;
-        let ours = Ours { server: self.config.rooms.clone(), ..base_ours };
+        let ours = base_ours.with_server(self.config.rooms.clone());
         let room_id = keys::fresh().map_err(code)?;
         let key = Zeroizing::new(keys::random::<32>().map_err(code)?);
         let cancel = CancellationToken::new();
@@ -2041,6 +2061,7 @@ impl Work {
                         &next_seq,
                         &jobs_done,
                         host_gen,
+                        data.clone(),
                         ours,
                         room_id,
                         key,
@@ -2049,6 +2070,9 @@ impl Work {
                         cancel,
                         frame,
                         voice,
+                        host_live.clone(),
+                        host_ops.clone(),
+                        host_busy.clone(),
                         results.clone(),
                     );
                     info!("job.done", kind = "host.make", job = seq, code = "ok", ms = ms);
@@ -2338,7 +2362,14 @@ impl Work {
             manual: false,
             from_state: RefineStatus::Draft { why: None },
         };
+        self.recording_ops.fetch_add(1, Ordering::AcqRel);
+        self.recording_busy.set(true);
+        let recording_guard = RecordingBusyGuard {
+            ops: self.recording_ops.clone(),
+            busy: self.recording_busy.clone(),
+        };
         self.root.spawn("recording", async move {
+            let _guard = recording_guard;
             let done = recording::run(rec_start).await;
             post.after_seal(done.sealed).await;
         });
@@ -2706,10 +2737,22 @@ pub(super) fn index_path(data: &Path, shelf_by: &str) -> PathBuf {
     data.join("index").join(format!("{}.sqlite3", shelf_by.replace(':', "-")))
 }
 
-fn clear_active_if_gen(host_live: &Mutex<Option<ActiveHost>>, host_gen: u64) {
+pub(super) fn clear_active_if_gen(host_live: &Mutex<Option<ActiveHost>>, host_gen: u64) {
     let mut guard = host_live.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.as_ref().is_some_and(|a| a.host_gen == host_gen) {
         *guard = None;
+    }
+}
+
+pub(super) fn clear_host_busy_if_idle(
+    host_ops: &AtomicUsize,
+    host_live: &Mutex<Option<ActiveHost>>,
+    host_busy: &Register<bool>,
+) {
+    if host_ops.load(Ordering::Acquire) == 0
+        && host_live.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+    {
+        host_busy.set(false);
     }
 }
 

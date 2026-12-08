@@ -72,9 +72,11 @@ pub fn owed(draft: bool, audio: bool, moved: bool, key: bool) -> Owed {
 }
 
 /// Pure decision for post-stop and boot auto-refinement: on a `pol` `zu-svc` city host with
-/// community quota (`From::Granted`), a live recording that already captured draft lines
-/// settles directly onto `take 0` without automatic whole-recording upload; imported audio
-/// (`!has_draft_lines`), own keys (`From::Own`), and manual `Refine` run whole-recording write.
+/// community quota (`From::Granted`), a live recording whose take 0 already captured complete
+/// draft lines (`has_draft_lines && !has_incomplete_draft`) settles directly onto `take 0` without
+/// automatic whole-recording upload; imported audio (`!has_draft_lines`), drafts with gap or
+/// incomplete lines (`has_incomplete_draft`), own keys (`From::Own`), and manual `Refine` run
+/// whole-recording write.
 pub fn owed_for(
     draft: bool,
     audio: bool,
@@ -82,12 +84,13 @@ pub fn owed_for(
     soniox: From,
     zu_svc_city: bool,
     has_draft_lines: bool,
+    has_incomplete_draft: bool,
 ) -> Owed {
     if !draft || !audio || moved {
         Owed::No
     } else if soniox == From::Nowhere {
         Owed::Waits("keys.none")
-    } else if soniox == From::Granted && zu_svc_city && has_draft_lines {
+    } else if soniox == From::Granted && zu_svc_city && has_draft_lines && !has_incomplete_draft {
         Owed::No
     } else {
         Owed::Yes
@@ -465,28 +468,49 @@ pub fn status(code: u16) -> Result<(), End> {
 }
 
 /// What follows digits and scales them, in any language. A month is no number: other
-/// languages name it.
+/// languages name it. Optional language code scopes ambiguous words such as Turkish `bin`.
 #[rustfmt::skip]
-const UNITS: &[(&str, f64)] = &[
-    ("k", 1e3), ("thousand", 1e3), ("million", 1e6), ("millions", 1e6), ("billion", 1e9),
-    ("billions", 1e9), ("tausend", 1e3), ("mio", 1e6), ("millionen", 1e6), ("mrd", 1e9),
-    ("milliarde", 1e9), ("milliarden", 1e9), ("mille", 1e3), ("milliard", 1e9),
-    ("milliards", 1e9), ("mil", 1e3), ("millón", 1e6), ("millones", 1e6), ("milhão", 1e6),
-    ("milhões", 1e6), ("bilhão", 1e9), ("bilhões", 1e9), ("mila", 1e3), ("milioni", 1e6),
-    ("miliardi", 1e9), ("bin", 1e3), ("milyon", 1e6), ("milyar", 1e9), ("ribu", 1e3),
-    ("juta", 1e6), ("miliar", 1e9), ("nghìn", 1e3), ("ngàn", 1e3), ("triệu", 1e6), ("tỷ", 1e9),
-    ("тыс", 1e3), ("тысяч", 1e3), ("млн", 1e6), ("миллион", 1e6), ("миллионов", 1e6),
-    ("млрд", 1e9), ("ألف", 1e3), ("آلاف", 1e3), ("مليون", 1e6), ("ملايين", 1e6), ("مليار", 1e9),
-    ("हज़ार", 1e3), ("हजार", 1e3), ("लाख", 1e5), ("करोड़", 1e7),
-    ("千", 1e3), ("万", 1e4), ("亿", 1e8), ("億", 1e8), ("천", 1e3), ("만", 1e4), ("억", 1e8),
-    ("พัน", 1e3), ("หมื่น", 1e4), ("แสน", 1e5), ("ล้าน", 1e6), ("月", f64::NAN), ("월", f64::NAN),
+const UNITS: &[(&str, f64, Option<&str>)] = &[
+    ("k", 1e3, None), ("thousand", 1e3, None), ("million", 1e6, None), ("millions", 1e6, None),
+    ("billion", 1e9, None), ("billions", 1e9, None), ("tausend", 1e3, None), ("mio", 1e6, None),
+    ("millionen", 1e6, None), ("mrd", 1e9, None), ("milliarde", 1e9, None),
+    ("milliarden", 1e9, None), ("mille", 1e3, None), ("milliard", 1e9, None),
+    ("milliards", 1e9, None), ("mil", 1e3, None), ("millón", 1e6, None), ("millones", 1e6, None),
+    ("milhão", 1e6, None), ("milhões", 1e6, None), ("bilhão", 1e9, None), ("bilhões", 1e9, None),
+    ("mila", 1e3, None), ("milioni", 1e6, None), ("miliardi", 1e9, None),
+    ("bin", 1e3, Some("tr")), ("milyon", 1e6, None), ("milyar", 1e9, None), ("ribu", 1e3, None),
+    ("juta", 1e6, None), ("miliar", 1e9, None), ("nghìn", 1e3, None), ("ngàn", 1e3, None),
+    ("triệu", 1e6, None), ("tỷ lệ", 1.0, None), ("tỷ", 1e9, None), ("тыс", 1e3, None),
+    ("тысяч", 1e3, None), ("млн", 1e6, None), ("миллион", 1e6, None), ("миллионов", 1e6, None),
+    ("млрд", 1e9, None), ("ألف", 1e3, None), ("آلاف", 1e3, None), ("مليون", 1e6, None),
+    ("ملايين", 1e6, None), ("مليار", 1e9, None), ("हज़ार", 1e3, None), ("हजार", 1e3, None),
+    ("लाख", 1e5, None), ("करोड़", 1e7, None), ("千", 1e3, None), ("万", 1e4, None),
+    ("亿", 1e8, None), ("億", 1e8, None), ("천", 1e3, None), ("만", 1e4, None), ("억", 1e8, None),
+    ("พัน", 1e3, None), ("หมื่น", 1e4, None), ("แสน", 1e5, None), ("ล้าน", 1e6, None),
+    ("月", f64::NAN, None), ("월", f64::NAN, None),
 ];
 const HAN: &str = "〇一二三四五六七八九十百千万亿零两";
 const SEPARATORS: [char; 4] = [',', '.', '\u{a0}', '\u{202f}'];
 
+/// Whether a scale unit is written in an unspaced script where words follow digits without spaces.
+fn is_unspaced_unit(unit: &str) -> bool {
+    matches!(
+        lang::script(unit.chars()),
+        Some(Script::Han | Script::Kana | Script::Hangul | Script::Thai)
+    )
+}
+
 /// The numbers written in `text`, by value: `5,000`, `5k` and, when `han`, `五千` are one
 /// number. Chinese numerals are read only where a number is expected: 一起 is not one.
 pub fn numbers(text: &str, han: bool) -> Vec<f64> {
+    numbers_in(text, han, "")
+}
+
+/// Language-aware variant of [`numbers`]: scopes ambiguous scale words (such as Turkish `bin` and
+/// Vietnamese `tỷ lệ`) to their language tag while enforcing Unicode word boundaries for every
+/// alphabetic script.
+pub fn numbers_in(text: &str, han: bool, lang: &str) -> Vec<f64> {
+    let primary = lang.split(['-', '_']).next().unwrap_or(lang);
     let text = text.to_lowercase();
     let (mut found, mut rest) = (Vec::new(), text.as_str());
     while let Some(at) = rest.find(|c: char| c.is_ascii_digit() || han && HAN.contains(c)) {
@@ -497,13 +521,18 @@ pub fn numbers(text: &str, han: bool) -> Vec<f64> {
         };
         let (run, mut after) = rest.split_at(rest.find(|c| !part(c)).unwrap_or(rest.len()));
         let mut value = if digits { decimal(run) } else { han_value(run) };
-        // Scale words multiply: `5千万` is fifty million. One in letters is a whole word:
-        // `5 km` is not five thousand of anything.
-        let scale = |word: &str, unit: &str| {
+        let scale = |word: &str, unit: &str, only: Option<&str>| {
+            if only.is_some_and(|code| !primary.eq_ignore_ascii_case(code)) {
+                return false;
+            }
             let tail = word.trim_start().strip_prefix(unit);
-            tail.is_some_and(|tail| !unit.is_ascii() || !tail.starts_with(char::is_alphabetic))
+            tail.is_some_and(|tail| {
+                is_unspaced_unit(unit) || !tail.chars().next().is_some_and(char::is_alphabetic)
+            })
         };
-        while let Some((unit, by)) = UNITS.iter().find(|(unit, _)| scale(after, unit)) {
+        while let Some((unit, by, _)) =
+            UNITS.iter().find(|&&(unit, _, only)| scale(after, unit, only))
+        {
             (value, after) = (value * by, &after.trim_start()[unit.len()..]);
         }
         found.extend(value.is_finite().then_some(value));
@@ -559,15 +588,69 @@ pub struct Draft<'a> {
 /// What a translation must pass to be kept. Better none than a wrong one.
 pub type Guard = fn(&Draft) -> bool;
 
-pub const GUARDS: [(&str, Guard); 5] = [
-    // Most of what its letters carry is in the language's own script: else it is another.
-    ("script", |d| {
-        let own = profile(d.into).scripts;
+/// Lowercased contiguous Latin-script words appearing in `text`.
+fn latin_words(text: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if lang::script([c]) == Some(Script::Latin) {
+            cur.extend(c.to_lowercase());
+        } else if !cur.is_empty() {
+            words.insert(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.insert(cur);
+    }
+    words
+}
+
+/// Checks that a translation is written primarily in its target language's script, exempting
+/// Latin product names and acronyms copied from the source sentence while still rejecting
+/// untranslated Latin prose.
+fn script_ok(d: &Draft) -> bool {
+    let own = profile(d.into).scripts;
+    if own.contains(&Script::Latin) {
         let letters = d.text.chars().filter_map(|c| Some((lang::script([c])?, weight(c))));
         let (mine, all) = letters
             .fold((0, 0), |(mine, all), (s, w)| (mine + w * own.contains(&s) as usize, all + w));
-        mine * 2 >= all
-    }),
+        return mine * 2 >= all;
+    }
+    let source_latin = latin_words(&d.line.text);
+    let (mut mine, mut all, mut raw_all) = (0usize, 0usize, 0usize);
+    let mut latin_run = String::new();
+    let flush_latin = |run: &mut String, all: &mut usize, raw_all: &mut usize| {
+        if run.is_empty() {
+            return;
+        }
+        let len = run.chars().count();
+        *raw_all += len;
+        if !source_latin.contains(run.as_str()) {
+            *all += len;
+        }
+        run.clear();
+    };
+    for c in d.text.chars() {
+        match lang::script([c]) {
+            Some(Script::Latin) => latin_run.extend(c.to_lowercase()),
+            Some(s) => {
+                flush_latin(&mut latin_run, &mut all, &mut raw_all);
+                let w = weight(c);
+                raw_all += w;
+                all += w;
+                if own.contains(&s) {
+                    mine += w;
+                }
+            }
+            None => flush_latin(&mut latin_run, &mut all, &mut raw_all),
+        }
+    }
+    flush_latin(&mut latin_run, &mut all, &mut raw_all);
+    raw_all == 0 || (mine > 0 && mine * 2 >= all)
+}
+
+pub const GUARDS: [(&str, Guard); 5] = [
+    ("script", script_ok),
     // A glossary term said in the line is written the glossary's way.
     ("glossary", |d| {
         let (said, wrote) = (profile(&d.line.language), profile(d.into));
@@ -580,9 +663,9 @@ pub const GUARDS: [(&str, Guard); 5] = [
     }),
     // Every number said is in it with the same value, however either of them writes it.
     ("facts", |d| {
-        let found = numbers(d.text, true);
-        let said = d.facts.iter().flat_map(|fact| numbers(fact, true));
-        let mut said = said.chain(numbers(&d.line.text, false));
+        let found = numbers_in(d.text, true, d.into);
+        let said = d.facts.iter().flat_map(|fact| numbers_in(fact, true, &d.line.language));
+        let mut said = said.chain(numbers_in(&d.line.text, false, &d.line.language));
         said.all(|n| found.iter().any(|f| (f - n).abs() <= n.abs() * 1e-9))
     }),
     // Not empty, and not wildly longer or shorter than what it translates.
@@ -826,19 +909,21 @@ impl<'a, K: Keys> Port<'a, K> {
         let before = said[first.saturating_sub(CONTEXT)..first].iter().map(|said| &said.line);
         let before: Vec<&Line> = before.collect();
         let batch: Vec<(usize, &Line)> = ids.iter().map(|&i| (i, &said[i].line)).collect();
-        let mut got = Err(OFFLINE);
+        let mut got: Option<Result<(&str, Vec<Answer>), End>> = None;
         for model in MODELS {
             let body = request(model, plan, &before, &batch);
             let reply = self.ask(self.to(Method::POST, "chat/completions").json(&body)).await;
-            got = match reply.and_then(|reply| answers(&reply)) {
-                Ok(answers) => Ok((model.id, answers)),
-                Err(_) if got == Err(OFF_FORM) => got,
-                Err(end) => Err(end),
-            };
-            if got.is_ok() {
+            got = Some(match (got, reply.and_then(|reply| answers(&reply))) {
+                (_, Ok(answers)) => Ok((model.id, answers)),
+                (Some(Err(prev)), Err(_)) if prev == OFF_FORM => Err(prev),
+                (Some(Err(prev @ End::Retry(_))), Err(End::Fatal(_))) => Err(prev),
+                (_, Err(end)) => Err(end),
+            });
+            if matches!(got, Some(Ok(_))) {
                 break;
             }
         }
+        let got = got.unwrap_or(Err(OFFLINE));
         let (by, answers) = if got == Err(OFF_FORM) { ("", Vec::new()) } else { got? };
         let answer = |i: usize| answers.iter().find(|answer| answer.id == i);
         Ok(ids.iter().copied().filter(|&i| !judge(&mut said[i], answer(i), by, plan)).collect())

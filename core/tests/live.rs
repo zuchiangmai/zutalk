@@ -16,8 +16,8 @@ use tokio_tungstenite::{WebSocketStream, accept_async, client_async, connect_asy
 use zutalk_core::capture::clock::{BLOCK, Block};
 use zutalk_core::id::keys::{Keys, Lease, Secret, Service};
 use zutalk_core::live::lane::{
-    Event, Gauges, Link, Mode, Reply, Setup, Stream, captions, config, failure, hand_over,
-    overlong, plan, quiet, reply, run,
+    Event, Gauges, Link, Mode, Reply, Setup, Stream, captions, captions_for, config, failure,
+    hand_over, overlong, plan, plan_for, quiet, reply, run,
 };
 use zutalk_core::live::lines::{Line, Token};
 use zutalk_core::live::wire::{Dial, Wire, dial};
@@ -81,6 +81,20 @@ fn a_recording_has_captions_or_one_reason_why_not() {
         assert_eq!(captions(file, shown, key), expected, "file={file} shown={shown:?} key={key}");
     }
     assert_eq!(captions(false, &en, true), Ok(plan(&en)));
+}
+
+#[test]
+fn single_shown_language_translates_unless_spoken_matches_it_alone() {
+    let zh = strings(&["zh"]);
+    assert_eq!(plan_for(&zh, &zh), [Stream::Transcribe]);
+    assert_eq!(plan_for(&[], &zh), [Stream::OneWay("zh".into())]);
+    assert_eq!(plan_for(&strings(&["en"]), &zh), [Stream::OneWay("zh".into())]);
+    assert_eq!(plan_for(&strings(&["zh", "en"]), &zh), [Stream::OneWay("zh".into())]);
+    assert_eq!(captions_for(false, &[], &zh, true), Ok(vec![Stream::OneWay("zh".into())]));
+    assert_eq!(captions_for(false, &zh, &zh, true), Ok(vec![Stream::Transcribe]));
+    assert_eq!(captions_for(false, &[], &zh, false), Err("captions.no_key"));
+    assert_eq!(captions_for(false, &[], &[], true), Err("captions.off"));
+    assert_eq!(captions_for(true, &[], &zh, true), Err("file"));
 }
 
 // ---- 2. the first message ----

@@ -84,14 +84,23 @@ pub fn plan(shown: &[String]) -> Vec<Stream> {
     }
 }
 
-/// The streams a recording opens for its captions, or the one reason it has none: the first
-/// row that holds. Known before the recording starts, so a recording without captions opens
-/// no connection and fails at nothing.
-pub fn captions(file: bool, shown: &[String], key: bool) -> Result<Vec<Stream>, &'static str> {
+/// Plans stream topology from both `spoken` expectations and `shown` display columns: a single
+/// column uses `Transcribe` only when `spoken` equals `[target]` alone, and uses `OneWay(target)`
+/// whenever `spoken` is empty ("Auto-detect") or includes other languages so foreign speech
+/// translates into `target` while native `target` speech is transcribed directly.
+pub fn plan_for(spoken: &[String], shown: &[String]) -> Vec<Stream> {
+    let shown = &shown[..shown.len().min(MAX_COLUMNS)];
+    match shown {
+        [target] if spoken.len() == 1 && spoken[0] == *target => vec![Stream::Transcribe],
+        [target] => vec![Stream::OneWay(target.clone())],
+        _ => plan(shown),
+    }
+}
+
+fn open_captions(file: bool, streams: Vec<Stream>, key: bool) -> Result<Vec<Stream>, &'static str> {
     if file {
         return Err("file");
     }
-    let streams = plan(shown);
     if streams.is_empty() {
         return Err("captions.off");
     }
@@ -99,6 +108,23 @@ pub fn captions(file: bool, shown: &[String], key: bool) -> Result<Vec<Stream>, 
         return Err("captions.no_key");
     }
     Ok(streams)
+}
+
+/// The streams a recording opens for its captions, or the one reason it has none: the first
+/// row that holds. Known before the recording starts, so a recording without captions opens
+/// no connection and fails at nothing.
+pub fn captions(file: bool, shown: &[String], key: bool) -> Result<Vec<Stream>, &'static str> {
+    open_captions(file, plan(shown), key)
+}
+
+/// Like [`captions`], using [`plan_for`] so a single displayed column translates foreign speech.
+pub fn captions_for(
+    file: bool,
+    spoken: &[String],
+    shown: &[String],
+    key: bool,
+) -> Result<Vec<Stream>, &'static str> {
+    open_captions(file, plan_for(spoken, shown), key)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

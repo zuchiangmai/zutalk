@@ -8,7 +8,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zu::SecretKey;
 use zutalk_core::ai::write::{
     Answer, Draft, GUARDS, Journal, MODELS, Owed, Plan, WAV_QUEUE_CHUNKS, answers, ends, judge,
-    lines, numbers, owed, request, status, sweep, tokens, transcription, wav_header, write,
+    lines, numbers, numbers_in, owed, owed_for, request, status, sweep, tokens, transcription,
+    wav_header, write,
 };
 use zutalk_core::capture::clock::{BLOCK, Block};
 use zutalk_core::capture::tape::Writer;
@@ -105,6 +106,21 @@ fn a_draft_is_owed_its_transcript_waits_for_a_key_or_is_owed_nothing() {
             "draft={draft} audio={audio} moved={moved} key={key}"
         );
     }
+}
+
+#[test]
+fn owed_for_skips_auto_refine_only_for_complete_draft_on_zu_svc_city() {
+    use zutalk_core::app::proto::From::{Granted, Nowhere, Own};
+
+    assert_eq!(owed_for(true, true, false, Nowhere, true, true, false), Owed::Waits("keys.none"));
+    assert_eq!(owed_for(true, true, false, Granted, true, true, false), Owed::No);
+    assert_eq!(owed_for(true, true, false, Granted, true, false, false), Owed::Yes);
+    assert_eq!(owed_for(true, true, false, Granted, true, true, true), Owed::Yes);
+    assert_eq!(owed_for(true, true, false, Granted, false, true, false), Owed::Yes);
+    assert_eq!(owed_for(true, true, false, Own, true, true, false), Owed::Yes);
+    assert_eq!(owed_for(false, true, false, Granted, true, false, false), Owed::No);
+    assert_eq!(owed_for(true, false, false, Granted, true, false, false), Owed::No);
+    assert_eq!(owed_for(true, true, true, Granted, true, false, false), Owed::No);
 }
 
 // ---- 1. where a line ends ----
@@ -483,6 +499,22 @@ fn numbers_are_read_by_value_however_they_are_written() {
 }
 
 #[test]
+fn numbers_enforce_unicode_word_boundaries_and_language_scoping() {
+    assert_eq!(numbers("3 bin bags", false), [3.0]);
+    assert_eq!(numbers_in("3 bin bags", false, "en"), [3.0]);
+    assert_eq!(numbers_in("3 bin lira", false, "tr"), [3_000.0]);
+    assert_eq!(numbers("5 tỷ lệ", false), [5.0]);
+    assert_eq!(numbers_in("5 tỷ lệ", false, "vi"), [5.0]);
+    assert_eq!(numbers_in("5 tỷ đồng", false, "vi"), [5_000_000_000.0]);
+    assert_eq!(numbers_in("5 tỷs", false, "vi"), [5.0]);
+    assert_eq!(numbers("2 ألفاظ", false), [2.0]);
+    assert_eq!(numbers_in("2 ألفاظ", false, "ar"), [2.0]);
+    assert_eq!(numbers_in("2 ألف دولار", false, "ar"), [2_000.0]);
+    assert_eq!(numbers_in("5 миллионный", false, "ru"), [5.0]);
+    assert_eq!(numbers_in("5 миллионов", false, "ru"), [5_000_000.0]);
+}
+
+#[test]
 fn the_facts_guard_compares_values_not_digit_strings() {
     let plan = plan("", "", &["zh", "th", "en"]);
     let facts = guard("facts");
@@ -526,6 +558,10 @@ fn the_script_guard_turns_down_an_answer_in_another_language() {
     assert!(script(&draft(&said, "th", "SKU กับ MOQ ต่างกันอย่างไร", &[], &plan)));
     assert!(!script(&draft(&said, "zh", "SKUとMOQの違いは何ですか", &[], &plan)), "Japanese");
     assert!(script(&draft(&line("en", "5,000."), "zh", "5,000。", &[], &plan)), "no letters");
+    let products = line("en", "Use AWS Bedrock with Claude Opus and ZuTalk.");
+    assert!(script(&draft(&products, "zh", "使用 AWS Bedrock 和 Claude Opus。", &[], &plan)));
+    assert!(script(&draft(&products, "th", "ใช้ AWS Bedrock กับ ZuTalk", &[], &plan)));
+    assert!(!script(&draft(&products, "zh", "Use AWS Bedrock with Claude Opus.", &[], &plan)));
 }
 
 #[test]
@@ -1281,6 +1317,75 @@ async fn write_with_times_out_hung_upload_and_stalled_transcription_poll() {
         cleared.owed.is_empty() && cleared.name.is_none(),
         "remote files must be cleared on poll timeout: {cleared:?}"
     );
+}
+
+#[tokio::test]
+async fn translate_preserves_retry_when_fallback_model_returns_fatal() {
+    let rec = recording(2);
+    let soniox = MockServer::start().await;
+    let openrouter = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [],
+            "transcriptions": [],
+            "next_page_cursor": null
+        })))
+        .mount(&soniox)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "f1" })))
+        .mount(&soniox)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "t1" })))
+        .mount(&soniox)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/transcriptions/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "completed" })))
+        .mount(&soniox)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/transcriptions/t1/transcript"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tokens": [
+                { "text": "Hello", "start_ms": 0, "end_ms": 500, "speaker": "1", "language": "en" },
+                { "text": " world.", "start_ms": 500, "end_ms": 1000, "speaker": "1", "language": "en" }
+            ]
+        })))
+        .mount(&soniox)
+        .await;
+    Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(204)).mount(&soniox).await;
+
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_ref = attempts.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/v1/chat/completions"))
+        .respond_with(move |_req: &Request| {
+            let n = attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 { ResponseTemplate::new(429) } else { ResponseTemplate::new(404) }
+        })
+        .mount(&openrouter)
+        .await;
+
+    let plan = plan(&soniox.uri(), &openrouter.uri(), &["zh"]);
+    let tree = test_tree();
+    let end = write(
+        &tree,
+        &rec.shelf,
+        (&rec.tape, &TAPE_KEY),
+        &plan,
+        &Keyring::both(),
+        || NOW + 1,
+        |_, _, _| {},
+    )
+    .await;
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), MODELS.len());
+    assert_eq!(end, End::Retry("service-busy"));
 }
 
 // ---- 5. the real service ----

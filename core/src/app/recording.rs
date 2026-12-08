@@ -14,7 +14,7 @@ use crate::capture::tape;
 use crate::id::keys::{self, Chain};
 use crate::knowledge::topic::{self, TopicContext};
 use crate::live::frame::{Composer, Fit, Frame, MAX_COLUMNS, status};
-use crate::live::lane::{self, LANE_NAMES, Mode, Stream};
+use crate::live::lane::{self, LANE_NAMES, Link, Mode, Stream};
 use crate::live::lines::Line;
 use crate::record::shelf::{About, DraftGap, DraftStep, RECORDING, Said, Shelf};
 use crate::rt::keep;
@@ -25,6 +25,7 @@ use crate::rt::supervise::{End, Kept, Part, Restarts, Tree};
 use crate::rt::water::{
     Action, BUDGETS, Due, Gauge, Health, Stage, Verdict, Water, due, judge, sample, verdict_why,
 };
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +53,10 @@ pub const TAPE_QUEUE_BLOCKS: usize = 600;
 /// Live draft lines buffered for the draft writer: 256 lines covers minutes of speech before
 /// collapsing dropped lines into one gap (`P1.md` §3.7, provisional `P1.md` §4 item 3).
 pub const DRAFT_QUEUE_LINES: usize = 256;
+/// Recent primary draft lines retained in memory for merging translations from secondary lanes.
+const DRAFT_MERGE_RING_LINES: usize = 24;
+/// Unmatched secondary-lane translations buffered while waiting for the primary lane's line.
+const DRAFT_PENDING_TRANS_LINES: usize = 24;
 /// Minimum spacing between live-draft `ViewKind::Transcript` invalidations so open readers tail
 /// new speech smoothly without flooding IPC (`K6`).
 const DRAFT_INVALIDATE_MS: u64 = 1_000;
@@ -450,12 +455,109 @@ pub(crate) async fn recover_tape(
     .map_err(|_| "tape")?
 }
 
+struct RingEntry {
+    key: String,
+    said: Said,
+    origin_stream: usize,
+}
+
+struct PendingEntry {
+    stream: usize,
+    said: Said,
+}
+
 struct DraftRelay {
     tx: Option<Tx<(String, Said, i64)>>,
     gap: DraftGap,
     next_idx: usize,
     told: Option<Status>,
     last_t1: Vec<u32>,
+    links: Vec<Link>,
+    ring: VecDeque<RingEntry>,
+    pending_trans: VecDeque<PendingEntry>,
+}
+
+impl DraftRelay {
+    fn origin_stream(&self) -> usize {
+        if !matches!(self.links.first(), Some(Link::Stopped(_))) {
+            return 0;
+        }
+        self.links
+            .iter()
+            .position(|state| matches!(state, Link::Live | Link::Behind))
+            .or_else(|| self.links.iter().position(|state| !matches!(state, Link::Stopped(_))))
+            .unwrap_or(0)
+    }
+
+    fn push_ring(&mut self, entry: RingEntry) {
+        if self.ring.len() >= DRAFT_MERGE_RING_LINES {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(entry);
+    }
+
+    fn drain_pending_matches(&mut self, said: &mut Said) {
+        let mut kept = VecDeque::with_capacity(self.pending_trans.len());
+        while let Some(pending) = self.pending_trans.pop_front() {
+            if span_overlap_ms(
+                said.line.t0,
+                said.line.t1,
+                pending.said.line.t0,
+                pending.said.line.t1,
+            )
+            .is_some()
+            {
+                merge_said(said, &pending.said);
+            } else {
+                kept.push_back(pending);
+            }
+        }
+        self.pending_trans = kept;
+    }
+}
+
+fn span_overlap_ms(a0: u32, a1: u32, b0: u32, b1: u32) -> Option<u32> {
+    let start = a0.max(b0);
+    let end = a1.min(b1);
+    if end <= start {
+        return None;
+    }
+    let overlap = end - start;
+    let shorter = a1.saturating_sub(a0).min(b1.saturating_sub(b0));
+    if u64::from(overlap) * 10 >= u64::from(shorter) * 3 { Some(overlap) } else { None }
+}
+
+fn is_gap_said(said: &Said) -> bool {
+    said.line.incomplete && said.line.text == "…"
+}
+
+fn merge_said(base: &mut Said, extra: &Said) -> bool {
+    let mut changed = false;
+    for (lang, text) in &extra.line.translations {
+        if lang == &base.line.language || text.trim().is_empty() {
+            continue;
+        }
+        if base.line.translations.get(lang) != Some(text) {
+            base.line.translations.insert(lang.clone(), text.clone());
+            let source = extra.via.get(lang).cloned().unwrap_or_else(|| REALTIME.into());
+            base.via.insert(lang.clone(), source);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn best_ring_match(ring: &VecDeque<RingEntry>, line: &Line) -> Option<usize> {
+    ring.iter()
+        .enumerate()
+        .filter(|(_, entry)| !is_gap_said(&entry.said))
+        .filter_map(|(idx, entry)| {
+            let overlap =
+                span_overlap_ms(entry.said.line.t0, entry.said.line.t1, line.t0, line.t1)?;
+            Some((overlap, idx))
+        })
+        .max()
+        .map(|(_, idx)| idx)
 }
 
 struct FrameShared {
@@ -563,52 +665,134 @@ impl FramePart {
         }
     }
 
-    async fn forward_draft(&self, event: &lane::Event) {
-        let lines = drafted(event);
-        if lines.is_empty() {
+    fn offer_primary(&self, relay: &mut DraftRelay, said: Said, origin_stream: usize) {
+        let Some(draft_tx) = relay.tx.clone() else {
             return;
-        }
-        let mut relay = self.shared.relay.lock().await;
-        for said in lines {
-            let Some(draft_tx) = relay.tx.clone() else {
-                return;
-            };
-            let (t0_ms, t1_ms) = (said.line.t0, said.line.t1);
-            if let DraftStep::GapFirst(span) = relay.gap.next() {
-                let gap_said = said_line(DraftGap::gap_line(span));
-                let key = format!("{}.0.{:05}", self.shared.id, relay.next_idx);
-                if draft_tx.offer((key, gap_said, now())).is_ok() {
-                    relay.next_idx += 1;
-                    if let Some(sent) = relay.gap.gap_sent() {
-                        warn!(
-                            "draft.gap",
-                            t0_ms = sent.t0_ms,
-                            t1_ms = sent.t1_ms,
-                            lines = sent.lines,
-                        );
-                    }
-                } else {
-                    self.shared.draft_lost.add(1);
-                    if relay.gap.missed(t0_ms, t1_ms).first {
-                        self.shared.said.say("draft.behind");
-                    }
-                    continue;
-                }
-            }
+        };
+        let (t0_ms, t1_ms) = (said.line.t0, said.line.t1);
+        if let DraftStep::GapFirst(span) = relay.gap.next() {
+            let gap_said = said_line(DraftGap::gap_line(span));
             let key = format!("{}.0.{:05}", self.shared.id, relay.next_idx);
-            if draft_tx.offer((key, said, now())).is_ok() {
+            if draft_tx.offer((key, gap_said, now())).is_ok() {
                 relay.next_idx += 1;
+                if let Some(sent) = relay.gap.gap_sent() {
+                    warn!("draft.gap", t0_ms = sent.t0_ms, t1_ms = sent.t1_ms, lines = sent.lines,);
+                }
             } else {
                 self.shared.draft_lost.add(1);
                 if relay.gap.missed(t0_ms, t1_ms).first {
                     self.shared.said.say("draft.behind");
                 }
+                return;
             }
+        }
+        let key = format!("{}.0.{:05}", self.shared.id, relay.next_idx);
+        if draft_tx.offer((key.clone(), said.clone(), now())).is_ok() {
+            relay.next_idx += 1;
+            relay.push_ring(RingEntry { key, said, origin_stream });
+        } else {
+            self.shared.draft_lost.add(1);
+            if relay.gap.missed(t0_ms, t1_ms).first {
+                self.shared.said.say("draft.behind");
+            }
+        }
+    }
+
+    fn merge_or_reoffer(&self, relay: &mut DraftRelay, idx: usize, incoming: &Said) {
+        let Some(entry) = relay.ring.get_mut(idx) else {
+            return;
+        };
+        if !merge_said(&mut entry.said, incoming) {
+            return;
+        }
+        let (key, updated) = (entry.key.clone(), entry.said.clone());
+        let Some(draft_tx) = relay.tx.clone() else {
+            return;
+        };
+        if draft_tx.offer((key, updated, now())).is_err() {
+            self.shared.draft_lost.add(1);
+        }
+    }
+
+    fn flush_pending_entry(&self, relay: &mut DraftRelay, mut entry: PendingEntry) {
+        if let Some(idx) = best_ring_match(&relay.ring, &entry.said.line) {
+            self.merge_or_reoffer(relay, idx, &entry.said);
+            return;
+        }
+        relay.drain_pending_matches(&mut entry.said);
+        self.offer_primary(relay, entry.said, entry.stream);
+    }
+
+    fn drain_pending_all(&self, relay: &mut DraftRelay) {
+        while let Some(entry) = relay.pending_trans.pop_front() {
+            self.flush_pending_entry(relay, entry);
+        }
+    }
+
+    async fn forward_draft(&self, event: &lane::Event) {
+        match event {
+            lane::Event::Link { stream, state } => {
+                let mut relay = self.shared.relay.lock().await;
+                if *stream >= relay.links.len() {
+                    relay.links.resize(*stream + 1, Link::Connecting);
+                }
+                relay.links[*stream] = *state;
+                if *stream == 0 && matches!(state, Link::Stopped(_)) {
+                    self.drain_pending_all(&mut relay);
+                }
+            }
+            lane::Event::Gap { stream, t0, t1, .. } => {
+                let mut relay = self.shared.relay.lock().await;
+                if *stream != relay.origin_stream() {
+                    return;
+                }
+                let gap = said_line(Line {
+                    t0: *t0,
+                    t1: *t1,
+                    text: "…".into(),
+                    incomplete: true,
+                    ..Line::default()
+                });
+                self.offer_primary(&mut relay, gap, *stream);
+            }
+            lane::Event::Lines { stream, lines } => {
+                if lines.is_empty() {
+                    return;
+                }
+                let mut relay = self.shared.relay.lock().await;
+                let origin = relay.origin_stream();
+                for line in lines {
+                    let mut said = said_line(line.clone());
+                    if *stream == origin {
+                        if let Some(idx) = best_ring_match(&relay.ring, &said.line)
+                            && relay.ring[idx].origin_stream != *stream
+                        {
+                            self.merge_or_reoffer(&mut relay, idx, &said);
+                        } else {
+                            relay.drain_pending_matches(&mut said);
+                            self.offer_primary(&mut relay, said, *stream);
+                        }
+                    } else if !said.line.translations.is_empty() {
+                        if let Some(idx) = best_ring_match(&relay.ring, &said.line) {
+                            self.merge_or_reoffer(&mut relay, idx, &said);
+                        } else {
+                            if relay.pending_trans.len() >= DRAFT_PENDING_TRANS_LINES
+                                && let Some(oldest) = relay.pending_trans.pop_front()
+                            {
+                                self.flush_pending_entry(&mut relay, oldest);
+                            }
+                            relay.pending_trans.push_back(PendingEntry { stream: *stream, said });
+                        }
+                    }
+                }
+            }
+            lane::Event::Tail { .. } => {}
         }
     }
 
     async fn flush_and_close_draft(&self) {
         let mut relay = self.shared.relay.lock().await;
+        self.drain_pending_all(&mut relay);
         if let Some(span) = relay.gap.pending()
             && let Some(draft_tx) = relay.tx.clone()
         {
@@ -1291,6 +1475,9 @@ pub(crate) async fn run(mut start: Start) -> Done {
                         next_idx: 0,
                         told: quiet.is_empty().then_some(Status::Connecting),
                         last_t1: vec![0; lane_count],
+                        links: vec![Link::Connecting; lane_count],
+                        ring: VecDeque::with_capacity(DRAFT_MERGE_RING_LINES),
+                        pending_trans: VecDeque::with_capacity(DRAFT_PENDING_TRANS_LINES),
                     })),
                     mode: internal_mode_rx.clone(),
                     health: health_rx,
@@ -1606,18 +1793,4 @@ fn tick() -> tokio::time::Interval {
 fn said_line(line: Line) -> Said {
     let via = line.translations.keys().map(String::as_str).chain(["text"]);
     Said { via: via.map(|piece| (piece.into(), REALTIME.into())).collect(), line }
-}
-
-/// The draft's lines from the first stream, with where their words came from. A stretch the
-/// captions missed is a line of its own.
-fn drafted(event: &lane::Event) -> Vec<Said> {
-    match event {
-        lane::Event::Lines { stream: 0, lines } => lines.iter().cloned().map(said_line).collect(),
-        &lane::Event::Gap { stream: 0, t0, t1, .. } => {
-            vec![said_line(Line {
-                t0, t1, text: "…".into(), incomplete: true, ..Line::default()
-            })]
-        }
-        _ => Vec::new(),
-    }
 }

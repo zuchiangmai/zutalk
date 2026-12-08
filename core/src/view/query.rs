@@ -22,7 +22,7 @@ use crate::view::index::{
 use crate::view::transcript::{self, TRANSCRIPT_CHUNK_LINES, TranscriptChunk, slice_chunk};
 use rusqlite::InterruptHandle;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,6 +38,8 @@ pub const QUERY_BUDGET_MS: u64 = 100;
 pub const QUERY_CONCURRENT_MAX_JOBS: usize = 8;
 /// Maximum coalesced invalidation events kept in `Outlet.invalidated` (`P2.md` §3.6.2).
 pub const KEEP_INVALIDATIONS_EVENTS: usize = 64;
+/// Maximum unconsumed body spans kept while tailing `lines.jsonl` for live take 0.
+const LIVE_DRAFT_PENDING_BODIES_MAX_LINES: usize = 64;
 
 /// Which view family a change invalidated (`P2.md` §3.6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
@@ -152,7 +154,7 @@ pub enum QuerySlot {
     Search,
     Library,
     Recording,
-    Transcript,
+    Transcript(Option<u32>, u32),
     Knowledge,
     Other,
 }
@@ -233,7 +235,7 @@ impl Query {
             | Query::LibraryRecent { .. } => QuerySlot::Library,
             Query::Search { .. } => QuerySlot::Search,
             Query::Recording { .. } => QuerySlot::Recording,
-            Query::Transcript { .. } => QuerySlot::Transcript,
+            Query::Transcript { take, chunk, .. } => QuerySlot::Transcript(*take, *chunk),
             Query::Topic { .. } => QuerySlot::Knowledge,
             Query::Glossary | Query::Topics | Query::Calendar | Query::Outbound => QuerySlot::Other,
         }
@@ -276,12 +278,20 @@ struct ActiveSlot {
 /// handle has been registered.
 pub type QueryHook = Arc<dyn Fn(&'static str, &CancellationToken) + Send + Sync>;
 
+#[derive(Clone, Copy)]
+struct DraftSpan {
+    offset: u64,
+    len: u32,
+}
+
 #[derive(Default)]
 struct LiveDraftCache {
     id: String,
-    scanned_bytes: usize,
-    pending_bodies: BTreeMap<zu::Cid, zu::Value>,
-    by_seq: BTreeMap<u32, (String, Said)>,
+    scanned_bytes: u64,
+    pending_order: VecDeque<zu::Cid>,
+    pending_bodies: BTreeMap<zu::Cid, DraftSpan>,
+    by_seq: BTreeMap<u32, DraftSpan>,
+    custom_keys: BTreeMap<u32, String>,
 }
 
 #[derive(Clone)]
@@ -854,7 +864,7 @@ fn execute_blocking(
 }
 
 /// Incrementally tails newly appended lines from `<id>/lines.jsonl` into `cache_mutex` (`O(Δ)` per
-/// poll) and slices the requested `chunk` without re-parsing earlier hours of the live draft.
+/// poll), storing only compact file byte spans and decoding just the `<= 64` lines of `chunk`.
 fn read_live_draft_chunk(
     shelf: &Shelf,
     cache_mutex: &Mutex<LiveDraftCache>,
@@ -869,66 +879,133 @@ fn read_live_draft_chunk(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(slice_chunk(id, 0, &[], chunk)),
         Err(_) => return Err("shelf"),
     };
-    let len = file.metadata().map_err(|_| "shelf")?.len() as usize;
+    let len = file.metadata().map_err(|_| "shelf")?.len();
 
-    let mut cache = cache_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.id != id || len < cache.scanned_bytes {
-        *cache = LiveDraftCache { id: id.to_owned(), ..LiveDraftCache::default() };
-    }
-    if len > cache.scanned_bytes {
-        file.seek(SeekFrom::Start(cache.scanned_bytes as u64)).map_err(|_| "shelf")?;
-        let mut tail = vec![0u8; len - cache.scanned_bytes];
-        let n = file.read(&mut tail).map_err(|_| "shelf")?;
-        tail.truncate(n);
-        for raw_line in tail.split_inclusive(|&b| b == b'\n') {
-            let Some(json_bytes) = raw_line.strip_suffix(b"\n") else {
-                break;
-            };
-            let Ok(json_str) = std::str::from_utf8(json_bytes) else {
-                break;
-            };
-            let Ok(val) = zu::Value::from_json(json_str) else {
-                break;
-            };
-            let is_header = matches!(
-                &val,
-                zu::Value::Map(m) if m.get("$type") == Some(&zu::Value::Str("record".into()))
-            );
-            if is_header {
-                let Ok(rec) = zu::Record::try_from(val) else {
+    let (total_lines, total_chunks, selected) = {
+        let mut cache = cache_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.id != id || len < cache.scanned_bytes {
+            *cache = LiveDraftCache { id: id.to_owned(), ..LiveDraftCache::default() };
+        }
+        if len > cache.scanned_bytes {
+            file.seek(SeekFrom::Start(cache.scanned_bytes)).map_err(|_| "shelf")?;
+            let delta = usize::try_from(len - cache.scanned_bytes).map_err(|_| "shelf")?;
+            let mut tail = vec![0u8; delta];
+            let n = file.read(&mut tail).map_err(|_| "shelf")?;
+            tail.truncate(n);
+            for raw_line in tail.split_inclusive(|&b| b == b'\n') {
+                let line_offset = cache.scanned_bytes;
+                let Some(json_bytes) = raw_line.strip_suffix(b"\n") else {
                     break;
                 };
-                if rec.path.ty == crate::record::shelf::LINE
-                    && let Some((0, seq)) = takes::parse_key(id, &rec.path.key)
-                {
-                    match rec.body {
-                        Some(body_cid) => {
-                            if let Some(body_val) = cache.pending_bodies.remove(&body_cid)
-                                && let Ok(body_json) = body_val.to_json()
-                                && let Ok(said) = serde_json::from_str::<Said>(&body_json)
-                            {
-                                cache.by_seq.insert(seq, (rec.path.key, said));
+                let Ok(json_str) = std::str::from_utf8(json_bytes) else {
+                    break;
+                };
+                let Ok(val) = zu::Value::from_json(json_str) else {
+                    break;
+                };
+                let is_header = matches!(
+                    &val,
+                    zu::Value::Map(m) if m.get("$type") == Some(&zu::Value::Str("record".into()))
+                );
+                if is_header {
+                    let Ok(rec) = zu::Record::try_from(val) else {
+                        break;
+                    };
+                    if rec.path.ty == crate::record::shelf::LINE
+                        && let Some((0, seq)) = takes::parse_key(id, &rec.path.key)
+                    {
+                        match rec.body {
+                            Some(body_cid) => {
+                                if let Some(span) = cache.pending_bodies.remove(&body_cid) {
+                                    if cache.pending_order.back() == Some(&body_cid) {
+                                        cache.pending_order.pop_back();
+                                    }
+                                    cache.by_seq.insert(seq, span);
+                                    if rec.path.key == format!("{id}.0.{seq:05}") {
+                                        cache.custom_keys.remove(&seq);
+                                    } else {
+                                        cache.custom_keys.insert(seq, rec.path.key);
+                                    }
+                                }
+                            }
+                            None => {
+                                cache.by_seq.remove(&seq);
+                                cache.custom_keys.remove(&seq);
                             }
                         }
-                        None => {
-                            cache.by_seq.remove(&seq);
+                    }
+                } else if matches!(val, zu::Value::Map(_)) {
+                    let cid = zu::Cid::of(zu::Codec::Drisl, &val.encode());
+                    if let Ok(json_len) = u32::try_from(json_bytes.len()) {
+                        let span = DraftSpan { offset: line_offset, len: json_len };
+                        if cache.pending_bodies.insert(cid, span).is_none() {
+                            cache.pending_order.push_back(cid);
+                            while cache.pending_order.len() > LIVE_DRAFT_PENDING_BODIES_MAX_LINES {
+                                if let Some(oldest) = cache.pending_order.pop_front() {
+                                    cache.pending_bodies.remove(&oldest);
+                                }
+                            }
                         }
                     }
+                } else {
+                    break;
                 }
-            } else if matches!(val, zu::Value::Map(_)) {
-                let cid = zu::Cid::of(zu::Codec::Drisl, &val.encode());
-                cache.pending_bodies.insert(cid, val);
-            } else {
-                break;
+                cache.scanned_bytes += raw_line.len() as u64;
             }
-            cache.scanned_bytes += raw_line.len();
+        }
+
+        let total_lines = cache.by_seq.len() as u32;
+        let total_chunks = transcript::total_chunks(total_lines);
+        let start = (chunk as usize).saturating_mul(TRANSCRIPT_CHUNK_LINES);
+        let contiguous = cache
+            .by_seq
+            .last_key_value()
+            .is_none_or(|(&last_seq, _)| last_seq as usize + 1 == cache.by_seq.len());
+        let selected: Vec<(String, DraftSpan)> = if start >= cache.by_seq.len() {
+            Vec::new()
+        } else if contiguous {
+            let start_seq = start as u32;
+            let end_seq = start_seq.saturating_add(TRANSCRIPT_CHUNK_LINES as u32);
+            cache
+                .by_seq
+                .range(start_seq..end_seq)
+                .map(|(&seq, &span)| {
+                    let key = cache
+                        .custom_keys
+                        .get(&seq)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{id}.0.{seq:05}"));
+                    (key, span)
+                })
+                .collect()
+        } else {
+            cache
+                .by_seq
+                .iter()
+                .skip(start)
+                .take(TRANSCRIPT_CHUNK_LINES)
+                .map(|(&seq, &span)| {
+                    let key = cache
+                        .custom_keys
+                        .get(&seq)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{id}.0.{seq:05}"));
+                    (key, span)
+                })
+                .collect()
+        };
+        (total_lines, total_chunks, selected)
+    };
+
+    let mut lines = Vec::with_capacity(selected.len());
+    let mut buf = Vec::new();
+    for (key, span) in selected {
+        file.seek(SeekFrom::Start(span.offset)).map_err(|_| "shelf")?;
+        buf.resize(span.len as usize, 0);
+        file.read_exact(&mut buf).map_err(|_| "shelf")?;
+        if let Ok(said) = serde_json::from_slice::<Said>(&buf) {
+            lines.push((key, said));
         }
     }
-
-    let total_lines = cache.by_seq.len() as u32;
-    let total_chunks = transcript::total_chunks(total_lines);
-    let start = (chunk as usize).saturating_mul(TRANSCRIPT_CHUNK_LINES);
-    let lines: Vec<(String, Said)> =
-        cache.by_seq.values().skip(start).take(TRANSCRIPT_CHUNK_LINES).cloned().collect();
     Ok(TranscriptChunk { id: id.to_owned(), take: 0, chunk, total_lines, total_chunks, lines })
 }

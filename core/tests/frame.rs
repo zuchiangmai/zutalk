@@ -388,3 +388,45 @@ fn no_more_than_four_columns() {
     let langs: Vec<&str> = frame.columns.iter().map(|col| col.language.as_str()).collect();
     assert_eq!(langs, ["en", "zh", "th", "ja"]);
 }
+
+#[test]
+fn und_and_third_language_lines_without_translations_show_on_primary_column() {
+    let shown = strings(&["en", "zh"]);
+    let mut c = Composer::new(&shown, plan(&shown));
+
+    c.take(Event::Tail { stream: 0, tail: vec![line("ja", "こんにちは", 400, &[])] });
+    let (frame, _) = c.frame().expect("third-language untranslated tail frame");
+    assert_eq!(frame.columns[0].tail.as_ref().map(|t| t.text.as_str()), Some("こんにちは"));
+    assert!(frame.columns[1].tail.is_none());
+
+    c.take(Event::Tail {
+        stream: 0,
+        tail: vec![line("ja", "こんにちは", 400, &[("en", "Hello"), ("zh", "你好")])],
+    });
+    let (frame, _) = c.frame().expect("third-language translated tail frame");
+    assert_eq!(frame.columns[0].tail.as_ref().map(|t| t.text.as_str()), Some("Hello"));
+    assert_eq!(frame.columns[1].tail.as_ref().map(|t| t.text.as_str()), Some("你好"));
+
+    c.take(Event::Lines {
+        stream: 0,
+        lines: vec![line("und", "123", 800, &[]), line("ja", "すみません", 1_200, &[])],
+    });
+    c.take(Event::Tail { stream: 0, tail: Vec::new() });
+    let (frame, _) = c.frame().expect("und and third-language finished frame");
+    let col0_texts: Vec<&str> = frame.columns[0].lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(col0_texts, ["123", "すみません"]);
+    assert!(frame.columns[1].lines.is_empty());
+
+    let single = strings(&["zh"]);
+    let mut one_way = Composer::new(&single, vec![Stream::OneWay("zh".into())]);
+    one_way.take(Event::Tail { stream: 0, tail: vec![line("en", "Wait", 300, &[])] });
+    let (frame, _) = one_way.frame().expect("one-way foreign tail before translation");
+    assert_eq!(frame.columns[0].tail.as_ref().map(|t| t.text.as_str()), Some("Wait"));
+    one_way
+        .take(Event::Lines {
+            stream: 0, lines: vec![line("en", "Wait", 300, &[("zh", "等等")])]
+        });
+    one_way.take(Event::Tail { stream: 0, tail: Vec::new() });
+    let (frame, _) = one_way.frame().expect("one-way translated finished frame");
+    assert_eq!(frame.columns[0].lines[0].text, "等等");
+}

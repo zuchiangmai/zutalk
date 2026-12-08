@@ -3462,3 +3462,200 @@ async fn fatal_microphone_permission_denial_ends_recording_out_loud_and_keeps_no
     app.session(|s| s.is_none()).await;
     app.until(|s| !s.captions).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_language_draft_merges_secondary_translations_and_fails_over_on_lane_zero_stop() {
+    let _store = STORE.lock().await;
+    store(true);
+    keys::set("soniox", Some(b"sk-own-test-key")).expect("the key is kept");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ws port");
+    let realtime = format!("ws://{}", listener.local_addr().expect("ws addr"));
+
+    let stream0_go = Arc::new(tokio::sync::Notify::new());
+    let stream2_go = Arc::new(tokio::sync::Notify::new());
+    let stream0_kill = Arc::new(tokio::sync::Notify::new());
+    let s0_go = stream0_go.clone();
+    let s2_go = stream2_go.clone();
+    let s0_kill = stream0_kill.clone();
+    let stream1_emitted = Arc::new(tokio::sync::Notify::new());
+    let s1_emitted = stream1_emitted.clone();
+    let stream0_emitted = Arc::new(tokio::sync::Notify::new());
+    let s0_emitted = stream0_emitted.clone();
+
+    let ws_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let s0_go = s0_go.clone();
+            let s2_go = s2_go.clone();
+            let s0_kill = s0_kill.clone();
+            let s1_emitted = s1_emitted.clone();
+            let s0_emitted = s0_emitted.clone();
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.expect("ws handshake");
+                let Some(Ok(Message::Text(cfg))) = ws.next().await else { return };
+                async fn wait_frames(
+                    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+                    seen: &mut usize,
+                    need: usize,
+                ) -> bool {
+                    while *seen < need {
+                        match ws.next().await {
+                            Some(Ok(Message::Binary(_))) => *seen += 1,
+                            Some(Ok(_)) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                let mut binary_seen = 0usize;
+                if cfg.contains("\"target_language\":\"zh\"") {
+                    if !wait_frames(&mut ws, &mut binary_seen, 3).await {
+                        return;
+                    }
+                    let msg1 = json!({
+                        "tokens": [
+                            {"text": "Hello", "start_ms": 40, "end_ms": 240, "is_final": true, "language": "en", "speaker": "1"},
+                            {"text": "你好", "is_final": true, "language": "zh", "source_language": "en", "speaker": "1", "translation_status": "translation"},
+                            {"text": "<end>", "is_final": true}
+                        ],
+                        "total_audio_proc_ms": 240
+                    });
+                    let _ = ws.send(Message::text(msg1.to_string())).await;
+                    s1_emitted.notify_one();
+                    s0_kill.notified().await;
+                    if !wait_frames(&mut ws, &mut binary_seen, 6).await {
+                        return;
+                    }
+                    let msg2 = json!({
+                        "tokens": [
+                            {"text": "Next", "start_ms": 340, "end_ms": 540, "is_final": true, "language": "en", "speaker": "1"},
+                            {"text": "下一句", "is_final": true, "language": "zh", "source_language": "en", "speaker": "1", "translation_status": "translation"},
+                            {"text": "<end>", "is_final": true}
+                        ],
+                        "total_audio_proc_ms": 540
+                    });
+                    let _ = ws.send(Message::text(msg2.to_string())).await;
+                } else if cfg.contains("\"target_language\":\"en\"") {
+                    if !wait_frames(&mut ws, &mut binary_seen, 3).await {
+                        return;
+                    }
+                    s0_go.notified().await;
+                    let msg1 = json!({
+                        "tokens": [
+                            {"text": "Hello", "start_ms": 50, "end_ms": 230, "is_final": true, "language": "en", "speaker": "1"},
+                            {"text": "<end>", "is_final": true}
+                        ],
+                        "total_audio_proc_ms": 240
+                    });
+                    let _ = ws.send(Message::text(msg1.to_string())).await;
+                    s0_emitted.notify_one();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let err = json!({"error_code": 400, "error_type": "invalid_request"});
+                    let _ = ws.send(Message::text(err.to_string())).await;
+                    return;
+                } else {
+                    if !wait_frames(&mut ws, &mut binary_seen, 3).await {
+                        return;
+                    }
+                    s2_go.notified().await;
+                    let msg1 = json!({
+                        "tokens": [
+                            {"text": "Hello", "start_ms": 40, "end_ms": 240, "is_final": true, "language": "en", "speaker": "1"},
+                            {"text": "สวัสดี", "is_final": true, "language": "th", "source_language": "en", "speaker": "1", "translation_status": "translation"},
+                            {"text": "<end>", "is_final": true}
+                        ],
+                        "total_audio_proc_ms": 240
+                    });
+                    let _ = ws.send(Message::text(msg1.to_string())).await;
+                    if !wait_frames(&mut ws, &mut binary_seen, 6).await {
+                        return;
+                    }
+                    let msg2 = json!({
+                        "tokens": [
+                            {"text": "Next", "start_ms": 350, "end_ms": 530, "is_final": true, "language": "en", "speaker": "1"},
+                            {"text": "ถัดไป", "is_final": true, "language": "th", "source_language": "en", "speaker": "1", "translation_status": "translation"},
+                            {"text": "<end>", "is_final": true}
+                        ],
+                        "total_audio_proc_ms": 540
+                    });
+                    let _ = ws.send(Message::text(msg2.to_string())).await;
+                }
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(&msg, Message::Text(t) if t.is_empty()) {
+                        let _ = ws
+                            .send(Message::text(
+                                json!({"tokens": [], "finished": true}).to_string(),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = hub::config(dir.path());
+    cfg.realtime = realtime;
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.is_some()).await;
+    app.send(Command::Setup {
+        setup: Setup {
+            spoken: vec!["en".into(), "zh".into(), "th".into()],
+            shown: vec!["en".into(), "zh".into(), "th".into()],
+            ..Setup::default()
+        },
+    });
+    app.until(|s| s.setup.shown == vec!["en", "zh", "th"]).await;
+
+    app.send(Command::Start);
+    let rec_id = app.session(|s| s.is_some()).await.expect("session").id;
+
+    stream1_emitted.notified().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    stream0_go.notify_one();
+    stream0_emitted.notified().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    stream2_go.notify_one();
+
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !app
+        .seen
+        .of("lane.link")
+        .iter()
+        .any(|l| l.u64("lane") == Some(0) && l.text("to") == Some("Stopped"))
+    {
+        assert!(tokio::time::Instant::now() < stop_deadline, "lane 0 did not stop");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stream0_kill.notify_one();
+
+    let draft_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let chunk = app.transcript(&rec_id, Some(0), 0).await;
+        if chunk.lines.len() >= 2
+            && chunk.lines[0].1.line.translations.get("zh").map(String::as_str) == Some("你好")
+            && chunk.lines[0].1.line.translations.get("th").map(String::as_str) == Some("สวัสดี")
+            && chunk.lines[1].1.line.translations.get("th").map(String::as_str) == Some("ถัดไป")
+        {
+            assert_eq!(chunk.lines[0].1.line.text, "Hello");
+            assert!(chunk.lines[0].1.via.contains_key("zh"));
+            assert!(chunk.lines[0].1.via.contains_key("th"));
+            assert_eq!(chunk.lines[1].1.line.text, "Next");
+            assert_eq!(
+                chunk.lines[1].1.line.translations.get("zh").map(String::as_str),
+                Some("下一句")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < draft_deadline,
+            "merged draft lines incomplete: {:?}",
+            chunk.lines
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    ws_task.abort();
+}
