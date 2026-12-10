@@ -277,22 +277,41 @@ fn verify_block_at(cipher: &Aes256Gcm, dir: &Path, minute: u32, index: u32) -> i
         .map_err(|_| bad("block does not open"))
 }
 
-fn scan(dir: &Path, key: &[u8; 32], mut each: impl FnMut(Block)) -> io::Result<u32> {
+fn scan_range(
+    dir: &Path,
+    key: &[u8; 32],
+    from_ms: u32,
+    to_ms: u32,
+    mut each: impl FnMut(Block),
+) -> io::Result<u32> {
     let (cipher, minutes) = (Aes256Gcm::new(key.into()), minutes(dir)?);
     let mut blocks = 0;
     for (i, &minute) in minutes.iter().enumerate() {
+        let min_start_ms = minute * MINUTE_MS;
         let path = file(dir, minute);
+        if min_start_ms >= to_ms {
+            break;
+        }
+        let meta_blocks = (fs::metadata(&path)?.len() / SEALED as u64) as u32;
+        if min_start_ms.saturating_add(MINUTE_MS) <= from_ms {
+            blocks += meta_blocks;
+            continue;
+        }
         let bytes = fs::read(&path)?;
         let whole = bytes.len() / SEALED * SEALED;
         if whole < bytes.len() && i + 1 < minutes.len() {
             return Err(bad("a short block inside the recording"));
         }
         for (index, sealed) in bytes[..whole].chunks_exact(SEALED).enumerate() {
+            let t_ms = min_start_ms + index as u32 * BLOCK_MS;
+            blocks += 1;
+            if t_ms < from_ms || t_ms >= to_ms {
+                continue;
+            }
             let plain = cipher.decrypt(&nonce(minute, index as u32).into(), sealed);
             let plain = plain.map_err(|_| bad("block does not open"))?;
             let pcm = plain.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-            each(Block { wide: None, t_ms: minute * 60_000 + index as u32 * 100, pcm });
-            blocks += 1;
+            each(Block { wide: None, t_ms, pcm });
         }
     }
     Ok(blocks * BLOCK_MS)
@@ -331,7 +350,23 @@ pub fn recover(dir: &Path, key: &[u8; 32]) -> io::Result<u32> {
 
 /// Every block in order, and the length of the recording in ms. Needs a `Pass`.
 pub fn read(dir: &Path, key: &[u8; 32], _pass: &Pass, each: impl FnMut(Block)) -> io::Result<u32> {
-    if which(dir)? { coded::read(dir, key, each) } else { scan(dir, key, each) }
+    if which(dir)? { coded::read(dir, key, each) } else { scan_range(dir, key, 0, u32::MAX, each) }
+}
+
+/// Every block covering `[from_ms, to_ms)` without reading or decrypting outside minute files.
+pub fn read_range(
+    dir: &Path,
+    key: &[u8; 32],
+    _pass: &Pass,
+    from_ms: u32,
+    to_ms: u32,
+    each: impl FnMut(Block),
+) -> io::Result<u32> {
+    if which(dir)? {
+        coded::read_range(dir, key, from_ms, to_ms, each)
+    } else {
+        scan_range(dir, key, from_ms, to_ms, each)
+    }
 }
 
 /// Every block of the second tape as it keeps it, encoded, for a stated purpose: the tier, its
@@ -343,6 +378,20 @@ pub fn read_coded(
     each: impl FnMut(coded::Coded),
 ) -> io::Result<Option<(&'static Format, u32, u32)>> {
     coded::each_coded(dir, key, usize::MAX, each)
+}
+
+/// Coded blocks covering `[from_ms, to_ms)` (including one pre-roll block before `from_ms`).
+pub fn read_coded_range(
+    dir: &Path,
+    key: &[u8; 32],
+    _pass: &Pass,
+    from_ms: u32,
+    to_ms: u32,
+    each: impl FnMut(coded::Coded),
+) -> io::Result<Option<(&'static Format, u32, u32)>> {
+    let from_block = (from_ms / BLOCK_MS).saturating_sub(1);
+    let to_block = if to_ms == u32::MAX { u32::MAX } else { to_ms.div_ceil(BLOCK_MS) };
+    coded::each_coded_range(dir, key, usize::MAX, from_block, to_block, each)
 }
 
 /// Every block of the second tape as it keeps it, with the samples it decodes to, for a stated

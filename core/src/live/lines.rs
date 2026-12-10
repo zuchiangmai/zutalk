@@ -6,6 +6,237 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use ts_rs::TS;
 
+/// Maximum consecutive-word period scanned when collapsing ASR repetition loops.
+const MAX_LOOP_PERIOD: usize = 6;
+/// Maximum normalized character length of one repeated loop unit (guards long speech clauses).
+const MAX_LOOP_UNIT_CHARS: usize = 48;
+/// Minimum consecutive repeats of a single word before collapsing an ASR loop.
+const MIN_SINGLE_LOOP_REPS: usize = 5;
+/// Minimum consecutive repeats of a multi-word phrase before collapsing an ASR loop.
+const MIN_PHRASE_LOOP_REPS: usize = 4;
+/// Repeats at or above this threshold indicate severe decoder lockup and drop all loop copies.
+const DROP_ALL_LOOP_REPS: usize = 8;
+
+fn is_clause_punct(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ','
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | '、'
+            | '。'
+            | '！'
+            | '？'
+            | '，'
+            | '…'
+            | '"'
+            | '\''
+            | '”'
+            | '’'
+            | '「'
+            | '』'
+            | '('
+            | ')'
+            | '（'
+            | '）'
+            | '['
+            | ']'
+            | '【'
+            | '】'
+            | '-'
+    )
+}
+
+fn normalize_unit(raw: &str) -> String {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || is_clause_punct(c));
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    for ch in trimmed.chars().flat_map(char::to_lowercase) {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn collapse_runs(norms: &[String]) -> Vec<bool> {
+    let mut keep = vec![true; norms.len()];
+    let mut i = 0usize;
+    while i < norms.len() {
+        let mut matched = None;
+        for p in 1..=MAX_LOOP_PERIOD {
+            if i + p > norms.len() {
+                break;
+            }
+            if norms[i..i + p].iter().any(String::is_empty) {
+                continue;
+            }
+            let unit_chars: usize = norms[i..i + p].iter().map(|s| s.chars().count()).sum();
+            if unit_chars == 0 || unit_chars > MAX_LOOP_UNIT_CHARS {
+                continue;
+            }
+            let mut reps = 1usize;
+            while i + (reps + 1) * p <= norms.len() {
+                let same = (0..p).all(|k| norms[i + k] == norms[i + reps * p + k]);
+                if same {
+                    reps += 1;
+                } else {
+                    break;
+                }
+            }
+            let min_reps = if p == 1 { MIN_SINGLE_LOOP_REPS } else { MIN_PHRASE_LOOP_REPS };
+            if reps >= min_reps {
+                matched = Some((p, reps));
+                break;
+            }
+        }
+        if let Some((p, reps)) = matched {
+            let retain = if reps >= DROP_ALL_LOOP_REPS { 0 } else { p };
+            for slot in &mut keep[i + retain..i + reps * p] {
+                *slot = false;
+            }
+            i += reps * p;
+        } else {
+            i += 1;
+        }
+    }
+    keep
+}
+
+fn split_lexical_spans(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    let mut saw_word = false;
+    let mut ended_punct = false;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if saw_word && start < idx {
+                let slice = &text[start..idx];
+                if !normalize_unit(slice).is_empty() {
+                    spans.push(slice);
+                    start = idx;
+                    saw_word = false;
+                    ended_punct = false;
+                }
+            }
+            continue;
+        }
+        if ended_punct && !is_clause_punct(ch) && !ch.is_ascii_digit() && start < idx {
+            let slice = &text[start..idx];
+            if !normalize_unit(slice).is_empty() {
+                spans.push(slice);
+                start = idx;
+                saw_word = false;
+                ended_punct = false;
+            }
+        }
+        if is_clause_punct(ch) {
+            if saw_word {
+                ended_punct = true;
+            }
+        } else {
+            saw_word = true;
+            ended_punct = false;
+        }
+    }
+    if start < text.len() {
+        spans.push(&text[start..]);
+    }
+    spans
+}
+
+/// Removes consecutive ASR repetition hallucination loops from finalized line text while preserving
+/// natural short emphasis (`<= 4` single-word or `<= 3` multi-word repeats).
+pub fn clean_repeated_text(text: &str) -> String {
+    let spans = split_lexical_spans(text);
+    if spans.len() < MIN_PHRASE_LOOP_REPS {
+        return text.to_owned();
+    }
+    let norms: Vec<String> = spans.iter().map(|s| normalize_unit(s)).collect();
+    let keep = collapse_runs(&norms);
+    if keep.iter().all(|&k| k) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (span, keep_span) in spans.into_iter().zip(keep) {
+        if keep_span {
+            if out.is_empty() {
+                out.push_str(span.trim_start());
+            } else {
+                out.push_str(span);
+            }
+        }
+    }
+    out
+}
+
+/// Removes consecutive ASR repetition hallucination loops across a token sequence before line
+/// assembly, merging BPE subword pieces into whole words first.
+pub fn clean_tokens(tokens: &[Token]) -> Vec<Token> {
+    if tokens.len() < MIN_PHRASE_LOOP_REPS {
+        return tokens.to_vec();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx].into.is_some() {
+            out.push(tokens[idx].clone());
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < tokens.len() && tokens[idx].into.is_none() {
+            idx += 1;
+        }
+        let run = &tokens[run_start..idx];
+        let mut groups: Vec<(usize, usize, String)> = Vec::new();
+        for (ti, tok) in run.iter().enumerate() {
+            let trimmed = tok.text.trim();
+            if trimmed.is_empty() {
+                if let Some(last) = groups.last_mut() {
+                    last.1 = ti + 1;
+                    last.2.push_str(&tok.text);
+                }
+                continue;
+            }
+            let starts_ws = tok.text.starts_with(char::is_whitespace);
+            let only_punct = normalize_unit(&tok.text).is_empty();
+            let prev_ended_punct = groups
+                .last()
+                .and_then(|(_, _, raw)| raw.trim_end().chars().next_back())
+                .is_some_and(is_clause_punct);
+            let first_ch = trimmed.chars().next();
+            let should_merge = !groups.is_empty()
+                && (only_punct
+                    || (!starts_ws
+                        && (!prev_ended_punct || first_ch.is_some_and(|c| c.is_ascii_digit()))));
+            if should_merge {
+                let last = groups.last_mut().expect("non-empty groups");
+                last.1 = ti + 1;
+                last.2.push_str(&tok.text);
+            } else {
+                groups.push((ti, ti + 1, tok.text.clone()));
+            }
+        }
+        let norms: Vec<String> = groups.iter().map(|(_, _, raw)| normalize_unit(raw)).collect();
+        let keep = collapse_runs(&norms);
+        for ((start_t, end_t, _), keep_group) in groups.into_iter().zip(keep) {
+            if keep_group {
+                out.extend(run[start_t..end_t].iter().cloned());
+            }
+        }
+    }
+    out
+}
+
 /// A new speaker label on the same language is another person only after this much
 /// silence: the service's labels flip inside a word now and then.
 const TURN_PAUSE_MS: u32 = 200;
@@ -15,7 +246,7 @@ const EMBED_PAUSE_MS: u32 = 700;
 const EMBED_MAX: usize = 2;
 
 /// One piece of text from the service. A word is one or more tokens and opens with a space.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub text: String,
     pub start_ms: u32, // on the capture clock; a translation carries no times
@@ -106,7 +337,8 @@ impl Assembler {
                 line.language = "und".into();
             }
             let said = profile(&line.language);
-            line.text = said.normalize(&line.text).trim().to_string();
+            let normalized = said.normalize(&line.text);
+            line.text = clean_repeated_text(&normalized).trim().to_string();
             line.translations.retain(|into, text| {
                 *text = profile(into).polish(text, said).trim().to_string();
                 *into != line.language && !text.is_empty()

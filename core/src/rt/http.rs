@@ -20,9 +20,9 @@ use url::Url;
 
 /// Socket connect timeout for outbound HTTP requests: matches lane `PATIENCE_MS` (`P1-18`).
 pub const HTTP_CONNECT_TIMEOUT_MS: u64 = 10_000;
-/// Idle socket read timeout for outbound HTTP requests: 60 s covers slow LLM first-token waits
-/// while killing stalled connections; streaming uploads reset the read timer on each chunk.
-pub const HTTP_READ_TIMEOUT_MS: u64 = 60_000;
+/// Idle socket read timeout for outbound HTTP requests: 120 s gives headroom above `pol`'s 90 s
+/// LLM translation timeout and slow chunked uploads while still killing stalled connections.
+pub const HTTP_READ_TIMEOUT_MS: u64 = 120_000;
 /// RFC 8305 Happy Eyeballs stagger delay before starting the next candidate socket address.
 pub const HAPPY_EYEBALLS_DELAY_MS: u64 = 250;
 /// Upper bound on HTTP CONNECT proxy response headers so a broken proxy cannot grow memory.

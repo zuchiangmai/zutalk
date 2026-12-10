@@ -3,32 +3,46 @@
 //! last record the live draft stays its text. The rules are functions of values; the ports
 //! only carry requests to the two services and their answers back.
 
-use crate::capture::clock::{BLOCK, Block, RATE};
+use crate::capture::clock::{BLOCK, RATE};
+use crate::capture::codec::{
+    Codec, Format, OPUS_PACKETS_PER_BLOCK, OggOpus, OggOpusPcmEncoder, opus_packets,
+};
 use crate::capture::tape::{self, Pass};
 use crate::id::keys::{From, Keys, Lease, Ours, Service};
 use crate::knowledge::topic::{
     CONTEXT_MAX_GENERAL_ITEMS, CONTEXT_MAX_TERMS, CONTEXT_MAX_TEXT_CHARS,
     CONTEXT_MAX_TRANSLATION_TERMS, CONTEXT_PROMPT_BACKGROUND_CHARS,
 };
+use crate::live::lane::{SILENCE_RMS_MAX, block_rms};
 use crate::live::lang::{self, Script, profile};
-use crate::live::lines::{Assembler, Boundary, Line, Token};
+use crate::live::lines::{Assembler, Boundary, Line, Token, clean_tokens};
 use crate::record::shelf::{self, About, LINE, RECORDING, Said, Shelf};
 use crate::record::takes::RefineFailure;
 use crate::rt::queue::{self, Full};
 use crate::rt::supervise::{End, Tree};
-use futures_util::stream;
 use icu_segmenter::WordSegmenter;
-use reqwest::{Body, Client, Method, RequestBuilder, multipart};
+use reqwest::{Client, Method, RequestBuilder, multipart};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
-use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::{fs, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// WAV chunks buffered between the tape reader and the HTTP uploader (~3.2 s of 100 ms blocks).
 pub const WAV_QUEUE_CHUNKS: usize = 32;
+/// Maximum audio duration per whole-session STT segment (4 hours, within Soniox v6 300-minute cap).
+pub const SEGMENT_MAX_MS: u32 = 4 * 3_600_000;
+/// Opus pre-roll packets repeated from the preceding block at a non-zero segment boundary (80 ms).
+const OPUS_PREROLL_PACKETS: usize = 4;
+/// Delay between background refine upload chunks while a live recording session is active.
+const LIVE_YIELD_UPLOAD_MS: u64 = 25;
+/// Consecutive quiet blocks before whole-session PCM upload replaces interior floor with silence (3 s).
+const WRITE_SILENCE_GATE_BLOCKS: usize = 30;
+/// Unzeroed quiet margin blocks kept at speech release and onset in whole-session uploads (300 ms).
+const WRITE_SILENCE_MARGIN_BLOCKS: usize = 3;
 
 /// What to write, and with what. The services' addresses are here so a test can stand in.
 #[derive(Debug, Clone, Default)]
@@ -48,6 +62,7 @@ pub struct Plan {
     pub model: String,      // of the `stt-async-` kind
     pub soniox: String,     // `https://api.soniox.com/v1`
     pub openrouter: String, // `https://openrouter.ai/api/v1`
+    pub segment_max_ms: Option<u32>,
 }
 
 /// Whether a recording is owed its whole transcript now.
@@ -161,6 +176,7 @@ pub fn ends(line: &Line, next: &Token) -> bool {
 
 /// The transcription as lines: the rules of the live captions, with the ends supplied.
 pub fn lines(tokens: &[Token], spoken: &[String]) -> Vec<Line> {
+    let tokens = clean_tokens(tokens);
     let spoken: Vec<&str> = spoken.iter().map(String::as_str).collect();
     let (mut open, mut done) = (Assembler::new(&spoken), Vec::new());
     for (i, token) in tokens.iter().enumerate() {
@@ -186,6 +202,43 @@ pub fn wav_header(samples: u32) -> Vec<u8> {
     words.flat_map(u32::to_le_bytes).collect()
 }
 
+/// Planned audio window for whole-session speech recognition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentPlan {
+    pub index: usize,
+    pub t0: u32,
+    pub t1: u32,
+}
+
+/// Splits `length_ms` into contiguous segments each at most `max_segment_ms`.
+pub fn plan_segments(length_ms: u32, max_segment_ms: u32) -> Vec<SegmentPlan> {
+    let step = max_segment_ms.max(1);
+    let mut out = Vec::new();
+    let mut t0 = 0u32;
+    let mut index = 0usize;
+    while t0 < length_ms {
+        let t1 = t0.saturating_add(step).min(length_ms);
+        out.push(SegmentPlan { index, t0, t1 });
+        t0 = t1;
+        index += 1;
+    }
+    out
+}
+
+/// Resumable checkpoint for one segmented STT job stored inside [`Journal`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SegmentState {
+    pub index: usize,
+    pub t0: u32,
+    pub t1: u32,
+    pub city_job: Option<String>,
+    pub soniox_file: Option<String>,
+    pub soniox_job: Option<String>,
+    pub model: Option<String>,
+    pub done: bool,
+}
+
 /// What attempts left at the transcription service, where nothing may stay, and the take the
 /// last of them began to sign, whose keys are not used twice. It is on disk beside the audio
 /// before each step that depends on it.
@@ -200,6 +253,10 @@ pub struct Journal {
     /// skips retrying blindly until the user changes keys or retries manually (`P2.md` §3.3.2).
     #[serde(default)]
     pub failed: Option<RefineFailure>,
+    #[serde(default)]
+    pub segments: Vec<SegmentState>,
+    #[serde(default)]
+    pub said_ready: bool,
 }
 
 /// Maps a fatal transcription error to the user-facing code: a granted quota key refused for
@@ -233,7 +290,12 @@ pub fn clear_failure(dir: &Path) -> Result<(), End> {
     if journal.failed.take().is_none() {
         return Ok(());
     }
-    if journal.name.is_none() && journal.owed.is_empty() && journal.take == 0 {
+    if journal.name.is_none()
+        && journal.owed.is_empty()
+        && journal.take == 0
+        && journal.segments.is_empty()
+        && !journal.said_ready
+    {
         let _ = fs::remove_file(dir.join(Journal::FILE)); // dropped: best-effort cleanup of empty journal
         return Ok(());
     }
@@ -269,6 +331,9 @@ pub fn transcription(plan: &Plan, name: &str, file: &str) -> Value {
         "language_hints": plan.spoken, "enable_language_identification": true,
         "enable_speaker_diarization": true,
     });
+    if !plan.spoken.is_empty() {
+        body["language_hints_strict"] = json!(true);
+    }
     // The glossary and active topic context go to the recogniser too so it and the translator
     // agree on names, domain, background, and explicit pairs (`DECISIONS.md` #7).
     let mut terms: BTreeSet<&str> = BTreeSet::new();
@@ -699,12 +764,226 @@ pub fn judge(said: &mut Said, answer: Option<&Answer>, model: &str, plan: &Plan)
     whole
 }
 
-/// The tape as a WAV file, opened a block at a time on its way out: never whole in memory,
-/// never on disk in the clear.
-fn wav(tree: &Tree, dir: &Path, key: &[u8; 32], length_ms: u32, name: String) -> multipart::Part {
-    let samples = (length_ms / 100).saturating_mul(BLOCK as u32);
-    let (dir, key) = (dir.to_path_buf(), *key);
-    let (tx, mut rx) = queue::bounded::<io::Result<Vec<u8>>>(
+struct QueueWriter {
+    tx: queue::Tx<io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl QueueWriter {
+    fn new(tx: queue::Tx<io::Result<Vec<u8>>>, limit: usize) -> Self {
+        Self { tx, buf: Vec::with_capacity(limit), limit }
+    }
+
+    fn flush_remaining(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            self.tx
+                .send_blocking(Ok(chunk))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "upload ended"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for QueueWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while self.buf.len() >= self.limit {
+            let chunk: Vec<u8> = self.buf.drain(..self.limit).collect();
+            self.tx
+                .send_blocking(Ok(chunk))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "upload ended"))?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_ogg_opus_passthrough<W: Write>(
+    dir: &Path,
+    key: &[u8; 32],
+    format: &'static Format,
+    delay: u32,
+    t0: u32,
+    t1: u32,
+    out: W,
+) -> io::Result<W> {
+    let mut ogg: Option<OggOpus<W>> = None;
+    let mut out = Some(out);
+    let mut preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(OPUS_PREROLL_PACKETS);
+    let mut failed: Option<io::Error> = None;
+    let packet_frames = format.block_frames() as u32 / OPUS_PACKETS_PER_BLOCK as u32;
+    tape::read_coded_range(dir, key, &Pass::Write, t0, t1, |coded| {
+        if failed.is_some() {
+            return;
+        }
+        let t_ms = coded.index * tape::BLOCK_MS;
+        if t_ms >= t1 {
+            return;
+        }
+        let packets = match opus_packets(coded.bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                failed = Some(e);
+                return;
+            }
+        };
+        if t_ms < t0 {
+            for packet in packets {
+                preroll.push_back(packet.to_vec());
+                if preroll.len() > OPUS_PREROLL_PACKETS {
+                    preroll.pop_front();
+                }
+            }
+            return;
+        }
+        if ogg.is_none() {
+            let skip = if t0 == 0 { delay } else { preroll.len() as u32 * packet_frames };
+            match OggOpus::new(out.take().expect("writer available"), format, skip) {
+                Ok(mut stream) => {
+                    for p in &preroll {
+                        if let Err(e) = stream.push(p) {
+                            failed = Some(e);
+                            return;
+                        }
+                    }
+                    preroll.clear();
+                    ogg = Some(stream);
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    return;
+                }
+            }
+        }
+        if let Some(stream) = ogg.as_mut() {
+            for packet in packets {
+                if let Err(e) = stream.push(packet) {
+                    failed = Some(e);
+                    return;
+                }
+            }
+        }
+    })?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    match ogg {
+        Some(stream) => stream.finish(),
+        None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty segment")),
+    }
+}
+
+fn write_ogg_pcm_segment<W: Write>(
+    dir: &Path,
+    key: &[u8; 32],
+    t0: u32,
+    t1: u32,
+    out: W,
+) -> io::Result<W> {
+    let mut encoder = OggOpusPcmEncoder::new(out)?;
+    let mut failed: Option<io::Error> = None;
+    let mut pushed = false;
+    let mut held: VecDeque<Vec<i16>> = VecDeque::with_capacity(WRITE_SILENCE_GATE_BLOCKS);
+    let mut zeroing = false;
+    let silent = [0i16; BLOCK];
+    tape::read_range(dir, key, &Pass::Write, t0, t1, |block| {
+        if failed.is_some() || block.t_ms < t0 || block.t_ms >= t1 {
+            return;
+        }
+        pushed = true;
+        if block_rms(&block.pcm) <= SILENCE_RMS_MAX {
+            if zeroing {
+                if let Err(e) = encoder.push_block(&silent) {
+                    failed = Some(e);
+                    return;
+                }
+                if held.len() >= WRITE_SILENCE_MARGIN_BLOCKS {
+                    held.pop_front();
+                }
+                held.push_back(block.pcm);
+            } else {
+                held.push_back(block.pcm);
+                if held.len() >= WRITE_SILENCE_GATE_BLOCKS {
+                    zeroing = true;
+                    for _ in 0..WRITE_SILENCE_MARGIN_BLOCKS {
+                        if let Some(edge) = held.pop_front()
+                            && let Err(e) = encoder.push_block(&edge)
+                        {
+                            failed = Some(e);
+                            return;
+                        }
+                    }
+                    let tail_start = held.len().saturating_sub(WRITE_SILENCE_MARGIN_BLOCKS);
+                    for _ in 0..tail_start {
+                        held.pop_front();
+                        if let Err(e) = encoder.push_block(&silent) {
+                            failed = Some(e);
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        zeroing = false;
+        while let Some(prior) = held.pop_front() {
+            if let Err(e) = encoder.push_block(&prior) {
+                failed = Some(e);
+                return;
+            }
+        }
+        if let Err(e) = encoder.push_block(&block.pcm) {
+            failed = Some(e);
+        }
+    })?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    while held.pop_front().is_some_and(|prior| {
+        let res = if zeroing { encoder.push_block(&silent) } else { encoder.push_block(&prior) };
+        if let Err(e) = res {
+            failed = Some(e);
+            return false;
+        }
+        true
+    }) {}
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if !pushed {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty segment"));
+    }
+    encoder.finish()
+}
+
+fn write_ogg_segment<W: Write>(
+    dir: &Path,
+    key: &[u8; 32],
+    t0: u32,
+    t1: u32,
+    out: W,
+) -> io::Result<W> {
+    match tape::coded::describe(dir)? {
+        Some((format, delay)) if format.codec == Codec::Opus => {
+            write_ogg_opus_passthrough(dir, key, format, delay, t0, t1, out)
+        }
+        _ => write_ogg_pcm_segment(dir, key, t0, t1, out),
+    }
+}
+
+fn ogg_segment_chunks(
+    tree: &Tree,
+    dir: &Path,
+    key: &[u8; 32],
+    seg: &SegmentState,
+) -> queue::Rx<io::Result<Vec<u8>>> {
+    let (dir_buf, key_val, t0, t1) = (dir.to_path_buf(), *key, seg.t0, seg.t1);
+    let (tx, rx) = queue::bounded::<io::Result<Vec<u8>>>(
         tree.stats(),
         "write.wav",
         WAV_QUEUE_CHUNKS,
@@ -715,17 +994,16 @@ fn wav(tree: &Tree, dir: &Path, key: &[u8; 32], length_ms: u32, name: String) ->
         let tx_block = tx.clone();
         let outcome = blocking_tree
             .blocking("write.wav", move || {
-                let pcm =
-                    |block: Block| Ok(block.pcm.into_iter().flat_map(i16::to_le_bytes).collect());
-                // A send fails only once the upload has ended, and then nobody is listening.
-                if tx_block.send_blocking(Ok(wav_header(samples))).is_err() {
-                    return;
-                }
-                let read = tape::read(&dir, &key, &Pass::Write, |block| {
-                    let _ = tx_block.send_blocking(pcm(block)); // dropped: send fails only after the upload ended
-                });
-                if let Err(e) = read {
-                    let _ = tx_block.send_blocking(Err(e)); // dropped: send fails only after the upload ended
+                let writer = QueueWriter::new(tx_block.clone(), CITY_UPLOAD_CHUNK_BYTES);
+                match write_ogg_segment(&dir_buf, &key_val, t0, t1, writer) {
+                    Ok(mut writer) => {
+                        if let Err(e) = writer.flush_remaining() {
+                            let _ = tx_block.send_blocking(Err(e)); // dropped: send fails only after the upload ended
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx_block.send_blocking(Err(e)); // dropped: send fails only after the upload ended
+                    }
                 }
             })
             .await;
@@ -733,8 +1011,73 @@ fn wav(tree: &Tree, dir: &Path, key: &[u8; 32], length_ms: u32, name: String) ->
             let _ = tx.send(Err(io::Error::other("tape read broke"))).await; // dropped: send fails only after the upload ended
         }
     });
-    let body = Body::wrap_stream(stream::poll_fn(move |cx| rx.poll_recv(cx)));
-    multipart::Part::stream_with_length(body, 44 + samples as u64 * 2).file_name(name)
+    rx
+}
+
+fn segment_file_name(id: &str, index: usize, total: usize) -> String {
+    if total <= 1 { format!("zutalk-{id}.ogg") } else { format!("zutalk-{id}-seg{index}.ogg") }
+}
+
+fn seg_tokens_path(dir: &Path, index: usize) -> std::path::PathBuf {
+    dir.join(format!("write.seg.{index}.json"))
+}
+
+fn said_checkpoint_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("write.said.json")
+}
+
+fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), End> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".new");
+    let tmp = std::path::PathBuf::from(tmp);
+    let written = fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(&serde_json::to_vec(val)?)?;
+        file.sync_all()
+    });
+    written.and_then(|()| fs::rename(&tmp, path)).map_err(|_| DISK)
+}
+
+fn load_json_opt<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, End> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| End::Fatal("journal")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(DISK),
+    }
+}
+
+/// Removes all local write-checkpoint artifacts in `dir` (`write.json`, `write.seg.*.json`, `write.said.json`).
+pub fn cleanup_files(dir: &Path) {
+    let _ = fs::remove_file(dir.join(Journal::FILE)); // dropped: best-effort checkpoint file cleanup
+    let _ = fs::remove_file(dir.join("write.json.new")); // dropped: best-effort checkpoint file cleanup
+    let _ = fs::remove_file(said_checkpoint_path(dir)); // dropped: best-effort checkpoint file cleanup
+    let _ = fs::remove_file(dir.join("write.said.json.new")); // dropped: best-effort checkpoint file cleanup
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("write.seg.") && (s.ends_with(".json") || s.ends_with(".json.new")) {
+                let _ = fs::remove_file(entry.path()); // dropped: best-effort checkpoint file cleanup
+            }
+        }
+    }
+}
+
+fn journal_matches_remote(journal: &Journal, entry: &Value) -> bool {
+    let Some(name) = journal.name.as_deref() else {
+        return false;
+    };
+    let matches_exact = |s: &str| entry["filename"] == s || entry["client_reference_id"] == s;
+    if matches_exact(name) {
+        return true;
+    }
+    if journal.segments.len() > 1
+        && let Some(base) = name.split("-seg").next()
+    {
+        let seg_prefix = format!("{base}-seg");
+        return entry["filename"].as_str().is_some_and(|s| s.starts_with(&seg_prefix))
+            || entry["client_reference_id"].as_str().is_some_and(|s| s.starts_with(&seg_prefix));
+    }
+    false
 }
 
 /// A service, and the key it is asked with: requests go out and JSON comes back.
@@ -772,6 +1115,20 @@ impl<'a, K: Keys> Port<'a, K> {
         response.json().await.map_err(|_| BAD_REPLY)
     }
 
+    async fn ask_or_missing(&self, request: RequestBuilder) -> Result<Option<Value>, End> {
+        let response = request.send().await.map_err(|_| OFFLINE)?;
+        let code = response.status().as_u16();
+        if code == 404 {
+            return Ok(None);
+        }
+        let checked = status(code);
+        if checked == Err(End::Fatal("key-refused")) {
+            self.keys.refused(self.service);
+        }
+        checked?;
+        response.json().await.map(Some).map_err(|_| BAD_REPLY)
+    }
+
     /// Has something made there, and notes on disk what it is before anything else is done.
     async fn make(
         &self,
@@ -789,40 +1146,50 @@ impl<'a, K: Keys> Port<'a, K> {
     /// Deletes what attempts left there, transcriptions before the files they hold, then says
     /// so on disk. Nothing counts as written until this has succeeded.
     async fn clear(&self, dir: &Path, journal: &mut Journal) -> Result<(), End> {
-        let Some(name) = journal.name.clone() else { return Ok(()) };
+        if journal.name.is_none() && journal.owed.is_empty() {
+            return Ok(());
+        }
         let mut owed = journal.owed.clone();
-        // What was made but never answered for is found by its name.
-        for kind in ["files", "transcriptions"] {
-            let mut page = format!("{kind}?limit=1000");
-            loop {
-                let listed = self.ask(self.to(Method::GET, &page)).await?;
-                let all = listed[kind].as_array().into_iter().flatten();
-                let named =
-                    all.filter(|e| e["filename"] == name || e["client_reference_id"] == name);
-                owed.extend(named.filter_map(|e| Some(format!("{kind}/{}", e["id"].as_str()?))));
-                match listed["next_page_cursor"].as_str() {
-                    Some(next) if !next.is_empty() => {
-                        page = format!("{kind}?limit=1000&cursor={next}")
+        if journal.name.is_some() {
+            for kind in ["files", "transcriptions"] {
+                let mut page = format!("{kind}?limit=1000");
+                loop {
+                    let listed = self.ask(self.to(Method::GET, &page)).await?;
+                    let all = listed[kind].as_array().into_iter().flatten();
+                    let named = all.filter(|e| journal_matches_remote(journal, e));
+                    owed.extend(
+                        named.filter_map(|e| Some(format!("{kind}/{}", e["id"].as_str()?))),
+                    );
+                    match listed["next_page_cursor"].as_str() {
+                        Some(next) if !next.is_empty() => {
+                            page = format!("{kind}?limit=1000&cursor={next}")
+                        }
+                        _ => break,
                     }
-                    _ => break,
                 }
             }
         }
         owed.sort_by_key(|path| path.starts_with("files/"));
+        owed.dedup();
         for path in owed {
             let sent = self.to(Method::DELETE, &path).send().await;
-            // Already gone is gone.
             if !sent.is_ok_and(|r| r.status().is_success() || r.status() == 404) {
                 return Err(End::Retry("not-deleted"));
             }
         }
         (journal.name, journal.owed) = (None, Vec::new());
+        for seg in &mut journal.segments {
+            if !seg.done {
+                seg.soniox_file = None;
+                seg.soniox_job = None;
+            }
+        }
         journal.save(dir)
     }
 
     async fn clear_on_cancel(&self, dir: &Path, journal: &mut Journal) {
         let mut owed = std::mem::take(&mut journal.owed);
-        if let Some(name) = journal.name.take() {
+        if journal.name.is_some() {
             for kind in ["files", "transcriptions"] {
                 let mut page = format!("{kind}?limit=1000");
                 loop {
@@ -830,8 +1197,7 @@ impl<'a, K: Keys> Port<'a, K> {
                         break;
                     };
                     let all = listed[kind].as_array().into_iter().flatten();
-                    let named =
-                        all.filter(|e| e["filename"] == name || e["client_reference_id"] == name);
+                    let named = all.filter(|e| journal_matches_remote(journal, e));
                     for id in named.filter_map(|e| e["id"].as_str()) {
                         let entry = format!("{kind}/{id}");
                         if !owed.contains(&entry) {
@@ -848,39 +1214,82 @@ impl<'a, K: Keys> Port<'a, K> {
             }
         }
         owed.sort_by_key(|path| path.starts_with("files/"));
+        owed.dedup();
         for path in owed {
             let sent = self.to(Method::DELETE, &path).send().await;
             let _ = sent; // dropped: best-effort remote cleanup on cancel
         }
-        let removed = fs::remove_file(dir.join(Journal::FILE));
-        let _ = removed; // dropped: best-effort journal removal on cancel
+        cleanup_files(dir);
     }
 
-    /// Upload, transcribe, fetch: the transcript's tokens.
-    async fn transcribe(
+    /// Upload, transcribe, fetch: one segment's tokens.
+    #[allow(clippy::too_many_arguments)]
+    async fn transcribe_segment(
         &self,
         tree: &Tree,
         (dir, key): (&Path, &[u8; 32]),
-        length_ms: u32,
         plan: &Plan,
         journal: &mut Journal,
+        seg_idx: usize,
+        total_segments: usize,
         max_poll_ms: u64,
+        progress: &mut impl FnMut(&'static str, usize, usize),
     ) -> Result<Vec<Token>, End> {
-        let name = format!("zutalk-{}.wav", plan.id);
+        let seg = &journal.segments[seg_idx];
+        let name = segment_file_name(&plan.id, seg.index, total_segments);
         journal.name = Some(name.clone());
         journal.save(dir)?;
-        let form =
-            multipart::Form::new().part("file", wav(tree, dir, key, length_ms, name.clone()));
-        let file = self.make((dir, journal), "files", |r| r.multipart(form)).await?;
-        let asked = transcription(plan, &name, &file);
-        let job = self.make((dir, journal), "transcriptions", |r| r.json(&asked)).await?;
-        let job = format!("transcriptions/{job}");
+
+        let file = match journal.segments[seg_idx].soniox_file.clone() {
+            Some(existing) => existing,
+            None => {
+                progress("uploading", seg_idx, total_segments);
+                let mut rx = ogg_segment_chunks(tree, dir, key, &journal.segments[seg_idx]);
+                let mut bytes = Vec::new();
+                while let Some(piece) = rx.recv().await {
+                    bytes.extend_from_slice(&piece.map_err(|_| DISK)?);
+                }
+                let part = multipart::Part::bytes(bytes).file_name(name.clone());
+                let form = multipart::Form::new().part("file", part);
+                let id = self.make((dir, journal), "files", |r| r.multipart(form)).await?;
+                journal.segments[seg_idx].soniox_file = Some(id.clone());
+                journal.save(dir)?;
+                id
+            }
+        };
+
+        let job = match journal.segments[seg_idx].soniox_job.clone() {
+            Some(existing) => existing,
+            None => {
+                let asked = transcription(plan, &name, &file);
+                let id = self.make((dir, journal), "transcriptions", |r| r.json(&asked)).await?;
+                journal.segments[seg_idx].soniox_job = Some(id.clone());
+                journal.save(dir)?;
+                id
+            }
+        };
+
+        progress("transcribing", seg_idx, total_segments);
+        let job_path = format!("transcriptions/{job}");
         let poll_started = tokio::time::Instant::now();
         let mut poll = 0u32;
         loop {
-            match self.ask(self.to(Method::GET, &job)).await?["status"].as_str() {
+            let reply = match self.ask_or_missing(self.to(Method::GET, &job_path)).await? {
+                Some(v) => v,
+                None => {
+                    journal.segments[seg_idx].soniox_job = None;
+                    journal.segments[seg_idx].soniox_file = None;
+                    journal.save(dir)?;
+                    return Err(End::Retry("transcription-failed"));
+                }
+            };
+            match reply["status"].as_str() {
                 Some("completed") => break,
-                Some("error") => return Err(End::Retry("transcription-failed")),
+                Some("error") => {
+                    journal.segments[seg_idx].soniox_job = None;
+                    journal.save(dir)?;
+                    return Err(End::Retry("transcription-failed"));
+                }
                 _ => {
                     let elapsed_ms = poll_started.elapsed().as_millis() as u64;
                     if elapsed_ms >= max_poll_ms {
@@ -892,7 +1301,7 @@ impl<'a, K: Keys> Port<'a, K> {
                 }
             }
         }
-        let transcript = self.ask(self.to(Method::GET, &format!("{job}/transcript"))).await?;
+        let transcript = self.ask(self.to(Method::GET, &format!("{job_path}/transcript"))).await?;
         tokens(&transcript).ok_or(BAD_REPLY)
     }
 
@@ -955,6 +1364,9 @@ fn build_city_upload_context(plan: &Plan, args: &mut BTreeMap<String, zu::Value>
         "spoken".into(),
         zu::Value::List(plan.spoken.iter().cloned().map(zu::Value::Str).collect()),
     );
+    if !plan.spoken.is_empty() {
+        args.insert("strictHints".into(), zu::Value::Bool(true));
+    }
     args.insert("topic".into(), zu::Value::Str(plan.topic.clone()));
 
     let mut terms: BTreeSet<&str> = BTreeSet::new();
@@ -1058,97 +1470,121 @@ async fn send_city_chunk(
     Ok(Some(id))
 }
 
-async fn transcribe_via_city(
+#[allow(clippy::too_many_arguments)]
+async fn transcribe_via_city_segment(
     ours: &Ours,
     backend: &AtomicU8,
     tree: &Tree,
     (dir, key): (&Path, &[u8; 32]),
-    length_ms: u32,
     plan: &Plan,
+    journal: &mut Journal,
+    seg_idx: usize,
+    total_segments: usize,
+    live_active: Option<&Arc<AtomicBool>>,
     max_poll_ms: u64,
+    progress: &mut impl FnMut(&'static str, usize, usize),
 ) -> Result<Option<(String, Vec<Token>)>, End> {
-    let samples = (length_ms / 100).saturating_mul(BLOCK as u32);
-    let (dir_buf, key_val) = (dir.to_path_buf(), *key);
-    let (tx, mut rx) = queue::bounded::<io::Result<Vec<u8>>>(
-        tree.stats(),
-        "write.wav",
-        WAV_QUEUE_CHUNKS,
-        Full::Wait,
-    );
-    let blocking_tree = tree.clone();
-    tree.spawn("write.wav", async move {
-        let tx_block = tx.clone();
-        let outcome = blocking_tree
-            .blocking("write.wav", move || {
-                let pcm =
-                    |block: Block| Ok(block.pcm.into_iter().flat_map(i16::to_le_bytes).collect());
-                if tx_block.send_blocking(Ok(wav_header(samples))).is_err() {
-                    return;
+    for reupload_pass in 0..2u8 {
+        let had_existing_job = journal.segments[seg_idx].city_job.is_some();
+        let final_id = match journal.segments[seg_idx].city_job.clone() {
+            Some(id) => id,
+            None => {
+                progress("uploading", seg_idx, total_segments);
+                let mut rx = ogg_segment_chunks(tree, dir, key, &journal.segments[seg_idx]);
+                let mut upload_id: Option<String> = None;
+                let mut buf: Vec<u8> = Vec::new();
+                while let Some(piece) = rx.recv().await {
+                    let bytes = piece.map_err(|_| DISK)?;
+                    if !buf.is_empty() && buf.len() + bytes.len() > CITY_UPLOAD_CHUNK_BYTES {
+                        let chunk = std::mem::take(&mut buf);
+                        let Some(id) = send_city_chunk(
+                            ours,
+                            backend,
+                            upload_id.as_deref(),
+                            chunk,
+                            false,
+                            None,
+                        )
+                        .await?
+                        else {
+                            return Ok(None);
+                        };
+                        upload_id = Some(id);
+                        if live_active.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                            tokio::time::sleep(Duration::from_millis(LIVE_YIELD_UPLOAD_MS)).await;
+                        }
+                    }
+                    buf.extend_from_slice(&bytes);
                 }
-                let read = tape::read(&dir_buf, &key_val, &Pass::Write, |block| {
-                    let _ = tx_block.send_blocking(pcm(block)); // dropped: send fails only after the upload ended
-                });
-                if let Err(e) = read {
-                    let _ = tx_block.send_blocking(Err(e)); // dropped: send fails only after the upload ended
-                }
-            })
-            .await;
-        if outcome.is_err() {
-            let _ = tx.send(Err(io::Error::other("tape read broke"))).await; // dropped: send fails only after the upload ended
-        }
-    });
-
-    let mut job_id: Option<String> = None;
-    let mut buf: Vec<u8> = Vec::new();
-    while let Some(piece) = rx.recv().await {
-        let bytes = piece.map_err(|_| DISK)?;
-        if !buf.is_empty() && buf.len() + bytes.len() > CITY_UPLOAD_CHUNK_BYTES {
-            let chunk = std::mem::take(&mut buf);
-            let Some(id) =
-                send_city_chunk(ours, backend, job_id.as_deref(), chunk, false, None).await?
-            else {
-                return Ok(None);
-            };
-            job_id = Some(id);
-        }
-        buf.extend_from_slice(&bytes);
-    }
-
-    let Some(final_id) =
-        send_city_chunk(ours, backend, job_id.as_deref(), buf, true, Some(plan)).await?
-    else {
-        return Ok(None);
-    };
-
-    let poll_started = tokio::time::Instant::now();
-    let mut poll = 0u32;
-    loop {
-        let poll_args = BTreeMap::from([("job".into(), zu::Value::Str(final_id.clone()))]);
-        let Some(reply) = ours.call_zu_svc("job", zu::Value::Map(poll_args), backend).await? else {
-            return Ok(None);
-        };
-        let zu::Value::Map(map) = reply else {
-            return Err(BAD_REPLY);
-        };
-        if matches!(map.get("done"), Some(zu::Value::Bool(true))) {
-            if let Some(failed) = drisl_str(&map, "failed")
-                && !failed.is_empty()
-            {
-                return Err(End::Retry("transcription-failed"));
+                let Some(final_id) =
+                    send_city_chunk(ours, backend, upload_id.as_deref(), buf, true, Some(plan))
+                        .await?
+                else {
+                    return Ok(None);
+                };
+                journal.segments[seg_idx].city_job = Some(final_id.clone());
+                journal.save(dir)?;
+                final_id
             }
-            let model = drisl_str(&map, "model").unwrap_or(&plan.model).to_owned();
-            let Some(zu::Value::List(raw_tokens)) = map.get("tokens") else {
-                return Err(BAD_REPLY);
-            };
-            return Ok(Some((model, parse_city_tokens(raw_tokens))));
+        };
+
+        progress("transcribing", seg_idx, total_segments);
+        let poll_started = tokio::time::Instant::now();
+        let mut poll = 0u32;
+        loop {
+            let poll_args = BTreeMap::from([("job".into(), zu::Value::Str(final_id.clone()))]);
+            match ours.call_zu_svc_or_gone("job", zu::Value::Map(poll_args), backend).await? {
+                None => return Ok(None),
+                Some(None) => {
+                    journal.segments[seg_idx].city_job = None;
+                    journal.save(dir)?;
+                    if had_existing_job && reupload_pass == 0 {
+                        break;
+                    }
+                    return Err(End::Retry("transcription-failed"));
+                }
+                Some(Some(reply)) => {
+                    let zu::Value::Map(map) = reply else {
+                        return Err(BAD_REPLY);
+                    };
+                    if matches!(map.get("done"), Some(zu::Value::Bool(true))) {
+                        if let Some(failed) = drisl_str(&map, "failed")
+                            && !failed.is_empty()
+                        {
+                            journal.segments[seg_idx].city_job = None;
+                            journal.save(dir)?;
+                            return Err(End::Retry("transcription-failed"));
+                        }
+                        let model = drisl_str(&map, "model").unwrap_or(&plan.model).to_owned();
+                        let Some(zu::Value::List(raw_tokens)) = map.get("tokens") else {
+                            return Err(BAD_REPLY);
+                        };
+                        return Ok(Some((model, parse_city_tokens(raw_tokens))));
+                    }
+                }
+            }
+            let elapsed_ms = poll_started.elapsed().as_millis() as u64;
+            if elapsed_ms >= max_poll_ms {
+                return Err(End::Retry("transcription-timeout"));
+            }
+            let wait_ms = poll_wait_ms(poll, max_poll_ms.saturating_sub(elapsed_ms));
+            poll = poll.saturating_add(1);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
-        let elapsed_ms = poll_started.elapsed().as_millis() as u64;
-        if elapsed_ms >= max_poll_ms {
-            return Err(End::Retry("transcription-timeout"));
+    }
+    Err(End::Retry("transcription-failed"))
+}
+
+fn shift_segment_tokens(tokens: &mut [Token], seg: &SegmentState, total_segments: usize) {
+    let prefix = (total_segments > 1).then(|| format!("s{}-", seg.index + 1));
+    for token in tokens {
+        token.start_ms = token.start_ms.saturating_add(seg.t0);
+        token.end_ms = token.end_ms.saturating_add(seg.t0);
+        if let Some(ref p) = prefix
+            && !token.speaker.is_empty()
+        {
+            token.speaker = format!("{p}{}", token.speaker);
         }
-        let wait_ms = poll_wait_ms(poll, max_poll_ms.saturating_sub(elapsed_ms));
-        poll = poll.saturating_add(1);
-        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
 }
 
@@ -1298,11 +1734,11 @@ async fn wait_cancelled(cancel: Option<&CancellationToken>) {
 /// when a refinement is cancelled between retry attempts.
 pub(crate) async fn cleanup_cancelled(http: &Client, dir: &Path, soniox: &str, keys: &impl Keys) {
     if !dir.join(Journal::FILE).exists() {
+        cleanup_files(dir);
         return;
     }
     let Ok(mut journal) = Journal::load(dir) else {
-        let removed = fs::remove_file(dir.join(Journal::FILE));
-        let _ = removed; // dropped: best-effort corrupt journal removal on cancel
+        cleanup_files(dir);
         return;
     };
     if (journal.name.is_some() || !journal.owed.is_empty())
@@ -1312,8 +1748,7 @@ pub(crate) async fn cleanup_cancelled(http: &Client, dir: &Path, soniox: &str, k
         port.clear_on_cancel(dir, &mut journal).await;
         return;
     }
-    let removed = fs::remove_file(dir.join(Journal::FILE));
-    let _ = removed; // dropped: best-effort journal removal on cancel
+    cleanup_files(dir);
 }
 
 /// Writes the recording's next take and commits the `RECORDING` `About` switch through `commit`.
@@ -1326,6 +1761,7 @@ pub(crate) async fn write_with_commit<C, Fut>(
     tape: (&Path, &[u8; 32]),
     plan: &Plan,
     keys: &impl Keys,
+    live_active: Option<&Arc<AtomicBool>>,
     cancel: Option<&CancellationToken>,
     now: impl Fn() -> i64,
     mut progress: impl FnMut(&'static str, usize, usize),
@@ -1363,60 +1799,187 @@ where
                 } else {
                     None
                 };
-            if let Some(ref port) = soniox {
+            if journal.segments.is_empty()
+                && let Some(ref port) = soniox
+            {
                 port.clear(dir, &mut journal).await?;
             }
             let (path, key) = (dir.to_path_buf(), *tape.1);
             let length = tree.blocking("write.length", move || tape::recover(&path, &key)).await;
             let length_ms = length.ok().and_then(Result::ok).filter(|ms| *ms > 0);
             let length_ms = length_ms.ok_or(End::Fatal("tape"))?;
-            progress("transcribing", 0, 0);
 
-            let city_heard = if let Some((ref ours, ref backend)) = city_soniox {
-                transcribe_via_city(ours, backend, tree, tape, length_ms, plan, max_poll_ms)
-                    .await?
-            } else {
-                None
-            };
-
-            let (via_model, heard) = if let Some((used_model, tokens)) = city_heard {
-                (used_model, tokens)
-            } else {
-                if soniox.is_none() {
-                    let p = Port::open(http, keys, Service::Soniox, &plan.soniox).await?;
-                    if expects_translation && translator.is_none() {
-                        translator = Some(
-                            Port::open(http, keys, Service::OpenRouter, &plan.openrouter).await?,
-                        );
+            let mut said = if journal.said_ready {
+                match load_json_opt::<Vec<Said>>(&said_checkpoint_path(dir))? {
+                    Some(loaded) => loaded,
+                    None => {
+                        journal.said_ready = false;
+                        journal.save(dir)?;
+                        Vec::new()
                     }
-                    p.clear(dir, &mut journal).await?;
-                    soniox = Some(p);
                 }
-                let port = soniox.as_ref().expect("soniox port initialized");
-                let direct =
-                    port.transcribe(tree, tape, length_ms, plan, &mut journal, max_poll_ms).await;
-                let cleared = port.clear(dir, &mut journal).await;
-                let (tokens, ()) = (direct?, cleared?);
-                (plan.model.clone(), tokens)
+            } else {
+                Vec::new()
             };
 
-            let via = BTreeMap::from([("text".to_string(), via_model)]);
-            let lines = lines(&heard, &plan.spoken).into_iter();
-            let mut said: Vec<Said> = lines.map(|line| Said { line, via: via.clone() }).collect();
-            let foreign = |said: &Said| plan.into.iter().any(|into| *into != said.line.language);
-            let todo: Vec<usize> = (0..said.len()).filter(|&i| foreign(&said[i])).collect();
+            if !journal.said_ready {
+                let planned =
+                    plan_segments(length_ms, plan.segment_max_ms.unwrap_or(SEGMENT_MAX_MS));
+                let plan_matches = journal.segments.len() == planned.len()
+                    && journal
+                        .segments
+                        .iter()
+                        .zip(&planned)
+                        .all(|(s, p)| s.index == p.index && s.t0 == p.t0 && s.t1 == p.t1);
+                if !plan_matches {
+                    if let Some(ref port) = soniox {
+                        port.clear(dir, &mut journal).await?;
+                    }
+                    journal.segments = planned
+                        .into_iter()
+                        .map(|p| SegmentState {
+                            index: p.index,
+                            t0: p.t0,
+                            t1: p.t1,
+                            ..SegmentState::default()
+                        })
+                        .collect();
+                    journal.save(dir)?;
+                }
+
+                let total_segments = journal.segments.len();
+                let mut all_tokens = Vec::new();
+                let mut via_model = plan.model.clone();
+                for seg_idx in 0..total_segments {
+                    if journal.segments[seg_idx].done {
+                        let cached: Option<Vec<Token>> =
+                            load_json_opt(&seg_tokens_path(dir, journal.segments[seg_idx].index))?;
+                        if let Some(tokens) = cached {
+                            if let Some(ref used) = journal.segments[seg_idx].model {
+                                via_model = used.clone();
+                            }
+                            all_tokens.extend(tokens);
+                            continue;
+                        }
+                        journal.segments[seg_idx].done = false;
+                        journal.save(dir)?;
+                    }
+
+                    let city_heard = if let Some((ref ours, ref backend)) = city_soniox {
+                        transcribe_via_city_segment(
+                            ours,
+                            backend,
+                            tree,
+                            tape,
+                            plan,
+                            &mut journal,
+                            seg_idx,
+                            total_segments,
+                            live_active,
+                            max_poll_ms,
+                            &mut progress,
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+
+                    let (used_model, mut seg_tokens) = if let Some((used_model, tokens)) = city_heard
+                    {
+                        (used_model, tokens)
+                    } else {
+                        if soniox.is_none() {
+                            let p = Port::open(http, keys, Service::Soniox, &plan.soniox).await?;
+                            if expects_translation && translator.is_none() {
+                                translator = Some(
+                                    Port::open(http, keys, Service::OpenRouter, &plan.openrouter)
+                                        .await?,
+                                );
+                            }
+                            soniox = Some(p);
+                        }
+                        let port = soniox.as_ref().expect("soniox port initialized");
+                        let direct = match port
+                            .transcribe_segment(
+                                tree,
+                                tape,
+                                plan,
+                                &mut journal,
+                                seg_idx,
+                                total_segments,
+                                max_poll_ms,
+                                &mut progress,
+                            )
+                            .await
+                        {
+                            Ok(tokens) => tokens,
+                            Err(
+                                end @ (End::Retry("transcription-timeout")
+                                | End::Retry("transcription-failed")),
+                            ) => {
+                                port.clear(dir, &mut journal).await?;
+                                return Err(end);
+                            }
+                            Err(end) => return Err(end),
+                        };
+                        (plan.model.clone(), direct)
+                    };
+
+                    shift_segment_tokens(
+                        &mut seg_tokens,
+                        &journal.segments[seg_idx],
+                        total_segments,
+                    );
+                    save_json_atomic(
+                        &seg_tokens_path(dir, journal.segments[seg_idx].index),
+                        &seg_tokens,
+                    )?;
+                    journal.segments[seg_idx].model = Some(used_model.clone());
+                    journal.segments[seg_idx].done = true;
+                    journal.save(dir)?;
+                    via_model = used_model;
+                    all_tokens.extend(seg_tokens);
+                }
+
+                if let Some(ref port) = soniox {
+                    port.clear(dir, &mut journal).await?;
+                }
+
+                let via = BTreeMap::from([("text".to_string(), via_model)]);
+                said = lines(&all_tokens, &plan.spoken)
+                    .into_iter()
+                    .map(|line| Said { line, via: via.clone() })
+                    .collect();
+                save_json_atomic(&said_checkpoint_path(dir), &said)?;
+                journal.said_ready = true;
+                journal.save(dir)?;
+            } else if let Some(ref port) = soniox {
+                port.clear(dir, &mut journal).await?;
+            }
+
+            let foreign =
+                |said: &Said| plan.into.iter().any(|into| *into != said.line.language);
+            let needs_translation = |said: &Said| {
+                plan.into
+                    .iter()
+                    .any(|into| *into != said.line.language && !said.via.contains_key(into))
+            };
+            let total_foreign = said.iter().filter(|s| foreign(s)).count();
+            let todo: Vec<usize> = (0..said.len()).filter(|&i| needs_translation(&said[i])).collect();
+            let done_before = total_foreign.saturating_sub(todo.len());
             if !todo.is_empty() {
                 let mut handled_by_city = false;
                 if let Some((ours, backend)) = keys.city_svc(Service::OpenRouter) {
                     let mut legacy_fallback = false;
                     for (n, batch) in todo.chunks(BATCH).enumerate() {
-                        progress("translating", n * BATCH, todo.len());
+                        progress("translating", done_before + n * BATCH, total_foreign);
                         match translate_via_city(&ours, &backend, plan, &mut said, batch).await? {
                             Some(rem) => {
                                 for i in rem {
                                     let _ = translate_via_city(&ours, &backend, plan, &mut said, &[i]) // dropped: single-line retry judges directly into said
                                         .await?;
                                 }
+                                save_json_atomic(&said_checkpoint_path(dir), &said)?;
                             }
                             None => {
                                 legacy_fallback = true;
@@ -1436,10 +1999,11 @@ where
                     }
                     if let Some(port) = &translator {
                         for (n, batch) in todo.chunks(BATCH).enumerate() {
-                            progress("translating", n * BATCH, todo.len());
+                            progress("translating", done_before + n * BATCH, total_foreign);
                             for i in port.translate(plan, &mut said, batch).await? {
                                 port.translate(plan, &mut said, &[i]).await?;
                             }
+                            save_json_atomic(&said_checkpoint_path(dir), &said)?;
                         }
                     }
                 }
@@ -1454,7 +2018,7 @@ where
                 said.into_iter().enumerate().map(|(n, s)| (key(n), Some(s))).collect();
             shelf.put(&plan.id, LINE, &keyed, now()).map_err(shelved)?;
             commit(CommitTake { take, length_ms, preview, at: now() }).await?;
-            let _ = fs::remove_file(dir.join(Journal::FILE)); // dropped: left behind if removal fails; the take is already recorded
+            cleanup_files(dir);
             Ok(())
         } => Some(res),
     };
@@ -1472,12 +2036,10 @@ where
                 if let Some(ref port) = soniox {
                     port.clear_on_cancel(dir, &mut journal).await;
                 } else {
-                    let removed = fs::remove_file(dir.join(Journal::FILE));
-                    let _ = removed; // dropped: best-effort journal removal on cancel
+                    cleanup_files(dir);
                 }
             } else {
-                let removed = fs::remove_file(dir.join(Journal::FILE));
-                let _ = removed; // dropped: best-effort journal removal on cancel
+                cleanup_files(dir);
             }
             End::Done
         }
@@ -1506,6 +2068,7 @@ pub async fn write_with(
         tape,
         plan,
         keys,
+        None,
         None,
         &now,
         progress,

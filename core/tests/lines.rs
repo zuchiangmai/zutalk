@@ -1,4 +1,6 @@
-use zutalk_core::live::lines::{Assembler, Boundary, Line, Token};
+use zutalk_core::live::lines::{
+    Assembler, Boundary, Line, Token, clean_repeated_text, clean_tokens,
+};
 
 /// A settled word, as the service sends it.
 fn said(text: &str, language: &str, speaker: &str, start_ms: u32, end_ms: u32) -> Token {
@@ -860,4 +862,50 @@ fn odd_tokens_do_not_panic() {
         lines.tail();
     }
     assert!(Assembler::new(&["en"]).push(&[], Boundary::Seam).is_empty());
+}
+
+#[test]
+fn collapses_asr_yeah_hallucination_loops_across_bpe_subwords_and_preserves_emphasis() {
+    assert_eq!(clean_repeated_text("Wait, wait, wait!"), "Wait, wait, wait!");
+    assert_eq!(clean_repeated_text("No, no, no, no."), "No, no, no, no.");
+    assert_eq!(clean_repeated_text("Yeah. Yeah. Yeah. Yeah. Yeah."), "Yeah.");
+    assert_eq!(
+        clean_repeated_text(
+            "We measure grip strength. Yeah. Yeah. Yeah, yeah. Yeah. Yeah. Yeah. Yeah. Yeah. Walking speed matters."
+        ),
+        "We measure grip strength. Walking speed matters."
+    );
+    assert_eq!(clean_repeated_text("好的。好的。好的。好的。好的。好的。好的。好的。"), "");
+    assert_eq!(
+        clean_repeated_text(
+            "Thank you very much. Thank you very much. Thank you very much. Thank you very much. Thank you very much. Thank you very much. Thank you very much. Thank you very much."
+        ),
+        ""
+    );
+
+    let mut raw = vec![said(" We", "en", "1", 0, 200), said(" ship.", "en", "1", 200, 450)];
+    for k in 0..30u32 {
+        let at = 500 + k * 300;
+        raw.push(said(" Ye", "en", "1", at, at + 80));
+        raw.push(said("ah,", "en", "1", at + 80, at + 150));
+        raw.push(said(" yeah.", "en", "1", at + 150, at + 250));
+    }
+    raw.push(said(" Next", "en", "1", 10_000, 10_200));
+    raw.push(said(" slide.", "en", "1", 10_200, 10_500));
+
+    let cleaned = clean_tokens(&raw);
+    let combined: String = cleaned.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(combined.trim(), "We ship. Next slide.");
+
+    let mut live_asm = Assembler::new(&["en"]);
+    for k in 0..12u32 {
+        let tok =
+            said(if k % 3 == 0 { " Yeah," } else { " yeah." }, "en", "1", k * 200, k * 200 + 150);
+        assert!(live_asm.push(&[tok], Boundary::None).is_empty());
+    }
+    assert!(live_asm.tail().is_empty(), "live tail must drop pure repetition loop");
+    assert!(
+        live_asm.push(&[], Boundary::Provider).is_empty(),
+        "finalized line must drop pure repetition loop"
+    );
 }

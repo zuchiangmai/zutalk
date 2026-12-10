@@ -1783,3 +1783,67 @@ async fn real_soniox_hears_synthesized_speech_in_two_languages() {
     eprintln!("the second sentence, fed at {second_at} ms, is placed {off} ms from there");
     assert!((-200..=500).contains(&off), "placed {off} ms off");
 }
+
+#[tokio::test(start_paused = true)]
+async fn prolonged_silence_gates_audio_with_finalize_and_resumes_with_preroll_and_synced_clock() {
+    let stats = Stats::new();
+    let (dial, mut conns) = duplex_dial();
+    let mut lane =
+        start_with("ws://duplex.local", Stream::Transcribe, TestKeys::default(), dial, stats);
+    let (mut ws, _) = duplex_accept(&mut conns).await;
+
+    for i in 0..29 {
+        lane.record(noise(40));
+        assert_eq!(duplex_sent(&mut ws).await, Sent::Audio(BLOCK * 2), "pre-gate block {i}");
+    }
+
+    lane.record(noise(40));
+    assert_eq!(
+        duplex_sent(&mut ws).await,
+        control("finalize"),
+        "3.0 s of quiet triggers finalize and gates further silence"
+    );
+
+    for _ in 0..20 {
+        lane.record(noise(40));
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        duplex_sent(&mut ws).await,
+        control("keepalive"),
+        "silence-gated connection keeps socket alive without sending PCM"
+    );
+
+    lane.record(loud());
+    for i in 0..4 {
+        assert_eq!(
+            duplex_sent(&mut ws).await,
+            Sent::Audio(BLOCK * 2),
+            "expected 3 preroll blocks + resumed loud block ({i})"
+        );
+    }
+
+    duplex_say(
+        &mut ws,
+        json!({
+            "tokens": [word("Hello", 3_150, 3_300), end()],
+            "total_audio_proc_ms": 3_300
+        }),
+    )
+    .await;
+    let lines = loop {
+        if let Event::Lines { lines, .. } = lane.event().await {
+            break lines;
+        }
+    };
+    assert_eq!(lines[0].text, "Hello");
+    assert_eq!(lines[0].t0, 4_950, "capture clock preserves 2s skipped silence offset");
+    assert_eq!(lines[0].t1, 5_100);
+
+    lane.mode.send(Mode::Stopped).unwrap();
+    assert_eq!(duplex_sent(&mut ws).await, Sent::Finish);
+    duplex_say(&mut ws, json!({"tokens": [], "finished": true, "total_audio_proc_ms": 3_300}))
+        .await;
+    let (end, _) = lane.ended().await;
+    assert_eq!(end, End::Done);
+}

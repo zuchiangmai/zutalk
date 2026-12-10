@@ -140,7 +140,7 @@ export function FileArchiveView({
     resolvedEvent !== null &&
     calendar.events.some((e) => e.path === resolvedEvent.path);
   const busy = importing || refining;
-  const canHold = canSubmitEvent && !busy;
+  const canHold = canSubmitEvent;
 
   const effectiveAudio = row.audio && includeAudio;
   const payloadRef = useRef({ path: resolvedEvent?.path ?? null, audio: effectiveAudio });
@@ -158,24 +158,15 @@ export function FileArchiveView({
   }, [row.id, row.audio, recording, activeFile, defaultOpen, hostEvent]);
 
   useEffect(() => {
-    if (recording.filed?.state === 'city.filed') {
+    const filedState = recording.filed?.state;
+    if (filedState === 'city.filed') {
       setPhase((p) => filePhaseStep(p, { is: 'ServerFiled' }));
-    } else if (activeFile !== null || recording.filed?.state === '') {
-      setPhase((p) => (p === 'kept' || p === 'review' ? 'submitting' : p));
-    } else if (
-      recording.filed &&
-      recording.filed.state !== '' &&
-      recording.filed.state !== 'city.filed'
-    ) {
+    } else if (activeFile !== null || filedState === '') {
+      setPhase((p) => (p === 'kept' || p === 'review' || p === 'filed' ? 'submitting' : p));
+    } else if (filedState !== undefined && filedState !== '' && filedState !== 'city.filed') {
       setPhase((p) => filePhaseStep(p, { is: 'ServerFailed' }));
     }
-  }, [recording.filed, activeFile]);
-
-  useEffect(() => {
-    if (busy && phase === 'holding') {
-      setPhase((p) => filePhaseStep(p, { is: 'HoldCancel' }));
-    }
-  }, [busy, phase]);
+  }, [recording.filed?.state, activeFile]);
 
   useEffect(() => {
     if (!row.audio) setIncludeAudio(false);
@@ -367,7 +358,9 @@ export function FileArchiveView({
         ? t('file.uploading_audio')
         : activeProg
           ? word('step code', activeProg.step)
-          : t('file.submitting');
+          : busy
+            ? t('file.waiting_refine')
+            : t('file.submitting');
     return (
       <Card className="file-status-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, width: '100%' }} role="status">
@@ -410,6 +403,9 @@ export function FileArchiveView({
             </span>
           )}
           <Tag>{filedSummary}</Tag>
+          <Pill quiet onClick={() => setPhase((p) => filePhaseStep(p, { is: 'Reopen' }))}>
+            {t('file.rearchive')}
+          </Pill>
         </div>
       </Card>
     );
@@ -509,7 +505,7 @@ export function FileArchiveView({
         <Pill quiet onClick={() => setPhase((p) => filePhaseStep(p, { is: 'Keep' }))}>
           {t('file.skip')}
         </Pill>
-        {busy && <span className="k">{word('code', 'recording.writing')}</span>}
+        {busy && <span className="k">{t('file.waiting_refine')}</span>}
         {!busy && !canSubmitEvent && calendar === null && (
           <span className="k">{word('code', 'city.none')}</span>
         )}

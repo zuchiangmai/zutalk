@@ -415,6 +415,21 @@ export function ReaderView({
             </button>
             {openMenu === 'more' && (
               <div className="pop pop-right menu" role="menu">
+                {exportersFor(exporters, recording.audio_ext).map((exp) => (
+                  <button
+                    key={exp}
+                    type="button"
+                    role="menuitem"
+                    className="menu-i"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onExport(exp, activeLangs);
+                    }}
+                  >
+                    {exportLabel(exp, recording.audio_ext)}
+                  </button>
+                ))}
+                {exportersFor(exporters, recording.audio_ext).length > 0 && <hr />}
                 {row.audio && (
                   <div style={{ padding: '6px 8px', display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <InlineConfirm
@@ -611,6 +626,13 @@ export function ReaderView({
               {t('refine.open_settings')}
             </Pill>
           )}
+        </div>
+      )}
+
+      {refineView.kind === 'refined' && !isRecordingThis && row.audio && (
+        <div className="acts">
+          <Tag tone="ok">{t('refine.refined')}</Tag>
+          <Pill onClick={onRefine}>{t('refine.regenerate')}</Pill>
         </div>
       )}
 

@@ -111,7 +111,7 @@ pub(crate) enum Msg {
     Booted(Box<BootOut>),
     Devices(Vec<Device>),
     Ended(String),
-    Wrote { id: String, epoch: u64 },
+    Wrote { id: String, epoch: u64, ok: bool, refile: Option<Filing> },
     ImportSealed { id: String, epoch: u64, refine: bool, target: SealTarget },
     ImportFailed { id: String, epoch: u64, code: &'static str },
     ImportCancelled { id: String, epoch: u64 },
@@ -223,6 +223,7 @@ pub(crate) struct Hub {
     importing: BTreeMap<String, u64>,
     refining: BTreeMap<String, u64>,
     filing: BTreeMap<String, u64>,
+    pending_filings: BTreeMap<String, Filing>,
     moving: bool,             // the 0.8 library is being moved in
     shelf_by: Option<String>, // active shelf DID (did:zu when signed in, did:key when local)
     dirty: u64,
@@ -288,6 +289,7 @@ impl Hub {
             importing: BTreeMap::new(),
             refining: BTreeMap::new(),
             filing: BTreeMap::new(),
+            pending_filings: BTreeMap::new(),
             moving: false,
             shelf_by: None,
             dirty: 0,
@@ -464,7 +466,9 @@ impl Hub {
             self.work.write_recovered(owed);
         }
         for (id, filing) in survey.filings {
-            if let Err(c) = self.start_filing(id, filing) {
+            if self.busy(&id) {
+                self.pending_filings.insert(id, filing);
+            } else if let Err(c) = self.start_filing(id, filing) {
                 self.said.say(c);
             }
         }
@@ -523,11 +527,21 @@ impl Hub {
                 self.stop();
             }
             Msg::Ended(_) => {} // from a recording that has stopped
-            Msg::Wrote { id, epoch } => {
+            Msg::Wrote { id, epoch, ok, refile } => {
                 if self.refining.get(&id) == Some(&epoch) {
                     self.refining.remove(&id);
                     self.need_retain = true;
                     self.mark_dirty();
+                    if ok {
+                        if let Some(filing) = self.pending_filings.remove(&id).or(refile)
+                            && let Err(c) = self.start_filing(id.clone(), filing.clone())
+                        {
+                            self.work.fail_filing(id, filing, c);
+                            self.said.say(c);
+                        }
+                    } else if let Some(filing) = self.pending_filings.remove(&id) {
+                        self.work.fail_filing(id, filing, "recording.writing");
+                    }
                 }
             }
             Msg::ImportSealed { id, epoch, refine, target } => {
@@ -540,18 +554,27 @@ impl Hub {
                     } else {
                         self.need_retain = true;
                         self.mark_dirty();
+                        if let Some(filing) = self.pending_filings.remove(&id)
+                            && let Err(c) = self.start_filing(id, filing)
+                        {
+                            self.said.say(c);
+                        }
                     }
                 }
             }
             Msg::ImportFailed { id, epoch, code } => {
                 if self.importing.get(&id) == Some(&epoch) {
                     self.importing.remove(&id);
+                    if let Some(filing) = self.pending_filings.remove(&id) {
+                        self.work.fail_filing(id, filing, code);
+                    }
                     self.said.say(code);
                 }
             }
             Msg::ImportCancelled { id, epoch } => {
                 if self.importing.get(&id) == Some(&epoch) {
                     self.importing.remove(&id);
+                    self.pending_filings.remove(&id);
                 }
             }
             Msg::RefineReady { id, from } => {
@@ -742,7 +765,13 @@ impl Hub {
             },
             Msg::City(Ok(_)) => {}
             Msg::City(Err(end)) => return Err(code(end)),
-            Msg::FilingReady(id, filing) => self.start_filing(id, filing)?,
+            Msg::FilingReady(id, filing) => {
+                if self.busy(&id) {
+                    self.pending_filings.insert(id, filing);
+                } else {
+                    self.start_filing(id, filing)?;
+                }
+            }
             Msg::Filed { id, epoch, said } => {
                 if self.filing.get(&id) == Some(&epoch) {
                     self.filing.remove(&id);
@@ -837,6 +866,7 @@ impl Hub {
                 self.importing.remove(&id);
                 self.refining.remove(&id);
                 self.filing.remove(&id);
+                self.pending_filings.remove(&id);
                 self.work.cancel_recording_jobs(&id);
                 self.work.remove(id)?;
             }
@@ -1071,8 +1101,7 @@ impl Hub {
                 self.work.install();
             }
             Command::City { address } => self.work.city(address),
-            // What is still being written is filed once it is written.
-            Command::File { id, .. } if self.busy(&id) => return Err("recording.writing"),
+            Command::File { id, .. } if self.under_way(&id) => return Err("recording.under_way"),
             Command::File { id, event, audio } => {
                 self.work.begin_file(id, event, audio)?;
             }
@@ -1119,6 +1148,7 @@ impl Hub {
             .keys()
             .chain(self.refining.keys())
             .chain(self.filing.keys())
+            .chain(self.pending_filings.keys())
             .cloned()
             .collect();
         if let Some((id, _, _, _)) = &self.recording {

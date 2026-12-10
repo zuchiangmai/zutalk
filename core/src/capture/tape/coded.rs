@@ -379,6 +379,17 @@ pub(crate) fn each_coded(
     dir: &Path,
     key: &[u8; 32],
     limit: usize,
+    each: impl FnMut(Coded),
+) -> io::Result<Option<(&'static Format, u32, u32)>> {
+    each_coded_range(dir, key, limit, 0, u32::MAX, each)
+}
+
+pub(crate) fn each_coded_range(
+    dir: &Path,
+    key: &[u8; 32],
+    limit: usize,
+    from_block: u32,
+    to_block: u32,
     mut each: impl FnMut(Coded),
 ) -> io::Result<Option<(&'static Format, u32, u32)>> {
     let spans = inspect(dir, false)?;
@@ -389,14 +400,24 @@ pub(crate) fn each_coded(
         let Some(header) = span.header else { continue };
         let (format, delay) = parse_header(&header)?;
         described.get_or_insert((format, delay));
-        let mut f = File::open(file(dir, span.minute))?;
-        f.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
         let mut start = span.minute * MINUTE_BLOCKS;
         let end = start + span.blocks;
-        while start < end && opened < limit {
+        total += span.blocks;
+        if end <= from_block || start >= to_block || opened >= limit {
+            continue;
+        }
+        let mut f = File::open(file(dir, span.minute))?;
+        f.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
+        while start < end && opened < limit && start < to_block {
             let mut head = [0u8; HEAD_BYTES];
             f.read_exact(&mut head)?;
             let head = parse_head(&head)?;
+            let rec_end = start + u32::from(head.blocks);
+            if rec_end <= from_block {
+                f.seek(SeekFrom::Current(head.sealed as i64))?;
+                start = rec_end;
+                continue;
+            }
             let mut sealed = vec![0u8; head.sealed];
             f.read_exact(&mut sealed)?;
             let aad = aad(&header, start, head.blocks, head.flags);
@@ -412,16 +433,18 @@ pub(crate) fn each_coded(
                     return Err(bad("block does not open"));
                 }
                 let (bytes, after) = after.split_at(size);
-                each(Coded { index: start + n, fresh: n == 0 && head.flags & FRESH != 0, bytes });
+                let idx = start + n;
+                if idx >= from_block && idx < to_block {
+                    each(Coded { index: idx, fresh: n == 0 && head.flags & FRESH != 0, bytes });
+                }
                 rest = after;
             }
             if !rest.is_empty() {
                 return Err(bad("block does not open"));
             }
-            start += u32::from(head.blocks);
+            start = rec_end;
             opened += 1;
         }
-        total += span.blocks;
     }
     Ok(described.map(|(format, delay)| (format, delay, total * BLOCK_MS)))
 }
@@ -589,13 +612,33 @@ impl Narrow {
 }
 
 /// Every block in order as the live path's 16 kHz mono, and the length in ms.
-pub(crate) fn read(dir: &Path, key: &[u8; 32], mut each: impl FnMut(Block)) -> io::Result<u32> {
+pub(crate) fn read(dir: &Path, key: &[u8; 32], each: impl FnMut(Block)) -> io::Result<u32> {
+    read_range(dir, key, 0, u32::MAX, each)
+}
+
+/// Decodes blocks covering `[from_ms, to_ms)` as 16 kHz mono PCM without decrypting outside minutes.
+pub(crate) fn read_range(
+    dir: &Path,
+    key: &[u8; 32],
+    from_ms: u32,
+    to_ms: u32,
+    mut each: impl FnMut(Block),
+) -> io::Result<u32> {
     let Some((format, delay)) = describe(dir)? else { return Ok(0) };
     let (mut unpack, mut narrow) = (Unpack::new(format, delay)?, Narrow::new(format)?);
+    let from_block = (from_ms / BLOCK_MS).saturating_sub(20);
+    let to_block = if to_ms == u32::MAX { u32::MAX } else { to_ms.div_ceil(BLOCK_MS) };
+    let offset_ms = from_block * BLOCK_MS;
+    let mut emit = |mut block: Block| {
+        block.t_ms = block.t_ms.saturating_add(offset_ms);
+        if block.t_ms >= from_ms && block.t_ms < to_ms {
+            each(block);
+        }
+    };
     let mut failed = None;
-    let read = each_coded(dir, key, usize::MAX, |coded| {
+    let read = each_coded_range(dir, key, usize::MAX, from_block, to_block, |coded| {
         if failed.is_none()
-            && let Err(e) = unpack.block(&coded, &mut |samples| narrow.push(samples, &mut each))
+            && let Err(e) = unpack.block(&coded, &mut |samples| narrow.push(samples, &mut emit))
         {
             failed = Some(e);
         }
@@ -603,8 +646,8 @@ pub(crate) fn read(dir: &Path, key: &[u8; 32], mut each: impl FnMut(Block)) -> i
     if let Some(e) = failed {
         return Err(e);
     }
-    unpack.finish(&mut |samples| narrow.push(samples, &mut each));
-    narrow.finish(&mut each);
+    unpack.finish(&mut |samples| narrow.push(samples, &mut emit));
+    narrow.finish(&mut emit);
     Ok(read.map_or(0, |(_, _, ms)| ms))
 }
 

@@ -7,9 +7,9 @@ use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zu::SecretKey;
 use zutalk_core::ai::write::{
-    Answer, Draft, GUARDS, Journal, MODELS, Owed, Plan, WAV_QUEUE_CHUNKS, answers, ends, judge,
-    lines, numbers, numbers_in, owed, owed_for, request, status, sweep, tokens, transcription,
-    wav_header, write,
+    Answer, Draft, GUARDS, Journal, MODELS, Owed, Plan, SEGMENT_MAX_MS, SegmentState,
+    WAV_QUEUE_CHUNKS, answers, ends, judge, lines, numbers, numbers_in, owed, owed_for,
+    plan_segments, request, status, sweep, tokens, transcription, wav_header, write,
 };
 use zutalk_core::capture::clock::{BLOCK, Block};
 use zutalk_core::capture::tape::Writer;
@@ -21,7 +21,7 @@ use zutalk_core::rt::supervise::{End, Tree};
 
 const ME: &str = "did:zu:ewvi7nxzyoun6zhxrhs64oiz";
 const ID: &str = "kx7q2m5v4tbn3hpw";
-const NAME: &str = "zutalk-kx7q2m5v4tbn3hpw.wav";
+const NAME: &str = "zutalk-kx7q2m5v4tbn3hpw.ogg";
 const NOW: i64 = 1_800_000_000_000;
 const TAPE_KEY: [u8; 32] = [7; 32];
 
@@ -241,6 +241,7 @@ fn the_transcription_is_asked_with_the_glossary_and_the_topic() {
     assert_eq!(body["file_id"], "file-1");
     assert_eq!(body["client_reference_id"], NAME);
     assert_eq!(body["language_hints"], json!(["en", "zh"]));
+    assert_eq!(body["language_hints_strict"], true);
     assert_eq!(body["enable_language_identification"], true);
     assert_eq!(body["enable_speaker_diarization"], true);
     assert_eq!(body["context"]["terms"], json!(["ZuTalk", "ซูทอล์ก"]));
@@ -248,8 +249,10 @@ fn the_transcription_is_asked_with_the_glossary_and_the_topic() {
         body["context"]["general"],
         json!([{ "key": "topic", "value": "Shipping schedule" }])
     );
-    let bare = Plan { terms: Vec::new(), topic: String::new(), ..plan };
-    assert!(transcription(&bare, NAME, "file-1")["context"].is_null());
+    let bare = Plan { spoken: Vec::new(), terms: Vec::new(), topic: String::new(), ..plan };
+    let bare_body = transcription(&bare, NAME, "file-1");
+    assert!(bare_body["context"].is_null());
+    assert!(bare_body["language_hints_strict"].is_null());
 }
 
 #[test]
@@ -377,6 +380,7 @@ fn the_journal_is_whole_on_disk_or_not_there() {
         owed: strings(&["files/f1", "transcriptions/t1"]),
         take: 2,
         failed: None,
+        ..Journal::default()
     };
     journal.save(dir.path()).unwrap();
     assert_eq!(Journal::load(dir.path()), Ok(journal));
@@ -715,9 +719,7 @@ async fn soniox(log: &Log) -> MockServer {
         move |request: &Request| {
             log.lock().unwrap().push("POST /v1/files".into());
             let body = String::from_utf8_lossy(&request.body);
-            let wav = request.body.windows(4).position(|w| w == b"RIFF").unwrap();
-            let size = u32::from_le_bytes(request.body[wav + 40..wav + 44].try_into().unwrap());
-            assert_eq!(size, 2 * 32_000, "two seconds of 16-bit samples at 16 kHz");
+            assert!(request.body.windows(4).any(|w| w == b"OggS"), "uploaded Ogg Opus stream");
             assert!(body.contains(&format!("filename=\"{NAME}\"")));
             assert_eq!(request.headers["authorization"], "Bearer soniox-key");
             ResponseTemplate::new(201).set_body_json(json!({ "id": "file-1" }))
@@ -778,7 +780,9 @@ fn translated(text: &str) -> &'static str {
 }
 
 /// A translator: each model row answers as `answer` says, given the lines it was asked about.
-async fn openrouter(answer: fn(&str, &[(u64, String)]) -> ResponseTemplate) -> MockServer {
+async fn openrouter(
+    answer: impl Fn(&str, &[(u64, String)]) -> ResponseTemplate + Send + Sync + 'static,
+) -> MockServer {
     let server = MockServer::start().await;
     let respond = move |request: &Request| {
         let body: Value = request.body_json().unwrap();
@@ -901,7 +905,18 @@ async fn a_remote_file_left_by_an_interrupted_write_is_deleted_by_the_next_sweep
             name: Some(NAME.into()),
             owed: strings(&["files/file-1"]),
             take: 0,
-            failed: None
+            failed: None,
+            segments: vec![SegmentState {
+                index: 0,
+                t0: 0,
+                t1: 2_000,
+                city_job: None,
+                soniox_file: Some("file-1".into()),
+                soniox_job: None,
+                model: None,
+                done: false,
+            }],
+            said_ready: false,
         }
     );
 
@@ -930,10 +945,7 @@ async fn a_remote_file_left_by_an_interrupted_write_is_deleted_by_the_next_sweep
     assert_eq!(sweep(&recording.root, &plan.soniox, &Keyring::both()).await, End::Done);
     let deleted: Vec<String> =
         log.lock().unwrap().iter().filter(|e| e.starts_with("DELETE")).cloned().collect();
-    assert_eq!(
-        deleted,
-        ["DELETE /v1/transcriptions/tr-9", "DELETE /v1/files/file-1", "DELETE /v1/files/file-1"]
-    );
+    assert_eq!(deleted, ["DELETE /v1/transcriptions/tr-9", "DELETE /v1/files/file-1"]);
     assert_eq!(Journal::load(&recording.tape).unwrap().name, None);
     assert_eq!(read(&recording).about.take, 0, "nothing was written");
 
@@ -1473,7 +1485,7 @@ async fn real_soniox_async_writes_a_take_and_leaves_nothing_behind() {
 
     // Nothing of it is left at the service.
     let http = reqwest::Client::new();
-    let name = format!("zutalk-{id}.wav");
+    let name = format!("zutalk-{id}.ogg");
     for kind in ["files", "transcriptions"] {
         let url = format!("https://api.soniox.com/v1/{kind}?limit=1000");
         let listed: Value =
@@ -1484,4 +1496,298 @@ async fn real_soniox_async_writes_a_take_and_leaves_nothing_behind() {
         });
         assert_eq!(left.count(), 0, "{kind} left behind");
     }
+}
+
+#[tokio::test]
+async fn resumes_from_saved_segments_and_translated_batches_without_reuploading() {
+    let recording = recording(2);
+    let stt = MockServer::start().await;
+    let file_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let job_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let file_posts = file_posts.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/files"))
+            .respond_with(move |_req: &Request| {
+                file_posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(201).set_body_json(json!({ "id": "file-1" }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    {
+        let job_posts = job_posts.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/transcriptions"))
+            .respond_with(move |_req: &Request| {
+                job_posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(201).set_body_json(json!({ "id": "tr-1" }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/v1/transcriptions/tr-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "completed" })))
+        .mount(&stt)
+        .await;
+    let mut long_tokens = Vec::new();
+    for i in 0..45u32 {
+        let at = i * 5_000;
+        long_tokens.push(json!({
+            "text": format!(" Sentence {i}."),
+            "start_ms": at,
+            "end_ms": at + 400,
+            "language": "en",
+            "speaker": 1,
+        }));
+    }
+    Mock::given(method("GET"))
+        .and(path("/v1/transcriptions/tr-1/transcript"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "tr-1",
+            "tokens": long_tokens,
+        })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [], "transcriptions": [], "next_page_cursor": null
+        })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(204)).mount(&stt).await;
+
+    let fail_second_batch = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let seen_batches = Arc::new(Mutex::new(Vec::<Vec<usize>>::new()));
+    let mt = {
+        let fail_second_batch = fail_second_batch.clone();
+        let seen_batches = seen_batches.clone();
+        openrouter(move |_model, asked| {
+            let ids: Vec<usize> = asked.iter().map(|(id, _)| *id as usize).collect();
+            seen_batches.lock().unwrap().push(ids.clone());
+            if ids.contains(&40) && fail_second_batch.load(std::sync::atomic::Ordering::Acquire) {
+                return ResponseTemplate::new(429);
+            }
+            let out: Vec<Value> = ids
+                .into_iter()
+                .map(|id| json!({ "id": id, "unclear": false, "facts": [], "to": { "zh": format!("第{id}句。") } }))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": json!({ "lines": out }).to_string() } }]
+            }))
+        })
+        .await
+    };
+
+    let plan = plan(&stt.uri(), &mt.uri(), &["zh"]);
+    let tree = test_tree();
+    let end1 = write(
+        &tree,
+        &recording.shelf,
+        (&recording.tape, &TAPE_KEY),
+        &plan,
+        &Keyring::both(),
+        || NOW,
+        |_, _, _| {},
+    )
+    .await;
+    assert_eq!(end1, End::Retry("service-busy"));
+    assert!(recording.tape.join("write.said.json").exists());
+    assert_eq!(file_posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(job_posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    fail_second_batch.store(false, std::sync::atomic::Ordering::Release);
+    seen_batches.lock().unwrap().clear();
+    let end2 = write(
+        &tree,
+        &recording.shelf,
+        (&recording.tape, &TAPE_KEY),
+        &plan,
+        &Keyring::both(),
+        || NOW + 1,
+        |_, _, _| {},
+    )
+    .await;
+    assert_eq!(end2, End::Done);
+    assert_eq!(
+        file_posts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "retry must not re-upload audio once segment checkpoint completed"
+    );
+    assert_eq!(
+        job_posts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "retry must not re-create Soniox transcription once segment checkpoint completed"
+    );
+    let retried_ids = seen_batches.lock().unwrap().clone();
+    assert_eq!(retried_ids, vec![vec![40, 41, 42, 43, 44]]);
+    let done = read(&recording);
+    assert_eq!(done.about.take, 1);
+    assert_eq!(done.lines.len(), 45);
+    assert!(!recording.tape.join(Journal::FILE).exists());
+    assert!(!recording.tape.join("write.said.json").exists());
+    assert!(!recording.tape.join("write.seg.0.json").exists());
+}
+
+#[tokio::test]
+async fn twelve_hour_tape_segments_uploads_merges_and_archives_144_city_parts() {
+    use zutalk_core::capture::codec::FORMATS;
+    use zutalk_core::capture::tape::coded::CodedWriter;
+    use zutalk_core::out::city;
+
+    let twelve_hours_ms = 12 * 3_600_000;
+    let segments = plan_segments(twelve_hours_ms, SEGMENT_MAX_MS);
+    assert_eq!(segments.len(), 3);
+    assert_eq!((segments[0].t0, segments[0].t1), (0, 14_400_000));
+    assert_eq!((segments[1].t0, segments[1].t1), (14_400_000, 28_800_000));
+    assert_eq!((segments[2].t0, segments[2].t1), (28_800_000, 43_200_000));
+
+    let root = tempfile::tempdir().unwrap();
+    let id = "twelvehour000001";
+    let tape = root.path().join("tape").join(id);
+    let mut writer = CodedWriter::create(&tape, &TAPE_KEY, &FORMATS[0]).unwrap();
+    for i in 0..60u32 {
+        writer.append(&Block { wide: None, t_ms: i * 100, pcm: vec![0; BLOCK] }).unwrap();
+    }
+    writer.sync().unwrap();
+    drop(writer);
+
+    let shelf = Shelf::new(root.path().join("shelf"), ME, Arc::new(SecretKey::from_seed(&[5; 32])));
+    let about = About { started: NOW, spoken: strings(&["en"]), ..About::default() };
+    shelf.put(id, RECORDING, &[(id.to_owned(), Some(about))], NOW).unwrap();
+
+    let stt = MockServer::start().await;
+    let uploads = Arc::new(Mutex::new(Vec::<(String, usize)>::new()));
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let uploads = uploads.clone();
+        let next_idx = next_idx.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/files"))
+            .respond_with(move |req: &Request| {
+                assert!(req.body.windows(4).any(|w| w == b"OggS"), "segment must be Ogg Opus");
+                let k = next_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let marker = format!("filename=\"zutalk-{id}-seg{k}.ogg\"");
+                let text = String::from_utf8_lossy(&req.body);
+                assert!(text.contains(&marker), "expected segment filename {marker}");
+                uploads.lock().unwrap().push((marker, req.body.len()));
+                ResponseTemplate::new(201).set_body_json(json!({ "id": format!("file-{k}") }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(move |req: &Request| {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(v["language_hints_strict"], true);
+            let file_id = v["file_id"].as_str().unwrap();
+            let tr_id = file_id.replace("file-", "tr-");
+            ResponseTemplate::new(201).set_body_json(json!({ "id": tr_id }))
+        })
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/transcriptions/tr-[0-2]$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "completed" })))
+        .mount(&stt)
+        .await;
+    for k in 0..3 {
+        let spoken = match k {
+            0 => ("Morning.", "1"),
+            1 => ("Afternoon.", "1"),
+            _ => ("Evening.", "2"),
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/transcriptions/tr-{k}/transcript")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": format!("tr-{k}"),
+                "tokens": [{
+                    "text": spoken.0,
+                    "start_ms": 200,
+                    "end_ms": 500,
+                    "language": "en",
+                    "speaker": spoken.1,
+                }]
+            })))
+            .mount(&stt)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [], "transcriptions": [], "next_page_cursor": null
+        })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(204)).mount(&stt).await;
+
+    let plan = Plan {
+        id: id.into(),
+        segment_max_ms: Some(2_000),
+        ..plan(&stt.uri(), "http://127.0.0.1:9", &[])
+    };
+    let tree = test_tree();
+    let end =
+        write(&tree, &shelf, (&tape, &TAPE_KEY), &plan, &Keyring::both(), || NOW + 1, |_, _, _| {})
+            .await;
+    assert_eq!(end, End::Done);
+    assert_eq!(uploads.lock().unwrap().len(), 3);
+
+    let read = shelf.read(id).unwrap().unwrap();
+    assert_eq!(read.about.take, 1);
+    assert_eq!(read.about.length_ms, 6_000);
+    assert_eq!(read.lines.len(), 3);
+    assert_eq!(read.lines[0].1.line.t0, 200);
+    assert_eq!(read.lines[0].1.line.speaker, "s1-1");
+    assert_eq!(read.lines[1].1.line.t0, 2_200);
+    assert_eq!(read.lines[1].1.line.speaker, "s2-1");
+    assert_eq!(read.lines[2].1.line.t0, 4_200);
+    assert_eq!(read.lines[2].1.line.speaker, "s3-2");
+
+    let mut read_12h = read.clone();
+    read_12h.about.length_ms = twelve_hours_ms;
+    let filing = zutalk_core::out::city::Filing {
+        city: "did:zu:city".into(),
+        did: "did:zu:city".into(),
+        event: format!("zu://{ME}/arc/event/e1"),
+        title: "12h Event".into(),
+        audio: true,
+        key: "b".repeat(32),
+        state: String::new(),
+    };
+    let audio_refs: Vec<(u32, zu::Blob)> = (0..144u32)
+        .map(|k| {
+            (
+                k * 300_000,
+                zu::Blob {
+                    cid: zu::Cid::of(zu::Codec::Raw, &k.to_be_bytes()),
+                    mime: "audio/ogg".into(),
+                    size: 1_200_000,
+                },
+            )
+        })
+        .collect();
+    let me =
+        zutalk_core::id::keys::Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) };
+    let papers = city::records(&me, &filing, &read_12h, &audio_refs, NOW + 2).unwrap();
+    assert!(!papers.held.records.is_empty());
+}
+
+#[test]
+fn write_lines_drops_massive_yeah_hallucination_before_translation() {
+    let mut toks = run(&[" Good", " morning."], "en", 0, 250);
+    for k in 0..32u32 {
+        let at = 1_000 + k * 250;
+        toks.push(token(" Ye", "en", at, at + 80));
+        toks.push(token("ah,", "en", at + 80, at + 150));
+        toks.push(token(" yeah.", "en", at + 150, at + 240));
+    }
+    toks.extend(run(&[" Next", " topic."], "en", 15_000, 250));
+    let out = lines(&toks, &[String::from("en")]);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].text, "Good morning.");
+    assert_eq!(out[1].text, "Next topic.");
 }

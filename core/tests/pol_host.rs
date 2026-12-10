@@ -191,7 +191,10 @@ async fn mock_pol_host(calls: Arc<Mutex<PolCalls>>) -> MockServer {
                 let done = matches!(args.get("done"), Some(Value::Bool(true)));
                 let mut guard = calls.lock().expect("lock");
                 if guard.uploads.is_empty() {
-                    assert!(chunk.starts_with(b"RIFF") && &chunk[8..12] == b"WAVE");
+                    assert!(chunk.starts_with(b"OggS"));
+                }
+                if done {
+                    assert_eq!(args.get("strictHints"), Some(&Value::Bool(true)));
                 }
                 guard.uploads.push((chunk.len(), done));
                 drisl_reply(Value::Map(BTreeMap::from([(
@@ -1155,4 +1158,49 @@ async fn zu_svc_429_triggers_shared_cooldown_until_cleared_by_reconnect() {
     let recovered = cloned.call_zu_svc("quota", Value::Map(BTreeMap::new()), &backend).await;
     assert!(recovered.is_ok(), "clearing cooldown on reconnect must let fresh probe succeed");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn ai_429_does_not_block_live_caption_lease_or_other_calls() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use zutalk_core::id::keys::{BACKEND_UNKNOWN, Me, Ours};
+    use zutalk_core::rt::supervise::End;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/translate"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("Too Many Requests"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/live"))
+        .respond_with(drisl_reply(Value::Map(BTreeMap::from([
+            ("key".into(), Value::Str("live-k".into())),
+            ("session".into(), Value::Str("s-1".into())),
+            ("capMs".into(), Value::Int(120_000)),
+        ]))))
+        .mount(&server)
+        .await;
+
+    let ours = Ours::new(
+        server.uri(),
+        Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[6; 32])) },
+        zutalk_core::rt::http::client().expect("http"),
+    );
+    let backend = AtomicU8::new(BACKEND_UNKNOWN);
+
+    assert_eq!(
+        ours.call_zu_svc("translate", Value::Map(BTreeMap::new()), &backend).await,
+        Err(End::Retry("busy"))
+    );
+    assert!(ours.busy_remaining_ms() > 0);
+    assert_eq!(
+        ours.live_busy_remaining_ms(),
+        0,
+        "AI translation 429 must never arm live-caption cooldown"
+    );
+
+    let live_res = ours.call_zu_svc("live", Value::Map(BTreeMap::new()), &backend).await;
+    assert!(live_res.is_ok(), "live lease must succeed immediately while AI is throttled");
+    assert_eq!(backend.load(Ordering::Relaxed), 1);
 }

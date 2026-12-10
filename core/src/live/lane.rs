@@ -14,6 +14,7 @@ use crate::rt::supervise::{End, Part, Restarts, supervise_counted};
 use crate::rt::water::Gauge;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +48,12 @@ const BEHIND_MS: u32 = 15_000;
 const HAND_OVER_LEAD_MS: u64 = 60_000;
 /// …and with this much left, whether a pause came or not. 0.8's handover margin.
 const HAND_OVER_MARGIN_MS: u64 = 15_000;
+/// Consecutive quiet audio before live captions pause sending audio and emit keepalives (3 s).
+const SILENCE_GATE_MS: u32 = 3_000;
+/// Blocks kept while silence-gated so speech onset after a long pause is never clipped (300 ms).
+const SILENCE_PREROLL_BLOCKS: usize = 3;
+/// RMS ceiling (~-52 dBFS) below soft speech used to gate dead silence and steady low room noise.
+pub const SILENCE_RMS_MAX: f64 = 80.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct Setup {
@@ -284,14 +291,22 @@ pub fn hand_over(age: Duration, cap: Duration, pause: bool) -> bool {
     age + margin >= cap || (pause && age + lead >= cap)
 }
 
-/// Whether a block is a pause in the speech: near silence, or 20 dB under the level lately,
-/// which `level` keeps from block to block. A cut there falls between words.
-pub fn quiet(pcm: &[i16], level: &mut f64) -> bool {
+/// Root-mean-square energy of one PCM audio block.
+pub fn block_rms(pcm: &[i16]) -> f64 {
     let power: f64 = pcm.iter().map(|&sample| f64::from(sample).powi(2)).sum();
-    let rms = (power / pcm.len().max(1) as f64).sqrt();
+    (power / pcm.len().max(1) as f64).sqrt()
+}
+
+fn quiet_with_rms(rms: f64, level: &mut f64) -> bool {
     let quiet = rms <= 100.0 || rms <= *level * 0.1;
     *level = if *level == 0.0 { rms } else { *level * 0.95 + rms * 0.05 };
     quiet
+}
+
+/// Whether a block is a pause in the speech: near silence, or 20 dB under the level lately,
+/// which `level` keeps from block to block. A cut there falls between words.
+pub fn quiet(pcm: &[i16], level: &mut f64) -> bool {
+    quiet_with_rms(block_rms(pcm), level)
 }
 
 /// Whether to have the service close a line open for `open_ms`, the audio `quiet_ms` into a
@@ -310,6 +325,9 @@ struct Feed {
     asked: u32,               // `sent` when it was last asked to finalize
     hush: u32,                // ms of pause the audio ends in
     level: f64,               // how loud it has been lately
+    quiet_ms: u32,
+    gated: bool,
+    preroll: VecDeque<Arc<Block>>,
 }
 
 impl Feed {
@@ -508,7 +526,8 @@ async fn open<K: Keys>(mut lane: OwnedMutexGuard<Lane<K>>) -> Result<Conn<K>, En
     let stream = lane.stream;
     lane.kick.mark_unchanged();
     let (lease, keys_ms) = loop {
-        let cooldown_ms = lane.keys.busy_remaining_ms();
+        let cooldown_ms =
+            if lane.keys.has_fresh_live_key() { 0 } else { lane.keys.busy_remaining_ms() };
         if cooldown_ms > 0 {
             lane.why = "busy";
             lane.gauges.sent.because("busy");
@@ -578,7 +597,7 @@ async fn open<K: Keys>(mut lane: OwnedMutexGuard<Lane<K>>) -> Result<Conn<K>, En
             Err(_) => return Err(End::Retry("connect")),
         };
         let hello = config(lease.key.expose(), &lane.kind, &lane.setup).to_string();
-        let opening = lane.edge == 0 && lane.why == "start";
+        let opening = lane.edge == 0;
         let (cap, feed) = (lease.session_cap, Feed::default());
         let mut conn = Conn { lane, ws, feed, dialed, cap, ending: None, wake: dialed, opening };
         tokio::select! {
@@ -695,7 +714,7 @@ impl<K: Keys> Conn<K> {
         self.lane.kick.mark_unchanged();
         let mut kick_open = true;
         loop {
-            let asleep = self.lane.paused || self.ending.is_some();
+            let asleep = self.lane.paused || self.feed.gated || self.ending.is_some();
             let Lane { audio, mode, kick, .. } = &mut *self.lane;
             tokio::select! {
                 biased;
@@ -791,9 +810,36 @@ impl<K: Keys> Conn<K> {
         Ok(())
     }
 
+    async fn send_audio_block(&mut self, block: &Block) -> Result<(), End> {
+        if self.feed.capture(self.feed.sent) != block.t_ms {
+            self.feed.anchors.push((self.feed.sent, block.t_ms));
+        }
+        self.feed.sent += BLOCK_MS;
+        let pcm: Vec<u8> = block.pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        self.send(Message::binary(pcm)).await?;
+        self.lane.keys.note_live_sent_ms(u64::from(BLOCK_MS));
+        self.lane.gauges.sent.set(u64::from(self.lane.edge));
+        Ok(())
+    }
+
+    async fn check_tail_and_cap(&mut self, pause: bool) -> Result<(), End> {
+        let open = self.lane.tail.first().map_or(0, |line| self.lane.edge.saturating_sub(line.t0));
+        let close = overlong(open.min(self.feed.sent - self.feed.asked), self.feed.hush);
+        if self.feed.sent.saturating_sub(self.feed.heard) > BEHIND_MS {
+            return Err(End::Retry("behind"));
+        }
+        if close {
+            self.finalize().await?;
+        }
+        if self.due(pause) {
+            self.finish(End::Retry("cap")).await?;
+        }
+        Ok(())
+    }
+
     async fn take(&mut self, block: Result<Arc<Block>, RecvError>) -> Result<(), End> {
         let max_backlog = if self.opening { START_BACKLOG_BLOCKS } else { BACKLOG_BLOCKS };
-        let (lane, feed) = (&mut *self.lane, &mut self.feed);
+        let lane = &mut *self.lane;
         let block = match block {
             Ok(block) if lane.audio.len() <= max_backlog => block,
             Err(RecvError::Closed) => return self.finish(End::Done).await,
@@ -821,27 +867,49 @@ impl<K: Keys> Conn<K> {
             lane.say(Link::Live).await;
         }
         lane.edge = block.t_ms + BLOCK_MS;
-        let pause = quiet(&block.pcm, &mut feed.level);
-        feed.hush = if pause { feed.hush + BLOCK_MS } else { 0 };
-        if feed.capture(feed.sent) != block.t_ms {
-            feed.anchors.push((feed.sent, block.t_ms));
+        let energy = block_rms(&block.pcm);
+        let pause = quiet_with_rms(energy, &mut self.feed.level);
+        self.feed.hush = if pause { self.feed.hush + BLOCK_MS } else { 0 };
+        self.feed.quiet_ms =
+            if energy <= SILENCE_RMS_MAX { self.feed.quiet_ms + BLOCK_MS } else { 0 };
+
+        if energy > SILENCE_RMS_MAX {
+            if self.feed.gated {
+                let preroll: Vec<Arc<Block>> = self.feed.preroll.drain(..).collect();
+                self.feed.gated = false;
+                for prior in preroll {
+                    self.send_audio_block(&prior).await?;
+                }
+            }
+            self.send_audio_block(&block).await?;
+            return self.check_tail_and_cap(pause).await;
         }
-        feed.sent += BLOCK_MS;
-        let open = lane.tail.first().map_or(0, |line| lane.edge.saturating_sub(line.t0));
-        let close = overlong(open.min(feed.sent - feed.asked), feed.hush);
-        let behind = feed.sent.saturating_sub(feed.heard) > BEHIND_MS;
-        // As it comes, never faster.
-        let pcm: Vec<u8> = block.pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-        self.send(Message::binary(pcm)).await?;
-        self.lane.keys.note_live_sent_ms(u64::from(BLOCK_MS));
+
+        if !self.feed.gated {
+            if self.feed.quiet_ms < SILENCE_GATE_MS {
+                self.send_audio_block(&block).await?;
+                return self.check_tail_and_cap(pause).await;
+            }
+            self.feed.gated = true;
+            self.feed.preroll.clear();
+            self.feed.preroll.push_back(block);
+            self.lane.gauges.sent.set(u64::from(self.lane.edge));
+            if self.feed.sent > self.feed.asked {
+                self.finalize().await?;
+            }
+            self.wake = Instant::now() + Duration::from_millis(KEEPALIVE_MS);
+            if self.due(true) {
+                self.finish(End::Retry("cap")).await?;
+            }
+            return Ok(());
+        }
+
+        if self.feed.preroll.len() >= SILENCE_PREROLL_BLOCKS {
+            self.feed.preroll.pop_front();
+        }
+        self.feed.preroll.push_back(block);
         self.lane.gauges.sent.set(u64::from(self.lane.edge));
-        if behind {
-            return Err(End::Retry("behind"));
-        }
-        if close {
-            self.finalize().await?;
-        }
-        if self.due(pause) {
+        if self.due(true) {
             self.finish(End::Retry("cap")).await?;
         }
         Ok(())

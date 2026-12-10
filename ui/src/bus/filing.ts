@@ -47,7 +47,7 @@ export function filePhaseStep(phase: FilePhase, event: FilePhaseEvent): FilePhas
     case 'Keep':
       return phase === 'review' || phase === 'holding' || phase === 'failed' ? 'kept' : phase;
     case 'Reopen':
-      return phase === 'kept' || phase === 'failed' ? 'review' : phase;
+      return phase === 'kept' || phase === 'failed' || phase === 'filed' ? 'review' : phase;
     case 'SubmitRejected':
       return phase === 'submitting' ? 'review' : phase;
     case 'ServerFiled':

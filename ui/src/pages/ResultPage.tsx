@@ -299,6 +299,7 @@ export function ResultView({
           {refineView.kind === 'refined' && (
             <>
               <Tag tone="ok">{t('result.refined_ready')}</Tag>
+              {row.audio && <Pill onClick={onRefine}>{t('refine.regenerate')}</Pill>}
               <Pill active onClick={() => onOpenReader()}>
                 {t('result.open_reader')}
               </Pill>

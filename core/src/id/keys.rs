@@ -78,9 +78,13 @@ pub trait Keys: Send + Sync {
     }
     /// Records `ms` of realtime audio transmitted over a leased live-caption connection.
     fn note_live_sent_ms(&self, _ms: u64) {}
-    /// Remaining shared host rate-limit cooldown in ms (`0` when ready to dial).
+    /// Remaining live-caption rate-limit cooldown in ms (`0` when ready to dial).
     fn busy_remaining_ms(&self) -> u64 {
         0
+    }
+    /// True when a fresh live key is already cached locally and needs no network lease call.
+    fn has_fresh_live_key(&self) -> bool {
+        false
     }
     /// Clears any active shared host rate-limit cooldown after an explicit user reconnect.
     fn clear_busy_cooldown(&self) {}
@@ -660,41 +664,84 @@ pub(crate) fn zu_svc_cooldown_ms(retry_after_s: Option<u64>, streak: u32) -> u64
     (ZU_SVC_BUSY_BASE_MS << shift).min(ZU_SVC_BUSY_MAX_MS)
 }
 
+struct Cooldown {
+    until_ms: AtomicU64,
+    streak: AtomicU32,
+}
+
+impl Cooldown {
+    fn new() -> Self {
+        Self { until_ms: AtomicU64::new(0), streak: AtomicU32::new(0) }
+    }
+
+    fn remaining_ms(&self) -> u64 {
+        self.until_ms.load(Relaxed).saturating_sub(wall_ms())
+    }
+
+    fn note_ok(&self) {
+        self.streak.store(0, Relaxed);
+        self.until_ms.store(0, Relaxed);
+    }
+
+    fn note_busy(&self, retry_after_s: Option<u64>) {
+        let prev = self.streak.fetch_add(1, Relaxed);
+        let streak = prev.saturating_add(1);
+        let wait_ms = zu_svc_cooldown_ms(retry_after_s, streak);
+        let target = wall_ms().saturating_add(wait_ms);
+        self.until_ms.fetch_max(target, Ordering::AcqRel);
+    }
+
+    fn clear(&self) {
+        self.streak.store(0, Relaxed);
+        self.until_ms.store(0, Relaxed);
+    }
+}
+
 struct ZuSvcThrottle {
-    busy_until_ms: AtomicU64,
-    busy_streak: AtomicU32,
+    live: Cooldown,
+    stt: Cooldown,
+    ai: Cooldown,
+    other: Cooldown,
     bg_pace: tokio::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl ZuSvcThrottle {
     fn new() -> Self {
         Self {
-            busy_until_ms: AtomicU64::new(0),
-            busy_streak: AtomicU32::new(0),
+            live: Cooldown::new(),
+            stt: Cooldown::new(),
+            ai: Cooldown::new(),
+            other: Cooldown::new(),
             bg_pace: tokio::sync::Mutex::new(None),
         }
     }
 
+    fn bucket(&self, call: &str) -> &Cooldown {
+        match call {
+            "live" | "settle" => &self.live,
+            "upload" | "job" => &self.stt,
+            "translate" | "titles" => &self.ai,
+            _ => &self.other,
+        }
+    }
+
     fn busy_remaining_ms(&self) -> u64 {
-        self.busy_until_ms.load(Relaxed).saturating_sub(wall_ms())
+        self.live
+            .remaining_ms()
+            .max(self.stt.remaining_ms())
+            .max(self.ai.remaining_ms())
+            .max(self.other.remaining_ms())
     }
 
-    fn note_ok(&self) {
-        self.busy_streak.store(0, Relaxed);
-        self.busy_until_ms.store(0, Relaxed);
-    }
-
-    fn note_busy(&self, retry_after_s: Option<u64>) {
-        let prev = self.busy_streak.fetch_add(1, Relaxed);
-        let streak = prev.saturating_add(1);
-        let wait_ms = zu_svc_cooldown_ms(retry_after_s, streak);
-        let target = wall_ms().saturating_add(wait_ms);
-        self.busy_until_ms.fetch_max(target, Ordering::AcqRel);
+    fn live_busy_remaining_ms(&self) -> u64 {
+        self.live.remaining_ms()
     }
 
     fn clear_busy(&self) {
-        self.busy_streak.store(0, Relaxed);
-        self.busy_until_ms.store(0, Relaxed);
+        self.live.clear();
+        self.stt.clear();
+        self.ai.clear();
+        self.other.clear();
     }
 
     async fn pace_background(&self, call: &str, local: bool) {
@@ -795,9 +842,14 @@ impl Ours {
         }
     }
 
-    /// Remaining shared host cooldown in ms after a `429` / `busy` response (`0` when ready).
+    /// Remaining host cooldown across any capability bucket in ms (`0` when ready).
     pub fn busy_remaining_ms(&self) -> u64 {
         self.throttle.busy_remaining_ms()
+    }
+
+    /// Remaining host cooldown for live-caption `live`/`settle` calls in ms (`0` when ready).
+    pub fn live_busy_remaining_ms(&self) -> u64 {
+        self.throttle.live_busy_remaining_ms()
     }
 
     /// Clears the shared host cooldown so an explicit user reconnect can probe immediately.
@@ -824,11 +876,12 @@ impl Ours {
         if backend.load(Relaxed) == BACKEND_LEGACY {
             return Ok(None);
         }
-        if self.throttle.busy_remaining_ms() > 0 {
+        let bucket = self.throttle.bucket(call);
+        if bucket.remaining_ms() > 0 {
             return Err(ZuSvcErr::End(End::Retry("busy")));
         }
         self.throttle.pace_background(call, is_local_origin(&self.server)).await;
-        if self.throttle.busy_remaining_ms() > 0 {
+        if bucket.remaining_ms() > 0 {
             return Err(ZuSvcErr::End(End::Retry("busy")));
         }
         let nonce = random::<16>().map_err(ZuSvcErr::End)?;
@@ -862,7 +915,7 @@ impl Ours {
         }
         backend.store(BACKEND_ZU_SVC, Relaxed);
         if status.is_success() {
-            self.throttle.note_ok();
+            bucket.note_ok();
             let decoded = Value::decode(&bytes).map_err(|_| ZuSvcErr::End(End::Retry("server")))?;
             return Ok(Some(decoded));
         }
@@ -892,7 +945,7 @@ impl Ours {
             _ => End::Retry("server"),
         };
         if end == End::Retry("busy") {
-            self.throttle.note_busy(retry_after);
+            bucket.note_busy(retry_after);
         }
         Err(ZuSvcErr::End(end))
     }
@@ -910,6 +963,21 @@ impl Ours {
             ZuSvcErr::Gone => End::Retry("server"),
             ZuSvcErr::End(end) => end,
         })
+    }
+
+    /// Calls a `zu-svc` route while preserving `"gone"` (`Ok(Some(None))`) for stale job lookups.
+    pub async fn call_zu_svc_or_gone(
+        &self,
+        call: &str,
+        args: Value,
+        backend: &AtomicU8,
+    ) -> Result<Option<Option<Value>>, End> {
+        match self.call_zu_svc_raw(call, args, backend).await {
+            Ok(Some(value)) => Ok(Some(Some(value))),
+            Ok(None) => Ok(None),
+            Err(ZuSvcErr::Gone) => Ok(Some(None)),
+            Err(ZuSvcErr::End(end)) => Err(end),
+        }
     }
 
     /// Sends `body`, with this server as its `aud`, as a fresh record of type `ty`.
@@ -1080,9 +1148,19 @@ impl Chain {
         Some((left, q))
     }
 
-    /// Remaining shared host cooldown in ms (`0` when using own keys or host is not cooling down).
+    /// Remaining live-caption host cooldown in ms (`0` when using own keys or live is ready).
     pub fn busy_remaining_ms(&self) -> u64 {
-        self.issuer.as_ref().map_or(0, Ours::busy_remaining_ms)
+        self.issuer.as_ref().map_or(0, Ours::live_busy_remaining_ms)
+    }
+
+    /// True when a fresh live key is cached locally without needing a network request.
+    pub fn has_fresh_live_key(&self) -> bool {
+        if self.has_own(Service::Soniox) {
+            return true;
+        }
+        let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.queued.retain(QueuedLease::is_fresh);
+        !guard.queued.is_empty()
     }
 
     /// Clears any active shared host cooldown on explicit user reconnect.
@@ -1506,6 +1584,10 @@ impl Keys for Chain {
             return 0;
         }
         Chain::busy_remaining_ms(self)
+    }
+
+    fn has_fresh_live_key(&self) -> bool {
+        Chain::has_fresh_live_key(self)
     }
 
     fn clear_busy_cooldown(&self) {

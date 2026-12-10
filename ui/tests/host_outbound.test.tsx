@@ -166,7 +166,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         GraceUndo: 'filed',
         GraceExpire: 'filed',
         Keep: 'filed',
-        Reopen: 'filed',
+        Reopen: 'review',
         SubmitRejected: 'filed',
         ServerFiled: 'filed',
         ServerFailed: 'filed',
@@ -581,7 +581,6 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     // Without a loaded calendar, Hold to file must stay disabled even when hostEvent is present.
     expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
 
-    // While refining, Hold to file must also stay disabled.
     rerender(
       <FileArchiveView
         recording={makeRecording()}
@@ -597,7 +596,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         onRequireSignIn={vi.fn()}
       />,
     );
-    expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(false);
 
     // Once calendar is loaded and not refining, a rejected confirm recovers back to review.
     rerender(
@@ -943,24 +942,38 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(screen.getAllByText('Sending to archive…')).toHaveLength(2);
   });
 
-  it('FileArchiveView_blocks_hold_while_importing_or_refining_and_resolves_progressFiles', () => {
+  it('FileArchiveView_allows_arming_archive_while_importing_or_refining_and_resolves_progressFiles', () => {
+    vi.useFakeTimers();
+    const onConfirmFile = vi.fn();
     const rec = makeRecording();
     const { rerender } = render(
       <FileArchiveView
         recording={rec}
         calendar={SAMPLE_CALENDAR}
         defaultOpen
-        importing
+        refining
         signedIn
         onLoadCity={vi.fn()}
-        onConfirmFile={vi.fn()}
+        onConfirmFile={onConfirmFile}
         onRequireSignIn={vi.fn()}
       />,
     );
 
     const holdBtn = screen.getByRole('button', { name: 'Hold to file' }) as HTMLButtonElement;
-    expect(holdBtn.disabled).toBe(true);
-    expect(screen.getByText('The transcript is still being written')).toBeTruthy();
+    expect(holdBtn.disabled).toBe(false);
+    expect(screen.getByText('Will file automatically after refine…')).toBeTruthy();
+
+    fireEvent.pointerDown(holdBtn);
+    act(() => {
+      vi.advanceTimersByTime(1_450);
+    });
+    expect(screen.getByText(/Filing in \d+s/)).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(8_100);
+    });
+    expect(onConfirmFile).toHaveBeenCalledWith(expect.any(String), true);
+    expect(screen.getByText('Will file automatically after refine…')).toBeTruthy();
+    vi.useRealTimers();
 
     rerender(
       <FileArchiveView

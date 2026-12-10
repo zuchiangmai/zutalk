@@ -1509,7 +1509,7 @@ async fn destroy_audio_and_zero_day_retain_protect_in_flight_refining_and_filing
     let tr_seq = Arc::new(AtomicUsize::new(0));
     {
         let tr_seq = tr_seq.clone();
-        let refine_target = format!("zutalk-{refine_id}.wav");
+        let refine_target = format!("zutalk-{refine_id}.ogg");
         let held_job_id = held_job_id.clone();
         Mock::given(method("POST"))
             .and(path("/v1/transcriptions"))
@@ -1744,5 +1744,254 @@ async fn post_stop_title_edit_is_preserved_when_recording_sealed_commits_on_desk
     assert_eq!(sealed_view.row.title, "Post-Stop Title");
     assert_eq!(sealed_view.row.title_by, TitleBy::Hand);
     assert!(sealed_view.row.length_ms >= 100);
+    assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_file_during_refining_queues_and_auto_uploads_after_write_while_live_records() {
+    let _store = STORE.lock().await;
+    signed_in();
+
+    let (city, city_server) = MockCity::open().await;
+    let event = city.event("auto-archive", json!({ "title": "Auto Archive Event", "start": NOW }));
+
+    let stt = MockServer::start().await;
+    let hold_refine = Arc::new(AtomicBool::new(true));
+    let refine_entered = Arc::new(AtomicBool::new(false));
+    let held_job_id = Arc::new(Mutex::new(String::new()));
+
+    let dir = tempfile::tempdir().expect("dir");
+    let data = dir.path();
+    let refine_id = format!("{NOW:011x}0000cc01");
+    seed_finished_recording(data, &refine_id, "Queue While Refining", 1_000);
+
+    let file_seq = Arc::new(AtomicUsize::new(0));
+    {
+        let file_seq = file_seq.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/files"))
+            .respond_with(move |_req: &Request| {
+                let n = file_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(201).set_body_json(json!({ "id": format!("qf-{n}") }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    {
+        let tr_seq = Arc::new(AtomicUsize::new(0));
+        let refine_target = format!("zutalk-{refine_id}.ogg");
+        let held_job_id = held_job_id.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/transcriptions"))
+            .respond_with(move |req: &Request| {
+                let n = tr_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("qt-{n}");
+                let body = String::from_utf8_lossy(&req.body);
+                if body.contains(&refine_target) {
+                    *held_job_id.lock().expect("job lock") = id.clone();
+                }
+                ResponseTemplate::new(201).set_body_json(json!({ "id": id }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    {
+        let hold_refine = hold_refine.clone();
+        let refine_entered = refine_entered.clone();
+        let held_job_id = held_job_id.clone();
+        Mock::given(method("GET"))
+            .and(path_regex("^/v1/transcriptions/qt-[0-9]+$"))
+            .respond_with(move |req: &Request| {
+                let target_job = held_job_id.lock().expect("job lock").clone();
+                if !target_job.is_empty()
+                    && req.url.path() == format!("/v1/transcriptions/{target_job}")
+                {
+                    refine_entered.store(true, Ordering::Release);
+                    if hold_refine.load(Ordering::Acquire) {
+                        return ResponseTemplate::new(200)
+                            .set_body_json(json!({ "status": "queued" }));
+                    }
+                }
+                ResponseTemplate::new(200).set_body_json(json!({ "status": "completed" }))
+            })
+            .mount(&stt)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/transcriptions/[^/]+/transcript$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tokens": [{ "text": "Refined transcript.", "start_ms": 0, "end_ms": 400, "speaker": "1", "language": "en" }]
+        })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex("^/v1/(files|transcriptions)/"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [], "transcriptions": [], "next_page_cursor": null
+        })))
+        .mount(&stt)
+        .await;
+
+    let mut cfg = config(data);
+    cfg.soniox = format!("{}/v1", stt.uri());
+    cfg.openrouter = NOWHERE.into();
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.as_deref() == Some(ME)).await;
+
+    app.send(Command::City { address: city_server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+
+    app.send(Command::Refine { id: refine_id.clone() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !refine_entered.load(Ordering::Acquire) {
+        assert!(tokio::time::Instant::now() < deadline, "refine did not enter poll");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    app.send(Command::Start);
+    let live_id = app.session(|s| s.is_some()).await.expect("live recording active").id;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    app.send(Command::File { id: refine_id.clone(), event, audio: true });
+    app.wait_recording(&refine_id, |v| {
+        v.is_some_and(|r| r.filed.as_ref().is_some_and(|f| f.state.is_empty()))
+    })
+    .await;
+    assert!(
+        city.0.lock().expect("city lock").files.is_empty(),
+        "must not upload draft to city while whole-session refine is still running"
+    );
+
+    hold_refine.store(false, Ordering::Release);
+    app.wait_library(|rows| rows.iter().any(|r| r.id == refine_id && !r.draft && r.filed)).await;
+
+    let filed_view = app.recording(&refine_id).await.expect("filed recording");
+    assert_eq!(filed_view.row.preview, "Refined transcript.");
+    assert!(
+        !city.0.lock().expect("city lock").files.is_empty(),
+        "city must receive refined upload"
+    );
+
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    let live_sealed = app
+        .wait_recording(&live_id, |v| v.is_some_and(|r| r.row.length_ms > 0))
+        .await
+        .expect("concurrent live recording sealed");
+    assert!(live_sealed.row.length_ms >= 100);
+    assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_re_refine_automatically_overwrites_prior_city_archive() {
+    let _store = STORE.lock().await;
+    signed_in();
+
+    let (city, city_server) = MockCity::open().await;
+    let event = city.event("refile-event", json!({ "title": "Refile Event", "start": NOW }));
+
+    let stt = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("dir");
+    let data = dir.path();
+    let rec_id = format!("{NOW:011x}0000dd01");
+    seed_finished_recording(data, &rec_id, "Refile Recording", 1_000);
+
+    let file_seq = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .respond_with(move |_req: &Request| {
+            let n = file_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(201).set_body_json(json!({ "id": format!("rf-{n}") }))
+        })
+        .mount(&stt)
+        .await;
+    let tr_seq = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(move |_req: &Request| {
+            let n = tr_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(201).set_body_json(json!({ "id": format!("rt-{n}") }))
+        })
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/transcriptions/rt-[0-9]+$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "completed" })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/transcriptions/[^/]+/transcript$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tokens": [{ "text": "Second pass transcript.", "start_ms": 0, "end_ms": 400, "speaker": "1", "language": "en" }]
+        })))
+        .mount(&stt)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex("^/v1/(files|transcriptions)/"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&stt)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/(files|transcriptions)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [], "transcriptions": [], "next_page_cursor": null
+        })))
+        .mount(&stt)
+        .await;
+
+    let mut cfg = config(data);
+    cfg.soniox = format!("{}/v1", stt.uri());
+    cfg.openrouter = NOWHERE.into();
+    let mut app = App::with(cfg);
+    app.until(|s| s.me.as_deref() == Some(ME)).await;
+
+    app.send(Command::City { address: city_server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+
+    app.send(Command::File { id: rec_id.clone(), event, audio: false });
+    let first_view = app
+        .wait_recording(&rec_id, |v| {
+            v.is_some_and(|r| r.filed.as_ref().is_some_and(|f| f.state == "city.filed"))
+        })
+        .await
+        .expect("first filing completed");
+    let first_key = first_view.filed.as_ref().expect("filed info").key.clone();
+    let first_records = city.0.lock().expect("city lock").held.records.len();
+
+    app.send(Command::Refine { id: rec_id.clone() });
+    let city_check = city.clone();
+    let second_view = app
+        .wait_recording(&rec_id, move |v| {
+            v.is_some_and(|r| {
+                r.take == 2
+                    && r.row.preview == "Second pass transcript."
+                    && r.filed.as_ref().is_some_and(|f| f.state == "city.filed")
+                    && !r.row.draft
+            }) && city_check
+                .0
+                .lock()
+                .expect("city lock")
+                .files
+                .values()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains("Second pass transcript."))
+        })
+        .await
+        .expect("manual re-refine automatically overwrote existing filing");
+
+    let second_key = second_view.filed.as_ref().expect("re-filed info").key.clone();
+    assert_eq!(second_key, first_key, "re-filing must keep the original archive key to overwrite");
+    let hold = city.0.lock().expect("city lock");
+    assert!(hold.held.records.len() > first_records, "re-refine must post updated records to city");
+    assert!(
+        hold.files
+            .values()
+            .any(|bytes| String::from_utf8_lossy(bytes).contains("Second pass transcript.")),
+        "updated transcript blob must reach city archive"
+    );
     assert_eq!(app.seen.refused(), 0);
 }

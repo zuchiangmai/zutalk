@@ -20,8 +20,9 @@ use crate::id::quota;
 use crate::knowledge::topic;
 use crate::live::frame::Frame;
 use crate::live::lines::Line;
+use crate::out::city::Filing;
 use crate::out::host::{self, HOST_ARM_POLL_MS, HOST_KEEPALIVE_MS, HOST_SLOT_MS, Write};
-use crate::record::shelf::{Shelf, TitleBy};
+use crate::record::shelf::{FILING, Shelf, TitleBy};
 use crate::record::takes::{self, RefineEvent, RefineFailure, RefineStatus, refine_step};
 use crate::rt::queue::Tx;
 use crate::rt::signal::{Reading, Register};
@@ -153,15 +154,11 @@ impl RefineGate {
                 let id = job.ctx.id.clone();
                 let epoch = job.ctx.epoch;
                 let results = job.ctx.results.clone();
-                match job.mode {
-                    RefineMode::Write => {
-                        job.ctx.write_job(permit, job.queued_at).await;
-                    }
-                    RefineMode::Recovered => {
-                        job.ctx.finish_recovered(permit, job.queued_at).await;
-                    }
-                }
-                let sent = results.send(Msg::Wrote { id, epoch }).await;
+                let (ok, refile) = match job.mode {
+                    RefineMode::Write => job.ctx.write_job(permit, job.queued_at).await,
+                    RefineMode::Recovered => job.ctx.finish_recovered(permit, job.queued_at).await,
+                };
+                let sent = results.send(Msg::Wrote { id, epoch, ok, refile }).await;
                 let _ = sent; // dropped: the hub has ended
             });
         }
@@ -962,6 +959,7 @@ pub(super) struct WriteCtx {
     pub jobs_failed: Counter,
     pub manual: bool,
     pub from_state: RefineStatus,
+    pub live_active: Arc<AtomicBool>,
 }
 
 struct RefineGuard {
@@ -1107,11 +1105,11 @@ impl WriteCtx {
         mut self,
         permit: RefinePermit,
         queued_at: tokio::time::Instant,
-    ) {
+    ) -> (bool, Option<Filing>) {
         if self.cancel.is_cancelled() {
             self.clear_cancel_slot();
             self.progress.remove(ProgressLane::Refine, &self.id);
-            return;
+            return (false, None);
         }
         let started = std::time::Instant::now();
         let recovered = recording::recover_tape(&self.root, self.tape(), &self.id).await;
@@ -1125,23 +1123,24 @@ impl WriteCtx {
             self.said.say(c);
         }
         match self.seal_and_decide(recovered, true).await {
-            Some(write::Owed::Yes) => {
-                self.write_job(permit, queued_at).await;
-            }
+            Some(write::Owed::Yes) => self.write_job(permit, queued_at).await,
             Some(write::Owed::Waits(why)) => {
                 info!("write.skipped", n = 1usize, why = why);
                 self.spawn_auto_titles();
                 self.clear_cancel_slot();
                 self.progress.remove(ProgressLane::Refine, &self.id);
+                (false, None)
             }
             Some(write::Owed::No) => {
                 self.spawn_auto_titles();
                 self.clear_cancel_slot();
                 self.progress.remove(ProgressLane::Refine, &self.id);
+                (true, None)
             }
             None => {
                 self.clear_cancel_slot();
                 self.progress.remove(ProgressLane::Refine, &self.id);
+                (false, None)
             }
         }
     }
@@ -1151,12 +1150,19 @@ impl WriteCtx {
             let used_s = self.keys.live_sent_seconds();
             self.keys.settle_live(used_s).await;
             self.clear_cancel_slot();
-            let sent =
-                self.results.send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch }).await;
+            let sent = self
+                .results
+                .send(Msg::Wrote {
+                    id: self.id.clone(),
+                    epoch: self.epoch,
+                    ok: false,
+                    refile: None,
+                })
+                .await;
             let _ = sent; // dropped: the hub has ended
             return;
         }
-        match self.seal_and_decide(recovered, false).await {
+        let ok = match self.seal_and_decide(recovered, false).await {
             Some(write::Owed::Yes) => {
                 self.progress.queue(ProgressLane::Refine, &self.id);
                 let gate = self.refine_bg.clone();
@@ -1170,22 +1176,55 @@ impl WriteCtx {
             Some(write::Owed::Waits(why)) => {
                 info!("write.skipped", n = 1usize, why = why);
                 self.spawn_auto_titles();
+                false
             }
             Some(write::Owed::No) => {
                 self.spawn_auto_titles();
+                true
             }
-            None => {}
-        }
+            None => false,
+        };
         self.clear_cancel_slot();
-        let sent = self.results.send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch }).await;
+        let sent = self
+            .results
+            .send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch, ok, refile: None })
+            .await;
         let _ = sent; // dropped: the hub has ended
+    }
+
+    async fn prepare_refile(&self) -> Option<Filing> {
+        let shelf = self.shelf.clone();
+        let id = self.id.clone();
+        let prior =
+            self.work_tree
+                .blocking("filing.check", move || {
+                    shelf.kept::<Filing>(FILING).ok().and_then(|rows| {
+                        rows.into_iter().rev().find(|(k, _)| k == &id).map(|(_, f)| f)
+                    })
+                })
+                .await
+                .ok()??;
+        if prior.state != "city.filed" {
+            return None;
+        }
+        let updated = Filing {
+            state: String::new(),
+            audio: prior.audio && tape::kept(&self.tape()),
+            ..prior
+        };
+        let reset = self
+            .index_sync
+            .filing_updated(self.id.clone(), self.shelf.clone(), updated.clone())
+            .await;
+        let _ = reset; // dropped: best-effort filing reset before auto-refile
+        Some(updated)
     }
 
     pub(super) async fn write_job(
         &self,
         initial_permit: RefinePermit,
         queued_at: tokio::time::Instant,
-    ) {
+    ) -> (bool, Option<Filing>) {
         let _guard = RefineGuard {
             id: self.id.clone(),
             epoch: self.epoch,
@@ -1194,7 +1233,7 @@ impl WriteCtx {
             views: self.views.clone(),
         };
         if self.cancel.is_cancelled() {
-            return;
+            return (false, None);
         }
         sync_refine_limit(&self.refine_bg, &self.keys);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -1308,6 +1347,7 @@ impl WriteCtx {
                         model: WHOLE.into(),
                         soniox,
                         openrouter,
+                        segment_max_ms: None,
                     };
                     let progress = |step: &str, done: usize, of: usize| {
                         let (done, of) = (done as u32, of as u32);
@@ -1330,6 +1370,7 @@ impl WriteCtx {
                         (&tape.0, &tape.1),
                         &plan,
                         &*self.keys,
+                        Some(&self.live_active),
                         Some(&self.cancel),
                         now,
                         progress,
@@ -1380,7 +1421,7 @@ impl WriteCtx {
         if self.cancel.is_cancelled() {
             write::cleanup_cancelled(&self.http, &self.tape(), &self.config.soniox, &*self.keys)
                 .await;
-            return;
+            return (false, None);
         }
         match written {
             Ok(()) if entered.load(Ordering::Acquire) => {
@@ -1401,8 +1442,10 @@ impl WriteCtx {
                     *cur = next;
                 }
                 self.spawn_auto_titles();
+                let refile = if self.manual { self.prepare_refile().await } else { None };
+                (true, refile)
             }
-            Ok(()) => {}
+            Ok(()) => (true, None),
             Err(end) => {
                 let raw = code(end);
                 let failed_at = now();
@@ -1438,6 +1481,7 @@ impl WriteCtx {
                     self.spawn_auto_titles();
                 }
                 self.said.say(mapped);
+                (false, None)
             }
         }
     }

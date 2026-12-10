@@ -715,6 +715,8 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
 
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
     expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Markdown (.md)' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Audio (.opus)' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
     expect(screen.queryByRole('menuitem', { name: 'Delete' })).toBeNull();
     expect(screen.getByRole('menuitem', { name: 'Markdown (.md)' })).toBeTruthy();
@@ -837,5 +839,95 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(screen.getByText('Importing · Saving audio')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
     expect((screen.getByRole('button', { name: 'Destroy audio' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows Refine again button when refined with kept audio and hides it when audio is destroyed', () => {
+    const onRefine = vi.fn();
+    const handlers = {
+      onChangeTitle: vi.fn(),
+      onRefine,
+      onOpenSettings: vi.fn(),
+      onOpenReader: vi.fn(),
+      onCopy: vi.fn(),
+      onExport: vi.fn(),
+      onEditLine: vi.fn(),
+      onEditSpeaker: vi.fn(),
+      onAddNote: vi.fn(),
+      onEditNote: vi.fn(),
+      onRemoveNote: vi.fn(),
+      onDestroyAudio: vi.fn(),
+      onRemove: vi.fn(),
+    };
+
+    const withAudio = makeRecording({ row: { ...makeRecording().row, audio: true } });
+    const { rerender } = render(
+      <ResultView recording={withAudio} exporters={['markdown', 'audio']} {...handlers} />,
+    );
+    const resultBtn = screen.getByRole('button', { name: 'Refine again' });
+    fireEvent.click(resultBtn);
+    expect(onRefine).toHaveBeenCalledTimes(1);
+
+    const noAudio = makeRecording({
+      row: { ...makeRecording().row, audio: false },
+      audio_ext: null,
+    });
+    rerender(<ResultView recording={noAudio} exporters={['markdown', 'audio']} {...handlers} />);
+    expect(screen.queryByRole('button', { name: 'Refine again' })).toBeNull();
+
+    cleanup();
+    render(
+      <ReaderView
+        recording={withAudio}
+        exporters={['markdown', 'audio']}
+        isRecordingThis={false}
+        {...handlers}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Refine again' }));
+    expect(onRefine).toHaveBeenCalledTimes(2);
+  });
+
+  it('FileArchiveView offers Re-file from filed phase and flips to submitting on empty state reset', () => {
+    const filedRec = makeRecording({
+      filed: {
+        city: 'chiangmai.zuzalu.ink',
+        did: 'did:zu:city',
+        event: 'zu://did:zu:org/ev/1',
+        title: 'Morning sync',
+        audio: false,
+        key: 'rec-key',
+        state: 'city.filed',
+      },
+    });
+    const props = {
+      calendar: {
+        address: 'chiangmai.zuzalu.ink',
+        did: 'did:zu:city',
+        events: [{ path: 'zu://did:zu:org/ev/1', title: 'Morning sync', start: 1_760_000_000_000 }],
+      },
+      progressFile: null,
+      signedIn: true,
+      nowMs: 1_760_000_000_000,
+      onLoadCity: vi.fn(),
+      onConfirmFile: vi.fn(),
+      onRequireSignIn: vi.fn(),
+    };
+
+    const { rerender } = render(<FileArchiveView recording={filedRec} {...props} />);
+    expect(screen.getByText('Filed')).toBeTruthy();
+
+    rerender(
+      <FileArchiveView
+        recording={{ ...filedRec, filed: { ...filedRec.filed!, state: '' } }}
+        {...props}
+      />,
+    );
+    expect(screen.getByText('Sending to archive…')).toBeTruthy();
+
+    rerender(<FileArchiveView recording={filedRec} {...props} />);
+    expect(screen.getByText('Filed')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Re-file' }));
+    expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
   });
 });

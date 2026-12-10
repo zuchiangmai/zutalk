@@ -995,12 +995,14 @@ fn spawn_import_task(pool: Arc<ImportPool>, job: ImportJob) {
 /// never written to disk (`PLAN.md` §5.5, `P5.md` §3.3).
 pub(super) struct RecordingBusyGuard {
     ops: Arc<AtomicUsize>,
+    live_active: Arc<AtomicBool>,
     busy: Register<bool>,
 }
 
 impl Drop for RecordingBusyGuard {
     fn drop(&mut self) {
         if self.ops.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.live_active.store(false, Ordering::Release);
             self.busy.set(false);
         }
     }
@@ -1049,6 +1051,7 @@ pub(crate) struct Work {
     host_ops: Arc<AtomicUsize>,
     recording_busy: Register<bool>,
     recording_ops: Arc<AtomicUsize>,
+    live_active: Arc<AtomicBool>,
     devices_busy: Arc<AtomicBool>,
     warm_target: Arc<AtomicUsize>,
     warm_busy: Arc<AtomicBool>,
@@ -1097,6 +1100,7 @@ impl Work {
         let host_live: Arc<Mutex<Option<ActiveHost>>> = Arc::new(Mutex::new(None));
         let host_ops = Arc::new(AtomicUsize::new(0));
         let recording_ops = Arc::new(AtomicUsize::new(0));
+        let live_active = Arc::new(AtomicBool::new(false));
 
         let run_env = Arc::new(DeskEnv {
             config: config.clone(),
@@ -1453,6 +1457,7 @@ impl Work {
             host_ops,
             recording_busy,
             recording_ops,
+            live_active,
             devices_busy: Arc::new(AtomicBool::new(false)),
             warm_target: Arc::new(AtomicUsize::new(0)),
             warm_busy: Arc::new(AtomicBool::new(false)),
@@ -2363,11 +2368,15 @@ impl Work {
             jobs_failed: self.jobs_failed.clone(),
             manual: false,
             from_state: RefineStatus::Draft { why: None },
+            live_active: self.live_active.clone(),
         };
-        self.recording_ops.fetch_add(1, Ordering::AcqRel);
+        if self.recording_ops.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.live_active.store(true, Ordering::Release);
+        }
         self.recording_busy.set(true);
         let recording_guard = RecordingBusyGuard {
             ops: self.recording_ops.clone(),
+            live_active: self.live_active.clone(),
             busy: self.recording_busy.clone(),
         };
         self.root.spawn("recording", async move {
@@ -2402,6 +2411,7 @@ impl Work {
         let next_seq = self.next_seq.clone();
         let jobs_done = self.jobs_done.clone();
         let jobs_failed = self.jobs_failed.clone();
+        let live_active = self.live_active.clone();
         let sweep_seq = self.alloc_seq();
         let entries: Vec<_> = ids
             .into_iter()
@@ -2436,7 +2446,8 @@ impl Work {
                             guard.remove(&id);
                         }
                     }
-                    let sent = results.send(Msg::Wrote { id, epoch }).await;
+                    let sent =
+                        results.send(Msg::Wrote { id, epoch, ok: false, refile: None }).await;
                     let _ = sent; // dropped: the hub has ended
                     continue;
                 }
@@ -2465,6 +2476,7 @@ impl Work {
                     jobs_failed: jobs_failed.clone(),
                     manual: false,
                     from_state: RefineStatus::Draft { why: None },
+                    live_active: live_active.clone(),
                 };
                 refine_bg.enqueue(RefineJob { ctx, mode: RefineMode::Recovered, queued_at });
             }
@@ -2506,6 +2518,7 @@ impl Work {
             jobs_failed: self.jobs_failed.clone(),
             manual: false,
             from_state: RefineStatus::Draft { why: None },
+            live_active: self.live_active.clone(),
         };
         self.refine_bg.enqueue(RefineJob {
             ctx,
@@ -2520,7 +2533,7 @@ impl Work {
         let Ok(shelf) = snap.shelf else {
             let results = self.results.clone();
             self.tree.spawn("job.write", async move {
-                let _ = results.send(Msg::Wrote { id, epoch }).await; // dropped: the hub has ended
+                let _ = results.send(Msg::Wrote { id, epoch, ok: false, refile: None }).await; // dropped: the hub has ended
             });
             return;
         };
@@ -2550,6 +2563,7 @@ impl Work {
             jobs_failed: self.jobs_failed.clone(),
             manual: true,
             from_state: from,
+            live_active: self.live_active.clone(),
         };
         self.refine_bg.enqueue(RefineJob {
             ctx,
@@ -2589,6 +2603,18 @@ impl Work {
             jobs_failed: self.jobs_failed.clone(),
         });
         Ok(())
+    }
+
+    /// Marks a queued pending filing as failed when its preceding refine/import did not complete.
+    pub(crate) fn fail_filing(&self, id: String, mut filing: Filing, code: &'static str) {
+        let Ok(shelf) = snapshot(&self.identity).shelf else {
+            return;
+        };
+        filing.state = code.to_owned();
+        let index_sync = self.index_sync();
+        self.tree.spawn("job.file", async move {
+            let _ = index_sync.filing_updated(id, shelf, filing).await; // dropped: best-effort filing failure persistence
+        });
     }
 
     /// Moves the 0.8 library into the active shelf on the `work` subtree (`job.move`), gated on

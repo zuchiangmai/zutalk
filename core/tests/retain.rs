@@ -83,8 +83,13 @@ fn destroying_a_tape_takes_every_minute_and_leaves_what_the_service_is_still_owe
     // A write that left something at the service keeps its journal: the start-up sweep reads it.
     fill(&tape);
     let owed = vec!["files/file-1".to_string()];
-    let journal =
-        Journal { name: Some("zutalk-kx7q2m5v4tbn3hpw.wav".into()), owed, take: 0, failed: None };
+    let journal = Journal {
+        name: Some("zutalk-kx7q2m5v4tbn3hpw.ogg".into()),
+        owed,
+        take: 0,
+        failed: None,
+        ..Journal::default()
+    };
     journal.save(&tape).expect("the journal is kept");
     tapes::destroy(&tape).expect("it is destroyed");
     assert!(!tapes::kept(&tape));
@@ -159,13 +164,14 @@ async fn audio_destroyed_at_the_persons_word_is_gone_for_good_and_its_text_stays
     kept(data, "draft", now, 0);
     let owed = vec!["files/file-1".to_string()];
     let journal = Journal {
-        name: Some("zutalk-draft.wav".into()),
+        name: Some("zutalk-draft.ogg".into()),
         owed,
         take: 0,
         failed: Some(zutalk_core::record::takes::RefineFailure {
             code: "out-of-credit".into(),
             at: now,
         }),
+        ..Journal::default()
     };
     journal.save(&data.join("tape/draft")).expect("the journal is kept");
     let mut app = App::with(config(data));
@@ -397,7 +403,7 @@ async fn one_that_waits_to_try_again_does_not_hold_up_the_next() {
                     let body = String::from_utf8_lossy(&req.body);
                     let which = ids
                         .iter()
-                        .find(|id| body.contains(&format!("zutalk-{id}.wav")))
+                        .find(|id| body.contains(&format!("zutalk-{id}.ogg")))
                         .map(|s| (*s).to_string());
                     *failed_id.lock().unwrap() = which;
                     ResponseTemplate::new(503)
