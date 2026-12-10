@@ -170,6 +170,7 @@ fn main() {
             app.manage(ui_vitals);
             let state_reading = outlet.state.clone();
             let sleep_reading = outlet.state.clone();
+            let sleep_session = outlet.session.clone();
             let _ = app.manage(outlet.session.clone()); // dropped: `false` only if one was managed already
             let handle_pushed = app.handle().clone();
             let handle_captions = app.handle().clone();
@@ -266,8 +267,8 @@ fn main() {
             }
             let beat_handle = app.handle().clone();
             shell.spawn(
-                "shell.captions_sleep",
-                windows::run_display_sleep(shell.clone(), sleep_reading),
+                "shell.power_guard",
+                windows::run_power_guard(shell.clone(), sleep_reading, sleep_session),
             );
             shell.spawn(
                 "shell.beat",

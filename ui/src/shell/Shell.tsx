@@ -39,6 +39,7 @@ import { OutboundPage } from '../pages/OutboundPage';
 import { ReaderPage } from '../pages/ReaderPage';
 import { ResultPage } from '../pages/ResultPage';
 import { SettingsPage } from '../pages/SettingsPage';
+import { VenuePage } from '../pages/VenuePage';
 import { CommandPalette } from './CommandPalette';
 import { HealthOverlayConnected } from './HealthOverlay';
 import { NoticeToast } from './NoticeToast';
@@ -213,13 +214,14 @@ export function Shell() {
   };
 
   const importing = progress.imports.length > 0 || progress.queued_imports > 0;
+  const venueActive = Boolean(state?.setup.venue.enabled) && !inSettings;
 
   return (
     <div
       className="zt zt-shell"
       data-theme={theme}
-      data-page={route.page}
-      data-workspace={inSettings ? 'settings' : 'app'}
+      data-page={venueActive ? 'venue' : route.page}
+      data-workspace={inSettings ? 'settings' : venueActive ? 'venue' : 'app'}
       data-drop={dropHover ? 'on' : undefined}
     >
       {inSettings ? (
@@ -232,8 +234,9 @@ export function Shell() {
           version={state?.version ?? null}
           me={state?.me ?? null}
           handle={state?.handle ?? null}
+          venueEnabled={Boolean(state?.setup.venue.enabled)}
         />
-      ) : (
+      ) : venueActive ? null : (
         <Sidebar
           recent={recentQuery.data?.rows ?? []}
           summary={summaryQuery.data}
@@ -264,7 +267,7 @@ export function Shell() {
             </Pill>
           </div>
         )}
-        {!inSettings && route.page !== 'live' && route.page !== 'host' && (
+        {!inSettings && !venueActive && route.page !== 'live' && route.page !== 'host' && (
           <TopBar
             host={host}
             session={session}
@@ -288,7 +291,9 @@ export function Shell() {
           />
         )}
 
-        {route.page === 'home' ? (
+        {venueActive ? (
+          <VenuePage />
+        ) : route.page === 'home' ? (
           <HomePage />
         ) : route.page === 'host' ? (
           <HostPage />

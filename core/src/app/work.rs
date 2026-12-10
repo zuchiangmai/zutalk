@@ -18,7 +18,8 @@ use crate::ai::write::{self, CommitTake};
 use crate::app::core::{Config, Voice};
 use crate::app::hub::Msg;
 use crate::app::proto::{
-    Change, From, LocalShelf, NoteOp, Progress, Quality, Quota, Setup, Sound, Writing,
+    Change, From, Level as SoundLevel, LocalShelf, NoteOp, Progress, Quality, Quota, Setup, Sound,
+    Writing,
 };
 use crate::app::recording;
 use crate::capture::audio;
@@ -28,8 +29,9 @@ use crate::id::identity::{self, PendingSignIn};
 use crate::id::keys::{self, Chain, Ours, SIGN_IN_WAIT_MS, Secret, Service, SignIn, Who};
 use crate::knowledge::topic::{self, Topic};
 use crate::live::frame::Frame;
-use crate::out::city::{self, FileGate, Filer, Filing};
+use crate::out::city::{self, CitySpace, FileGate, Filer, Filing};
 use crate::out::host::{self, Write};
+use crate::out::venue::{VENUE_SPOOL_DIR, VenueCmd, VenueConfigure, VenueHandle, VenuePorts};
 use crate::record::migrate;
 use crate::record::shelf::{About, Shelf, TitleBy};
 use crate::record::takes::{RefineFailure, RefineStatus};
@@ -1031,6 +1033,8 @@ pub(crate) struct Work {
     root: Tree,
     tree: Tree,
     frame: Reading<Frame>,
+    frame_reg: Register<Frame>,
+    level_reg: Register<SoundLevel>,
     identity: Arc<Mutex<Identity>>,
     signing: Arc<Mutex<Option<CancellationToken>>>,
     pending_signin: Arc<Mutex<Option<PendingSignIn>>>,
@@ -1055,6 +1059,7 @@ pub(crate) struct Work {
     devices_busy: Arc<AtomicBool>,
     warm_target: Arc<AtomicUsize>,
     warm_busy: Arc<AtomicBool>,
+    venue: Arc<Mutex<Option<VenueHandle>>>,
     jobs_done: Counter,
     jobs_failed: Counter,
 }
@@ -1070,11 +1075,13 @@ impl Work {
         tree: Tree,
         views: Arc<ViewEngine>,
         progress_reg: Register<Progress>,
-        frame: Reading<Frame>,
+        frame_reg: Register<Frame>,
+        level_reg: Register<SoundLevel>,
         water: Reading<Water>,
         host_busy: Register<bool>,
         recording_busy: Register<bool>,
     ) -> Self {
+        let frame = frame_reg.read();
         let stats = tree.stats();
         let jobs_done = stats.counter("jobs.done");
         let jobs_failed = stats.counter("jobs.failed");
@@ -1101,6 +1108,7 @@ impl Work {
         let host_ops = Arc::new(AtomicUsize::new(0));
         let recording_ops = Arc::new(AtomicUsize::new(0));
         let live_active = Arc::new(AtomicBool::new(false));
+        let venue: Arc<Mutex<Option<VenueHandle>>> = Arc::new(Mutex::new(None));
 
         let run_env = Arc::new(DeskEnv {
             config: config.clone(),
@@ -1142,6 +1150,7 @@ impl Work {
         let deliver_local_lock = local_shelf_lock.clone();
         let deliver_progress = progress.clone();
         let deliver_views = views.clone();
+        let deliver_venue = venue.clone();
 
         let desk_tx_holder: Arc<Mutex<Option<Desk<Job>>>> = Arc::new(Mutex::new(None));
         let deliver_desk = desk_tx_holder.clone();
@@ -1169,6 +1178,7 @@ impl Work {
                 let local_lock = deliver_local_lock.clone();
                 let progress = deliver_progress.clone();
                 let views = deliver_views.clone();
+                let venue = deliver_venue.clone();
                 let desk_holder = deliver_desk.clone();
                 async move {
                     match outcome {
@@ -1197,6 +1207,15 @@ impl Work {
                         }) => {
                             let snap = snapshot(&identity);
                             sync_refine_limit(&refine_bg, &snap.keys);
+                            if let Some(ref v) =
+                                *venue.lock().unwrap_or_else(PoisonError::into_inner)
+                            {
+                                let sent_id = v.offer(VenueCmd::SetIdentity {
+                                    me: snap.ours.as_ref().map(|o| o.me.clone()),
+                                    keys: snap.keys.clone(),
+                                });
+                                let _ = sent_id; // dropped: venue command queue shutting down
+                            }
                             if let Some(adopt_task) = deferred_adopt {
                                 let desk = desk_holder
                                     .lock()
@@ -1297,6 +1316,15 @@ impl Work {
                         Ok(DeskOut::Signed { out, start_claim, recover_host, deferred_adopt }) => {
                             let snap = snapshot(&identity);
                             sync_refine_limit(&refine_bg, &snap.keys);
+                            if let Some(ref v) =
+                                *venue.lock().unwrap_or_else(PoisonError::into_inner)
+                            {
+                                let sent_id = v.offer(VenueCmd::SetIdentity {
+                                    me: snap.ours.as_ref().map(|o| o.me.clone()),
+                                    keys: snap.keys.clone(),
+                                });
+                                let _ = sent_id; // dropped: venue command queue shutting down
+                            }
                             if let Some(adopt_task) = deferred_adopt {
                                 let desk = desk_holder
                                     .lock()
@@ -1398,6 +1426,15 @@ impl Work {
                         Ok(DeskOut::OwnKey(out)) => {
                             let snap = snapshot(&identity);
                             sync_refine_limit(&refine_bg, &snap.keys);
+                            if let Some(ref v) =
+                                *venue.lock().unwrap_or_else(PoisonError::into_inner)
+                            {
+                                let sent_id = v.offer(VenueCmd::SetIdentity {
+                                    me: snap.ours.as_ref().map(|o| o.me.clone()),
+                                    keys: snap.keys.clone(),
+                                });
+                                let _ = sent_id; // dropped: venue command queue shutting down
+                            }
                             let _ = results.send(Msg::OwnKeyDone(Ok(out))).await; // dropped: the hub has ended
                         }
                         Ok(DeskOut::LocalShelf(local_shelf)) => {
@@ -1437,6 +1474,8 @@ impl Work {
             root,
             tree,
             frame,
+            frame_reg,
+            level_reg,
             identity,
             signing,
             pending_signin,
@@ -1461,6 +1500,7 @@ impl Work {
             devices_busy: Arc::new(AtomicBool::new(false)),
             warm_target: Arc::new(AtomicUsize::new(0)),
             warm_busy: Arc::new(AtomicBool::new(false)),
+            venue,
             jobs_done,
             jobs_failed,
         }
@@ -1812,6 +1852,135 @@ impl Work {
             }
             let _ = results.send(Msg::City(res)).await; // dropped: the hub has ended
         });
+    }
+
+    fn ensure_venue(&self) -> VenueHandle {
+        let mut guard = self.venue.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref existing) = *guard {
+            return existing.clone();
+        }
+        let venue_results = self.results.clone();
+        let venue_level = self.level_reg.clone();
+        let venue_said = self.said.clone();
+        let handle = VenueHandle::start(
+            &self.tree,
+            VenuePorts {
+                data: self.config.data.clone(),
+                realtime: self.config.realtime.clone(),
+                http: self.http.clone(),
+                hear: self.config.hear.clone(),
+                dial: self.config.dial.clone(),
+                frame: self.frame_reg.clone(),
+                on_status: Arc::new(move |status| {
+                    let _ = venue_results.offer(Msg::VenueStatus(Box::new(status))); // dropped: coalesced on next status tick if hub mail is full
+                }),
+                on_level: Arc::new(move |peak, rms| {
+                    venue_level.set(SoundLevel { peak, rms });
+                }),
+                on_notice: Arc::new(move |c| {
+                    venue_said.say(c);
+                }),
+            },
+        );
+        let snap = snapshot(&self.identity);
+        let sent_id = handle.offer(VenueCmd::SetIdentity {
+            me: snap.ours.as_ref().map(|o| o.me.clone()),
+            keys: snap.keys,
+        });
+        let _ = sent_id; // dropped: venue command queue was just created with capacity 64
+        *guard = Some(handle.clone());
+        handle
+    }
+
+    pub(crate) fn configure_venue(&self, setup: &Setup) -> Result<(), &'static str> {
+        let already_started = self.venue.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        if !setup.venue.enabled
+            && !already_started
+            && !self.config.data.join(VENUE_SPOOL_DIR).is_dir()
+        {
+            return Ok(());
+        }
+        let handle = self.ensure_venue();
+        let device = setup.device.clone();
+        let source = match setup.sound {
+            Sound::Mic => audio::Source::Mic { device },
+            Sound::System => audio::Source::System,
+            Sound::Both => audio::Source::Both { device },
+        };
+        let snap = snapshot(&self.identity);
+        let topics = self.current_topics();
+        let context = topic::assemble_context(&topics, &setup.topics, &setup.venue.space_name);
+        let lane_setup = crate::live::lane::Setup {
+            endpoint: self.config.realtime.clone(),
+            model: "stt-rt-v6".into(),
+            spoken: setup.spoken.clone(),
+            general: context.general,
+            text: context.text,
+            terms: context.terms.into_iter().map(|t| t.said).collect(),
+            ..crate::live::lane::Setup::default()
+        };
+        handle.offer(VenueCmd::Configure(Box::new(VenueConfigure {
+            setup: setup.venue.clone(),
+            spoken: setup.spoken.clone(),
+            shown: setup.shown.clone(),
+            source,
+            keys: snap.keys,
+            lane_setup,
+        })))
+    }
+
+    pub(crate) fn venue_spaces(&self, address: String) {
+        let http = self.http.clone();
+        let results = self.results.clone();
+        let seq = self.alloc_seq();
+        let jobs_done = self.jobs_done.clone();
+        let jobs_failed = self.jobs_failed.clone();
+        self.tree.spawn("venue.spaces", async move {
+            info!("job.start", kind = "venue.spaces", job = seq, waited_ms = 0u64);
+            let started = std::time::Instant::now();
+            let res = city::spaces(&http, &address).await;
+            let ms = started.elapsed().as_millis() as u64;
+            match &res {
+                Ok(_) => {
+                    info!("job.done", kind = "venue.spaces", job = seq, code = "ok", ms = ms);
+                    jobs_done.add(1);
+                }
+                Err(end) => {
+                    warn!("job.done", kind = "venue.spaces", job = seq, code = code(*end), ms = ms);
+                    jobs_failed.add(1);
+                }
+            }
+            let _ = results.send(Msg::VenueSpaces(res)).await; // dropped: the hub has ended
+        });
+    }
+
+    pub(crate) fn venue_set_spaces(
+        &self,
+        city_did: String,
+        clock_offset_ms: i64,
+        spaces: Vec<CitySpace>,
+    ) -> Result<(), &'static str> {
+        self.ensure_venue().offer(VenueCmd::SetSpaces { city_did, clock_offset_ms, spaces })
+    }
+
+    pub(crate) fn venue_switch_space(
+        &self,
+        space: String,
+        space_name: String,
+    ) -> Result<(), &'static str> {
+        self.ensure_venue().offer(VenueCmd::SwitchSpace { space, space_name })
+    }
+
+    pub(crate) fn venue_pause(&self, minutes: u32) -> Result<(), &'static str> {
+        self.ensure_venue().offer(VenueCmd::Pause { minutes })
+    }
+
+    pub(crate) fn venue_resume(&self) -> Result<(), &'static str> {
+        self.ensure_venue().offer(VenueCmd::Resume)
+    }
+
+    pub(crate) fn venue_seal(&self) -> Result<(), &'static str> {
+        self.ensure_venue().offer(VenueCmd::Seal)
     }
 
     /// Signals the shell's non-blocking `check_update` port to look for a newer version.

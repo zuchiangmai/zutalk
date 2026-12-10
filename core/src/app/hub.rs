@@ -10,8 +10,9 @@ pub use crate::app::core::{
 };
 pub use crate::app::proto::Notices;
 use crate::app::proto::{
-    AuthFlow, Change, Command, Device, From, HostState, IMPORT_BATCH_MAX_FILES,
+    AuthFlow, Change, CitySpace, Command, Device, From, HostState, IMPORT_BATCH_MAX_FILES,
     Level as SoundLevel, LocalShelf, Quality, Quota, Session, Sound, State, Status, UpdateStatus,
+    VenuePhase, VenueStatus,
 };
 pub use crate::app::recording::{DRAFT_QUEUE_LINES, TAPE_QUEUE_BLOCKS};
 pub use crate::app::work::DESK_QUEUE_JOBS;
@@ -144,6 +145,8 @@ pub(crate) enum Msg {
     Claimed(Result<(), &'static str>),
     Moved(String, Result<Vec<(String, String)>, &'static str>),
     OwnKeyDone(Result<OwnKeyOut, &'static str>),
+    VenueSpaces(Result<(String, i64, Vec<CitySpace>), End>),
+    VenueStatus(Box<VenueStatus>),
 }
 
 impl Msg {
@@ -186,6 +189,8 @@ impl Msg {
             Msg::Claimed(_) => "Claimed",
             Msg::Moved(_, _) => "Moved",
             Msg::OwnKeyDone(_) => "OwnKeyDone",
+            Msg::VenueSpaces(_) => "VenueSpaces",
+            Msg::VenueStatus(_) => "VenueStatus",
         }
     }
 }
@@ -517,9 +522,14 @@ impl Hub {
             Msg::Booted(out) => {
                 let BootOut { mut setup, signed } = *out;
                 setup.topics = topic::normalize_selected_topics(setup.topics);
+                setup.venue = setup.venue.normalized();
                 self.state.setup = setup;
                 self.apply_signed(signed);
                 self.set_boot(BootEvent::Ready, "boot");
+                let _ = self.work.configure_venue(&self.state.setup); // dropped: venue command queue shutting down
+                if self.state.setup.venue.enabled && !self.state.setup.venue.city.is_empty() {
+                    self.work.venue_spaces(self.state.setup.venue.city.clone());
+                }
                 self.maybe_warm_live();
             }
             Msg::Devices(devices) => self.state.devices = devices,
@@ -674,6 +684,12 @@ impl Hub {
                     let _ = link; // dropped: stale host room superseded or cancelled
                 } else {
                     self.set_host(HostStepEvent::RoomMade { link }, "ready");
+                    if self.state.setup.venue.enabled {
+                        self.set_host(HostStepEvent::RecordingStarted, "venue");
+                        if self.state.host.is_outbound() {
+                            self.work.host_live(true);
+                        }
+                    }
                 }
             }
             Msg::HostFailed { host_gen, code } => {
@@ -811,6 +827,21 @@ impl Hub {
                     return Err(c);
                 }
             },
+            Msg::VenueSpaces(res) => match res {
+                Ok((city_did, clock_offset_ms, spaces)) => {
+                    self.work.venue_set_spaces(city_did, clock_offset_ms, spaces)?;
+                }
+                Err(end) => return Err(code(end)),
+            },
+            Msg::VenueStatus(status) => {
+                let next = *status;
+                if !next.space.is_empty() && self.state.setup.venue.space.is_empty() {
+                    self.state.setup.venue.space = next.space.clone();
+                    self.state.setup.venue.space_name = next.space_name.clone();
+                    let _ = self.work.save_setup(self.state.setup.clone()); // dropped: desk busy; persisted on next setup save
+                }
+                self.state.venue = next;
+            }
         }
         Ok(())
     }
@@ -822,6 +853,9 @@ impl Hub {
         }
         match command {
             Command::Start => {
+                if self.state.setup.venue.enabled {
+                    return Err("recording.under_way");
+                }
                 let device = self.state.setup.device.clone();
                 self.start(match self.state.setup.sound {
                     Sound::Mic => Source::Mic { device },
@@ -838,10 +872,28 @@ impl Hub {
                 if setup.shown.len() > MAX_COLUMNS {
                     return Err("captions.columns");
                 }
+                if setup.venue.enabled && self.recording.is_some() {
+                    return Err("recording.under_way");
+                }
                 setup.caption = setup.caption.normalized();
                 setup.topics = topic::normalize_selected_topics(setup.topics);
+                setup.venue = setup.venue.normalized();
+                let was_venue = self.state.setup.venue.enabled;
+                let city_changed = setup.venue.city != self.state.setup.venue.city;
                 self.state.setup = setup.clone();
                 self.work.save_setup(setup)?;
+                self.work.configure_venue(&self.state.setup)?;
+                if self.state.setup.venue.enabled
+                    && (!was_venue || city_changed)
+                    && !self.state.setup.venue.city.is_empty()
+                {
+                    self.work.venue_spaces(self.state.setup.venue.city.clone());
+                }
+                if was_venue && !self.state.setup.venue.enabled && self.state.host.is_stoppable() {
+                    let stop_gen = self.bump_host_gen();
+                    let wait_gone = self.work.host_stop_room(stop_gen);
+                    self.set_host(HostStepEvent::Cancel { wait_gone }, "venue.off");
+                }
                 self.maybe_warm_live();
             }
             // A line is corrected on the record, not on a draft about to be replaced.
@@ -1092,7 +1144,11 @@ impl Hub {
                     self.work.request_update_check();
                 }
             }
-            Command::Update if self.recording.is_some() || !self.importing.is_empty() => {
+            Command::Update
+                if self.recording.is_some()
+                    || !self.importing.is_empty()
+                    || self.state.venue.phase == VenuePhase::Capturing =>
+            {
                 return Err("update.recording");
             }
             Command::Update if self.boot == Boot::Installing => return Err("update.installing"),
@@ -1105,6 +1161,21 @@ impl Hub {
             Command::File { id, event, audio } => {
                 self.work.begin_file(id, event, audio)?;
             }
+            Command::VenueSpaces { address } => self.work.venue_spaces(address),
+            Command::VenueSwitchSpace { space, space_name } => {
+                let trimmed_space = space.trim().to_owned();
+                let trimmed_name = space_name.trim().to_owned();
+                if trimmed_space.is_empty() {
+                    return Err("city.bad");
+                }
+                self.state.setup.venue.space = trimmed_space.clone();
+                self.state.setup.venue.space_name = trimmed_name.clone();
+                self.work.save_setup(self.state.setup.clone())?;
+                self.work.venue_switch_space(trimmed_space, trimmed_name)?;
+            }
+            Command::VenuePause { minutes } => self.work.venue_pause(minutes)?,
+            Command::VenueResume => self.work.venue_resume()?,
+            Command::VenueSeal => self.work.venue_seal()?,
             Command::Diagnose => self.work.diagnose(
                 self.state.setup.spoken.clone(),
                 self.state.setup.shown.clone(),

@@ -62,6 +62,23 @@ function decodeKeep(val: string): number | null {
   return val === 'always' ? null : Number(val);
 }
 
+function minToTimeInput(min: number): string {
+  const clamped = ((Math.floor(min) % 1440) + 1440) % 1440;
+  const hh = String(Math.floor(clamped / 60)).padStart(2, '0');
+  const mm = String(clamped % 60).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function timeInputToMin(value: string, fallback: number): number {
+  const parts = value.split(':');
+  if (parts.length !== 2) return fallback;
+  const hh = Number(parts[0]);
+  const mm = Number(parts[1]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm)) return fallback;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return fallback;
+  return hh * 60 + mm;
+}
+
 function sectionTitle(section: SettingsSection | 'all'): string {
   switch (section) {
     case 'account':
@@ -70,6 +87,8 @@ function sectionTitle(section: SettingsSection | 'all'): string {
       return t('settings.quota_section');
     case 'general':
       return t('settings.nav.general');
+    case 'venue':
+      return t('settings.nav.venue');
     case 'system':
       return t('settings.nav.system');
     case 'all':
@@ -101,6 +120,8 @@ export type SettingsViewProps = {
   onUpdate: () => void;
   onOpenOutbound?: () => void;
   onOpenCaptions?: () => void;
+  onVenueSpaces?: (address: string) => void;
+  onVenueSwitchSpace?: (space: string, spaceName: string) => void;
 };
 
 /** Pure presentational Settings page supporting focused category sections or full standalone view. */
@@ -128,8 +149,11 @@ export function SettingsView({
   onUpdate,
   onOpenOutbound,
   onOpenCaptions,
+  onVenueSpaces = () => {},
+  onVenueSwitchSpace = () => {},
 }: SettingsViewProps) {
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
+  const [venueCityDraft, setVenueCityDraft] = useState<string | null>(null);
 
   const keepOptions: SegOption<string>[] = KEEP_OPTIONS.map((k) => ({
     value: encodeKeep(k),
@@ -147,6 +171,14 @@ export function SettingsView({
     { value: 'light', label: t('theme.light') },
     { value: 'dark', label: t('theme.dark') },
   ];
+
+  const onOffOptions: SegOption<'off' | 'on'>[] = [
+    { value: 'off', label: t('venue.off') },
+    { value: 'on', label: t('venue.on') },
+  ];
+
+  const venueSetup = state.setup.venue;
+  const venueCityValue = venueCityDraft ?? venueSetup.city;
 
   const sortedLangs = useMemo(() => [...LANGS].sort(), []);
   const showAdoptBanner =
@@ -450,6 +482,186 @@ export function SettingsView({
         </>
       )}
 
+      {(showAll || section === 'venue') && (
+        <section className="group">
+          {showAll && <h2 className="h">{t('settings.nav.venue')}</h2>}
+          <div className="line">
+            <span className="grow" style={{ fontWeight: 500 }}>
+              {t('venue.enable')}
+            </span>
+            <Seg
+              options={onOffOptions}
+              value={venueSetup.enabled ? 'on' : 'off'}
+              ariaLabel={t('venue.enable')}
+              onChange={(val) => {
+                if (recording) return;
+                onSetup({
+                  ...state.setup,
+                  venue: {
+                    ...venueSetup,
+                    enabled: val === 'on',
+                    tz_offset_min: -new Date().getTimezoneOffset(),
+                  },
+                });
+              }}
+            />
+          </div>
+
+          <form
+            className="line"
+            style={{ marginTop: 12 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = venueCityValue.trim();
+              if (!clean) return;
+              setVenueCityDraft(null);
+              onSetup({
+                ...state.setup,
+                venue: {
+                  ...venueSetup,
+                  city: clean,
+                  tz_offset_min: -new Date().getTimezoneOffset(),
+                },
+              });
+              onVenueSpaces(clean);
+            }}
+          >
+            <span style={{ minWidth: 120, fontWeight: 500 }}>{t('venue.city')}</span>
+            <input
+              className="field grow"
+              type="text"
+              aria-label={t('venue.city')}
+              placeholder={t('host.city_placeholder')}
+              value={venueCityValue}
+              onChange={(e) => setVenueCityDraft(e.target.value)}
+            />
+            <Pill type="submit" disabled={!venueCityValue.trim()}>
+              {t('venue.load_spaces')}
+            </Pill>
+          </form>
+
+          <div className="line" style={{ marginTop: 12 }}>
+            <span style={{ minWidth: 120, fontWeight: 500 }}>{t('venue.space')}</span>
+            <select
+              className="field grow"
+              aria-label={t('venue.space')}
+              disabled={state.venue.spaces.length === 0 && !venueSetup.space}
+              value={venueSetup.space}
+              onChange={(e) => {
+                const nextPath = e.target.value;
+                const found = state.venue.spaces.find((sp) => sp.path === nextPath);
+                if (!found) return;
+                onSetup({
+                  ...state.setup,
+                  venue: {
+                    ...venueSetup,
+                    space: found.path,
+                    space_name: found.name,
+                  },
+                });
+                onVenueSwitchSpace(found.path, found.name);
+              }}
+            >
+              {state.venue.spaces.length === 0 && !venueSetup.space && (
+                <option value="">{t('venue.space_none')}</option>
+              )}
+              {venueSetup.space &&
+                !state.venue.spaces.some((sp) => sp.path === venueSetup.space) && (
+                  <option value={venueSetup.space}>
+                    {venueSetup.space_name || venueSetup.space}
+                  </option>
+                )}
+              {state.venue.spaces.map((sp) => (
+                <option key={sp.path} value={sp.path}>
+                  {sp.place ? `${sp.name} · ${sp.place}` : sp.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="line" style={{ marginTop: 12 }}>
+            <span className="grow" style={{ fontWeight: 500 }}>
+              {t('venue.quiet_hours')}
+            </span>
+            {venueSetup.quiet_hours_on && (
+              <>
+                <input
+                  className="field num"
+                  type="time"
+                  aria-label={t('venue.quiet_from')}
+                  value={minToTimeInput(venueSetup.quiet_start_min)}
+                  onChange={(e) =>
+                    onSetup({
+                      ...state.setup,
+                      venue: {
+                        ...venueSetup,
+                        quiet_start_min: timeInputToMin(
+                          e.target.value,
+                          venueSetup.quiet_start_min,
+                        ),
+                        tz_offset_min: -new Date().getTimezoneOffset(),
+                      },
+                    })
+                  }
+                />
+                <span className="k">–</span>
+                <input
+                  className="field num"
+                  type="time"
+                  aria-label={t('venue.quiet_to')}
+                  value={minToTimeInput(venueSetup.quiet_end_min)}
+                  onChange={(e) =>
+                    onSetup({
+                      ...state.setup,
+                      venue: {
+                        ...venueSetup,
+                        quiet_end_min: timeInputToMin(e.target.value, venueSetup.quiet_end_min),
+                        tz_offset_min: -new Date().getTimezoneOffset(),
+                      },
+                    })
+                  }
+                />
+              </>
+            )}
+            <Seg
+              options={onOffOptions}
+              value={venueSetup.quiet_hours_on ? 'on' : 'off'}
+              ariaLabel={t('venue.quiet_hours')}
+              onChange={(val) =>
+                onSetup({
+                  ...state.setup,
+                  venue: {
+                    ...venueSetup,
+                    quiet_hours_on: val === 'on',
+                    tz_offset_min: -new Date().getTimezoneOffset(),
+                  },
+                })
+              }
+            />
+          </div>
+
+          <div className="line" style={{ marginTop: 12 }}>
+            <span className="grow" style={{ fontWeight: 500 }}>
+              {t('venue.live_captions')}
+            </span>
+            <Seg
+              options={onOffOptions}
+              value={venueSetup.live_captions ? 'on' : 'off'}
+              ariaLabel={t('venue.live_captions')}
+              onChange={(val) =>
+                onSetup({
+                  ...state.setup,
+                  venue: {
+                    ...venueSetup,
+                    live_captions: val === 'on',
+                  },
+                })
+              }
+            />
+          </div>
+        </section>
+      )}
+
       {(showAll || section === 'system') && (
         <>
           <section className="group">
@@ -554,6 +766,10 @@ export function SettingsPage({ section = 'all' }: { section?: SettingsSection | 
       onUpdate={() => void send({ do: 'Update' })}
       onOpenOutbound={() => go({ page: 'outbound' })}
       onOpenCaptions={() => go({ page: 'captions' })}
+      onVenueSpaces={(address) => void send({ do: 'VenueSpaces', address })}
+      onVenueSwitchSpace={(space, space_name) =>
+        void send({ do: 'VenueSwitchSpace', space, space_name })
+      }
     />
   );
 }

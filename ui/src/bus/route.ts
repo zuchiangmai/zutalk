@@ -1,7 +1,7 @@
 import type { HostEvent } from '$proto/HostEvent';
 import { createCell, type Source } from './source';
 
-export type SettingsSection = 'account' | 'quota' | 'general' | 'system';
+export type SettingsSection = 'account' | 'quota' | 'general' | 'venue' | 'system';
 
 export type Route =
   | { page: 'home' }

@@ -145,6 +145,9 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `host.state` | info；失败退回 `Idle` 时 warn | 主持状态机 `HostState` 切换或对外开关变化时发出 | `from` `to`（`Idle` / `Arming` / `Armed` / `Live` / `Stopping`） `why` `outbound` `viewers` |
 | `host.room` | info；失败时 warn | 向服务器发送 `make`、`slot` 或 `gone` 请求结束时发出（不含房间 id 或密钥） | `action`（`make` / `slot` / `gone`） `code` `viewers` `ms` |
 | `host.recover` | info；失败时 warn | 启动或登录发现遗留 `host.lock` 后自动发 `gone` 清理结束时发出 | `code`（`ok` / `gone` 或失败码） |
+| `venue.phase` | info | 驻场模式阶段 `VenuePhase` 发生转换（含静默窗、闭门断麦与收音启停）时发出 | `from` `to`（`Off` / `Quiet` / `Paused` / `Armed` / `Capturing`） `mic` |
+| `venue.reel` | info；缓冲池满时 warn | 驻场明文 `.ogg` 音卷新建、5 分钟封片、封卷或崩溃恢复时发出（不含场地名或路径） | `op`（`open` / `part` / `seal` / `recover` / `full`） `why` `parts` `ms` |
+| `venue.upload` | info；失败时 warn | 驻场后台上传任务向城邦主机递交 `tape/reel` 或流式 `.ogg` 分片结束时发出 | `code`（`ok` 或失败码） `parts` `bytes` `ms` |
 | `write.skipped` | info | 有音频的草稿因无钥匙可取（`keys.none`）未送去整场转写，留在现场稿等待时发出 | `n` `why`（`keys.none`） |
 | `refine.state` | info；到 `Failed` 时 warn | 整场精修状态机 `RefineStatus` 切换时发出（`Draft` / `Refining` / `Refined` / `Failed`） | `rec` `from` `to` `why` `take` |
 | `migrate.helper.done` | info；失败时 warn | 一跳升级遇 0.8.5/0.8.6 未交接旧库时，后台调用随包内置 `zutalk-handover-08` 写出 `handover/` 结束时发出（绝不含路径或录音信息） | `code`（`ok` / `migrate.missing`） `exit`（仅失败时，子进程退出码） |

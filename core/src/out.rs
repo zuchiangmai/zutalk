@@ -5,3 +5,4 @@ pub mod audio;
 pub mod city;
 pub mod export;
 pub mod host;
+pub mod venue;

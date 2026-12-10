@@ -20,6 +20,7 @@ export type SettingsSidebarProps = {
   version: string | null;
   me: string | null;
   handle: string | null;
+  venueEnabled?: boolean;
   onGo: (route: Route) => void;
   onBack: () => void;
 };
@@ -45,6 +46,7 @@ export function SettingsSidebar({
   version,
   me,
   handle,
+  venueEnabled = false,
   onGo,
   onBack,
 }: SettingsSidebarProps) {
@@ -96,6 +98,14 @@ export function SettingsSidebar({
       target: { page: 'outbound' },
       active: route.page === 'outbound',
       dot: liveOutbound ? 'out' : null,
+    },
+    {
+      key: 'venue',
+      label: t('settings.nav.venue'),
+      icon: 'mic',
+      target: { page: 'settings', section: 'venue' },
+      active: activeSection === 'venue',
+      badge: venueEnabled ? t('venue.on') : null,
     },
     {
       key: 'system',
@@ -167,6 +177,7 @@ export function SettingsSidebarConnected({
   version,
   me,
   handle,
+  venueEnabled,
 }: Omit<SettingsSidebarProps, 'topicsCount' | 'onGo' | 'onBack'>) {
   const topicsQuery = useQuery({ view: 'Topics' });
   const topicsCount = Array.isArray(topicsQuery.data) ? topicsQuery.data.length : 0;
@@ -182,6 +193,7 @@ export function SettingsSidebarConnected({
       version={version}
       me={me}
       handle={handle}
+      venueEnabled={venueEnabled}
       onGo={go}
       onBack={leaveSettings}
     />

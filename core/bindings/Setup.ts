@@ -3,9 +3,10 @@ import type { CaptionPrefs } from "./CaptionPrefs";
 import type { Mode } from "./Mode";
 import type { Quality } from "./Quality";
 import type { Sound } from "./Sound";
+import type { VenueSetup } from "./VenueSetup";
 
 /**
  * What the next recording will be, which a recording freezes; the interface's language; and
  * how long audio stays on this device once a recording's record is written (`retain`).
  */
-export type Setup = { spoken: Array<string>, shown: Array<string>, sound: Sound, device: string | null, mode: Mode, language: string | null, keep: number | null, quality: Quality, caption: CaptionPrefs, city: string | null, topics: Array<string>, };
+export type Setup = { spoken: Array<string>, shown: Array<string>, sound: Sound, device: string | null, mode: Mode, language: string | null, keep: number | null, quality: Quality, caption: CaptionPrefs, city: string | null, topics: Array<string>, venue: VenueSetup, };

@@ -8,7 +8,11 @@ pub use crate::id::keys::From;
 pub use crate::id::quota::{Quota, ServiceQuota};
 pub use crate::knowledge::topic::{Topic, TopicFact, TopicSummary, TranslationPair};
 pub use crate::live::frame::{Caption, Column, Frame, Status};
+pub use crate::out::city::CitySpace;
 pub use crate::out::host::{HostEvent, HostState};
+pub use crate::out::venue::{
+    VenuePhase, VenueSetup, VenueStatus, VenueTransfer, VenueTransferState,
+};
 pub use crate::record::adopt::LocalShelf;
 pub use crate::record::notes::Note;
 pub use crate::record::shelf::{ContentTag, TitleBy, TitleCandidate};
@@ -70,6 +74,7 @@ pub struct State {
     pub unmoved: Vec<(String, String)>, // what 0.8 handed over that did not move: title, why
     pub local_shelf: LocalShelf, // bounded summary of the device-local shelf
     pub captions: bool,  // the captions window is on screen
+    pub venue: VenueStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -410,6 +415,8 @@ pub struct Setup {
     pub city: Option<String>,
     #[serde(default)]
     pub topics: Vec<String>,
+    #[serde(default)]
+    pub venue: VenueSetup,
     #[serde(default = "legacy_setup_version")]
     #[ts(skip)]
     pub defaults_v: u8,
@@ -429,6 +436,7 @@ impl Default for Setup {
             caption: CaptionPrefs::default(),
             city: None,
             topics: Vec::new(),
+            venue: VenueSetup::default(),
             defaults_v: SETUP_DEFAULTS_VERSION,
         }
     }
@@ -727,6 +735,18 @@ pub enum Command {
         event: String,
         audio: bool,
     },
+    VenueSpaces {
+        address: String,
+    },
+    VenueSwitchSpace {
+        space: String,
+        space_name: String,
+    },
+    VenuePause {
+        minutes: u32,
+    },
+    VenueResume,
+    VenueSeal,
     Diagnose,
 }
 
@@ -832,6 +852,19 @@ impl std::fmt::Debug for Command {
                 .field("event", event)
                 .field("audio", audio)
                 .finish(),
+            Command::VenueSpaces { address } => {
+                f.debug_struct("VenueSpaces").field("address", address).finish()
+            }
+            Command::VenueSwitchSpace { space, space_name: _ } => f
+                .debug_struct("VenueSwitchSpace")
+                .field("space", space)
+                .field("space_name", &"…")
+                .finish(),
+            Command::VenuePause { minutes } => {
+                f.debug_struct("VenuePause").field("minutes", minutes).finish()
+            }
+            Command::VenueResume => f.write_str("VenueResume"),
+            Command::VenueSeal => f.write_str("VenueSeal"),
             Command::Diagnose => f.write_str("Diagnose"),
         }
     }
@@ -885,6 +918,11 @@ impl Command {
             Command::PickTitle { .. } => "PickTitle",
             Command::City { .. } => "City",
             Command::File { .. } => "File",
+            Command::VenueSpaces { .. } => "VenueSpaces",
+            Command::VenueSwitchSpace { .. } => "VenueSwitchSpace",
+            Command::VenuePause { .. } => "VenuePause",
+            Command::VenueResume => "VenueResume",
+            Command::VenueSeal => "VenueSeal",
             Command::Diagnose => "Diagnose",
         }
     }
@@ -936,6 +974,11 @@ impl Command {
             | Command::GenerateTitle { .. }
             | Command::PickTitle { .. }
             | Command::City { .. }
+            | Command::VenueSpaces { .. }
+            | Command::VenueSwitchSpace { .. }
+            | Command::VenuePause { .. }
+            | Command::VenueResume
+            | Command::VenueSeal
             | Command::Diagnose => false,
         }
     }

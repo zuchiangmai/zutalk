@@ -6,3 +6,4 @@ pub mod audio;
 pub mod clock;
 pub mod codec;
 pub mod tape;
+pub mod vad;

@@ -49,8 +49,8 @@ fn recording(data: &Path, ms: u32) -> String {
 /// does not match.
 fn recording_in(data: &Path, ms: u32, format: &'static Format) -> (String, Vec<[f32; 2]>) {
     let id = records(data, ms);
-    let key = keys::derive("tape", &id).unwrap();
-    let mut reel = (tape::reels())(&data.join("tape").join(&id), &key, format).unwrap();
+    let tape_key = keys::derive("tape", &id).unwrap();
+    let mut reel = (tape::reels())(&data.join("tape").join(&id), &tape_key, format).unwrap();
     let mut sent = Vec::new();
     for t in 0..ms / 100 {
         let samples: Vec<f32> = (0..4_800)
@@ -61,8 +61,15 @@ fn recording_in(data: &Path, ms: u32, format: &'static Format) -> (String, Vec<[
             .map(|s| (s * 8_388_608.0).round() / 8_388_608.0)
             .collect();
         sent.extend(samples.chunks_exact(2).map(|frame| [frame[0], frame[1]]));
+        let pcm: Vec<i16> = (0..1_600)
+            .map(|i| {
+                let base = i * 6;
+                let mixed = samples[base] + samples[base + 1];
+                (mixed * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16
+            })
+            .collect();
         let wide = Wide { rate_hz: 48_000, sources: 2, samples };
-        let block = Block { t_ms: t * 100, pcm: vec![0; 1_600], wide: Some(Arc::new(wide)) };
+        let block = Block { t_ms: t * 100, pcm, wide: Some(Arc::new(wide)) };
         reel.append(&block).unwrap();
     }
     reel.sync().unwrap();
@@ -204,8 +211,9 @@ impl Respond for City {
                     .values()
                     .flat_map(zu::blob::refs)
                     .find(|b| b.cid == cid);
-                let kind =
-                    named.as_ref().map(|b| if b.mime == "audio/wav" { "audio" } else { "text" });
+                let kind = named
+                    .as_ref()
+                    .map(|b| if b.mime.starts_with("audio/") { "audio" } else { "text" });
                 match hold.refuse {
                     Some((refused, status)) if Some(refused) == kind => {
                         ResponseTemplate::new(status.parse::<u16>().unwrap())
@@ -832,6 +840,105 @@ async fn podcast_goes_to_the_city_as_ogg_opus_parts_that_start_where_they_say() 
     let error: Vec<f32> = window.clone().map(|i| played[i] - mixed[i]).collect();
     let ratio = energy(&error) / energy(&mixed[window]);
     assert!(ratio < 0.1, "the part is {ratio} of its own loudness away from the tape");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn meeting_goes_to_the_city_as_ogg_opus_parts_with_48khz_pre_skip() {
+    let _store = STORE.lock().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    signed_in();
+    let format = named("meeting").unwrap();
+    assert!(format.files_as_kept);
+    let delay = zutalk_core::capture::codec::Encoder::new(format).unwrap().delay().unwrap();
+
+    let ms = 300_000 + 2_000;
+    let id = records(data, ms);
+    let tape_key = keys::derive("tape", &id).unwrap();
+    let mut reel = (tape::reels())(&data.join("tape").join(&id), &tape_key, format).unwrap();
+    for t in 0..(ms / 100) {
+        let pcm: Vec<i16> = if (2_980..=3_000).contains(&t) {
+            vec![0i16; 1_600]
+        } else {
+            (0..1_600)
+                .map(|i| {
+                    let k = (t * 1_600 + i) as f32;
+                    ((0.35 * (k * 0.118).sin()) * 32_767.0).round() as i16
+                })
+                .collect()
+        };
+        reel.append(&Block { t_ms: t * 100, pcm, wide: None }).unwrap();
+    }
+    reel.sync().unwrap();
+
+    let (city, server) = City::open().await;
+    let event = city.event("talk", json!({ "title": "Talk", "start": NOW }));
+    let filer = Filer {
+        http: reqwest::Client::new(),
+        me: Me { did: ME.into(), key: Arc::new(key(ME)) },
+        shelf: Arc::new(shelf(data)),
+        tapes: data.join("tape"),
+    };
+    let filing_key = "m".repeat(32);
+    let filing = Filing {
+        city: server.uri(),
+        did: CITY.into(),
+        event,
+        title: "Talk".into(),
+        audio: true,
+        key: filing_key.clone(),
+        state: String::new(),
+    };
+    let tree = Tree::root("test", Stats::new());
+    assert_eq!(city::file(&tree, &filer, &id, filing, |_| {}).await, "city.filed");
+    tree.wait().await;
+
+    let take_body = &city.bodies(&filing_key)[&("tape/take".into(), filing_key)];
+    let files = city.0.lock().unwrap().files.clone();
+    let parts_json = take_body["parts"].as_array().unwrap();
+    assert_eq!(parts_json.len(), 2);
+
+    let cid0: Cid = parts_json[0]["file"].as_str().unwrap().parse().unwrap();
+    let ogg0 = &files[&cid0];
+    assert_eq!(
+        (parts_json[0]["t0"].as_u64(), parts_json[0]["mime"].as_str()),
+        (Some(0), Some("audio/ogg"))
+    );
+    assert!(ogg0.len() < 1_800_000, "5-min meeting Ogg Opus part too big: {} B", ogg0.len());
+    let (head0_skip, head0_rate) = ogg_opus_head(ogg0);
+    assert_eq!(head0_rate, 16_000);
+    assert_eq!(u32::from(head0_skip), delay * 3);
+
+    let cid1: Cid = parts_json[1]["file"].as_str().unwrap().parse().unwrap();
+    let ogg1 = &files[&cid1];
+    assert_eq!(
+        (parts_json[1]["t0"].as_u64(), parts_json[1]["mime"].as_str()),
+        (Some(300_000), Some("audio/ogg"))
+    );
+    let (head1_skip, head1_rate) = ogg_opus_head(ogg1);
+    assert_eq!(head1_rate, 16_000);
+    assert_eq!(u32::from(head1_skip), (delay + 4 * 320) * 3);
+
+    let played = ogg_played(ogg1);
+    assert!(played.len() + 480 >= 2 * 48_000, "{} samples", played.len());
+    let heard_48k = played.iter().position(|s| s.abs() > 0.1).unwrap();
+    assert!(
+        heard_48k.abs_diff(4_800) <= 96,
+        "100 ms silence onset at part 1 decoded at {heard_48k} instead of 4800 (48 kHz)"
+    );
+    let energy = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32;
+    let ratio = energy(&played[9_600..48_000]) / (0.35 * 0.35 * 0.5);
+    assert!((0.7..1.3).contains(&ratio), "meeting decoded loudness ratio {ratio}");
+}
+
+fn ogg_opus_head(bytes: &[u8]) -> (u16, u32) {
+    let mut reader = ogg::reading::PacketReader::new(std::io::Cursor::new(bytes.to_vec()));
+    let head = reader.read_packet().unwrap().unwrap().data;
+    assert_eq!(&head[..8], b"OpusHead");
+    let pre_skip = u16::from_le_bytes([head[10], head[11]]);
+    let rate = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+    (pre_skip, rate)
 }
 
 fn flac_frames(flac: &[u8]) -> Vec<[f32; 2]> {

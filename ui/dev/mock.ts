@@ -119,6 +119,18 @@ export const EMPTY: State = {
     caption: DEFAULT_CAPTION_PREFS,
     city: null,
     topics: [],
+    venue: {
+      enabled: false,
+      city: '',
+      space: '',
+      space_name: '',
+      quiet_hours_on: true,
+      quiet_start_min: 23 * 60 + 30,
+      quiet_end_min: 7 * 60 + 30,
+      live_captions: false,
+      stage_view: false,
+      tz_offset_min: 0,
+    },
   },
   devices: [],
   languages: [
@@ -129,6 +141,21 @@ export const EMPTY: State = {
   unmoved: [],
   local_shelf: { recordings: 0, adopted: false },
   captions: false,
+  venue: {
+    phase: 'Off',
+    space: '',
+    space_name: '',
+    reel_started_ms: null,
+    elapsed_ms: 0,
+    paused_until_ms: null,
+    queued_segments: 0,
+    queued_bytes: 0,
+    synced_reels: 0,
+    offline: false,
+    last_error: null,
+    spaces: [],
+    transfers: [],
+  },
 };
 
 function monthBucket(ms: number, tzOffsetMin: number): string {
@@ -241,6 +268,7 @@ export function mockBus(recording = false): Bus {
       caption: structuredClone(DEFAULT_CAPTION_PREFS),
       city: 'demo.city.local',
       topics: [],
+      venue: structuredClone(EMPTY.setup.venue),
     },
     devices: [
       { id: 'mbp', name: 'MacBook Pro Microphone', default: true },
@@ -744,6 +772,13 @@ export function mockBus(recording = false): Bus {
     },
     Setup: (c) => {
       s.setup = c.setup;
+      if (!c.setup.venue.enabled) {
+        s.venue.phase = 'Off';
+      } else if (s.venue.phase === 'Off') {
+        s.venue.phase = c.setup.venue.space ? 'Armed' : 'Off';
+        s.venue.space = c.setup.venue.space;
+        s.venue.space_name = c.setup.venue.space_name;
+      }
     },
     Change: ({ id, change: c }) => {
       const rec = recs.find((r) => r.row.id === id);
@@ -1118,6 +1153,49 @@ export function mockBus(recording = false): Bus {
         return;
       }
       stepFile(job);
+    },
+    VenueSpaces: ({ address }) => {
+      const clean = address.trim();
+      if (!clean) {
+        on({ kind: 'Notice', is: 'city.address' });
+        return;
+      }
+      s.venue.spaces = [
+        { path: 'zu://did:zu:org/space/item/main-stage', name: 'Main Stage', place: '1F Hall' },
+        { path: 'zu://did:zu:org/space/item/workshop-b', name: 'Workshop B', place: '2F Studio' },
+      ];
+      if (!s.setup.venue.space && s.venue.spaces[0]) {
+        s.setup.venue.space = s.venue.spaces[0].path;
+        s.setup.venue.space_name = s.venue.spaces[0].name;
+        s.venue.space = s.venue.spaces[0].path;
+        s.venue.space_name = s.venue.spaces[0].name;
+      }
+      if (s.setup.venue.enabled && s.venue.phase === 'Off') {
+        s.venue.phase = 'Armed';
+      }
+    },
+    VenueSwitchSpace: ({ space, space_name }) => {
+      s.setup.venue.space = space;
+      s.setup.venue.space_name = space_name;
+      s.venue.space = space;
+      s.venue.space_name = space_name;
+      if (s.setup.venue.enabled && s.venue.phase === 'Off') {
+        s.venue.phase = 'Armed';
+      }
+    },
+    VenuePause: ({ minutes }) => {
+      s.venue.phase = 'Paused';
+      s.venue.paused_until_ms = Date.now() + minutes * 60_000;
+    },
+    VenueResume: () => {
+      s.venue.paused_until_ms = null;
+      s.venue.phase = s.setup.venue.enabled ? 'Armed' : 'Off';
+    },
+    VenueSeal: () => {
+      if (s.venue.phase === 'Capturing') {
+        s.venue.phase = 'Armed';
+        s.venue.synced_reels += 1;
+      }
     },
     Diagnose: () => on({ kind: 'Notice', is: 'diagnose.done' }),
   };

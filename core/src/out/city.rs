@@ -19,7 +19,10 @@ use crate::record::shelf::{FILING, Recording, Shelf};
 use crate::rt::queue::{self, Full};
 use crate::rt::stats::Counter;
 use crate::rt::supervise::{End, Tree, again};
-use reqwest::{Client, Response, StatusCode, header::CONTENT_TYPE};
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{CONTENT_TYPE, DATE},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
@@ -44,6 +47,13 @@ pub struct ArchiveTypes {
 /// Current city-archive record types (`DECISIONS.md` #6).
 pub const ARCHIVE_TYPES: ArchiveTypes =
     ArchiveTypes { event: "ev/event", take: "tape/take", note: "arc/item" };
+
+/// City space record type (`pol` `kinds/spaces.ts`).
+pub const SPACE_TYPE: &str = "space/item";
+/// Raw venue audio reel record type (`pol` `kinds/tape.ts`).
+pub const REEL_TYPE: &str = "tape/reel";
+/// Maximum 5-minute parts allowed on a single `tape/reel` record (`pol` `ReelBody` limit).
+pub const REEL_PARTS_MAX: usize = 64;
 
 /// The note's key is the take's after this, as pol's archive finds a take by its note.
 const NOTE_KEY_PREFIX: &str = "tape-";
@@ -117,6 +127,53 @@ pub struct CityEvent {
     pub title: String,
     #[ts(type = "number | null")]
     pub start: Option<i64>,
+}
+
+/// A physical room or stage served by a city (`space/item`), selectable in Venue Mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CitySpace {
+    pub path: String,
+    pub name: String,
+    pub place: Option<String>,
+}
+
+/// Lifecycle state written on a `tape/reel` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReelState {
+    Recording,
+    Sealed,
+}
+
+impl ReelState {
+    /// Wire string stored in `ReelBody.state`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReelState::Recording => "recording",
+            ReelState::Sealed => "sealed",
+        }
+    }
+}
+
+/// Metadata for one 5-minute `.ogg` audio segment referenced inside a `tape/reel` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReelPart {
+    pub t0: u32,
+    pub dur: u32,
+    pub lv: String,
+    pub file: Blob,
+}
+
+/// Unsigned payload specification for one incremental or sealed `tape/reel` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReelSpec {
+    pub space: String,
+    pub space_name: Option<String>,
+    pub start: i64,
+    pub end: i64,
+    pub state: ReelState,
+    pub parts: Vec<ReelPart>,
 }
 
 /// Where a recording was filed and how that went, as the person keeps it (`talk/filing`, under
@@ -400,6 +457,118 @@ fn records_parts(
     Ok(Papers { held, texts: texts.files })
 }
 
+/// Normalizes a `space/item` path (`zu://<by>/space/item/<key>` or `<by>~<key>`) into `<by>~<key>`.
+pub fn normalize_space_ref(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    let normalized = if trimmed.starts_with("zu://") {
+        let parsed: Path = trimmed.parse().map_err(|_| "city.bad")?;
+        if parsed.ty != SPACE_TYPE {
+            return Err("city.bad");
+        }
+        format!("{}~{}", parsed.by, parsed.key)
+    } else if let Some((by, key)) = trimmed.split_once('~') {
+        if by.is_empty() || key.is_empty() || key.contains('~') {
+            return Err("city.bad");
+        }
+        trimmed.to_owned()
+    } else {
+        return Err("city.bad");
+    };
+    fits(units(&normalized) <= EVENT_REF_UNITS)?;
+    Ok(normalized)
+}
+
+/// Signs an incremental or sealed `tape/reel` record addressed to `city_did` at timestamp `at`.
+pub fn sign_reel(
+    me: &Me,
+    city_did: &str,
+    reel_key: &str,
+    spec: &ReelSpec,
+    at: i64,
+) -> Result<Held, &'static str> {
+    let space = normalize_space_ref(&spec.space)?;
+    fits(spec.parts.len() <= REEL_PARTS_MAX)?;
+    let mut fields = vec![("space", text(&space))];
+    if let Some(raw_name) = spec.space_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        fields.push(("spaceName", text(&clip(raw_name, TAKE_TITLE_UNITS))));
+    }
+    let parts = (0..).zip(spec.parts.iter()).map(|(n, part)| {
+        map(vec![
+            ("n", Value::Int(n)),
+            ("file", text(&part.file.cid.to_string())),
+            ("size", size(&part.file)),
+            ("t0", Value::Int(i64::from(part.t0))),
+            ("dur", Value::Int(i64::from(part.dur))),
+            ("mime", text(&part.file.mime)),
+            ("lv", text(&clip(&part.lv, LV_MAX_UNITS))),
+            ("blob", part.file.value()),
+        ])
+    });
+    fields.push(("start", Value::Int(spec.start)));
+    fields.push(("end", Value::Int(spec.end.max(spec.start))));
+    fields.push(("state", text(spec.state.as_str())));
+    fields.push(("mime", text("audio/ogg")));
+    fields.push(("parts", Value::List(parts.collect())));
+
+    let body = map(fields);
+    let path = Path::new(&me.did, REEL_TYPE, reel_key).map_err(|_| "id.sign")?;
+    let cid = Cid::of(Codec::Drisl, &body.encode());
+    let record =
+        Record::sign(&me.key, path, Some(cid), [], at, Some(city_did)).map_err(|_| "id.sign")?;
+    let mut held = Held::default();
+    held.records.push(record);
+    held.bodies.insert(cid, body);
+    Ok(held)
+}
+
+/// Parses an RFC 9110 IMF-fixdate HTTP `Date` header (e.g. `Wed, 10 Dec 2026 03:44:58 GMT`) into
+/// UTC epoch milliseconds so venue laptops with drifted clocks align to the city host's clock.
+pub fn parse_http_date_ms(header: &str) -> Option<i64> {
+    let mut parts = header.split_whitespace();
+    let _weekday = parts.next()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if !matches!(tz, "GMT" | "UTC" | "+0000") || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut clock_parts = hms.split(':');
+    let hour: i64 = clock_parts.next()?.parse().ok()?;
+    let min: i64 = clock_parts.next()?.parse().ok()?;
+    let sec: i64 = clock_parts.next()?.parse().ok()?;
+    if clock_parts.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let adj_year = year - i64::from(month <= 2);
+    let era = if adj_year >= 0 { adj_year } else { adj_year - 399 } / 400;
+    let yoe = (adj_year - era * 400) as u32;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::from(doe) - 719_468;
+    let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec.min(59);
+    Some(total_secs * 1_000)
+}
+
 /// A host's answer if it is a success, else what its status means here.
 fn status(reply: Response) -> Result<Response, End> {
     match reply.status() {
@@ -413,9 +582,90 @@ fn status(reply: Response) -> Result<Response, End> {
     }
 }
 
-async fn get(http: &Client, url: &str) -> Result<Vec<u8>, End> {
+async fn get_with_date(http: &Client, url: &str) -> Result<(Vec<u8>, Option<i64>), End> {
     let reply = status(http.get(url).send().await.map_err(|_| End::Retry("city.unreachable"))?)?;
-    Ok(reply.bytes().await.map_err(|_| End::Retry("city.unreachable"))?.to_vec())
+    let local_ms = wall_ms() as i64;
+    let offset_ms = reply
+        .headers()
+        .get(DATE)
+        .and_then(|val| val.to_str().ok())
+        .and_then(parse_http_date_ms)
+        .map(|server_ms| server_ms - local_ms);
+    let bytes = reply.bytes().await.map_err(|_| End::Retry("city.unreachable"))?.to_vec();
+    Ok((bytes, offset_ms))
+}
+
+async fn get(http: &Client, url: &str) -> Result<Vec<u8>, End> {
+    get_with_date(http, url).await.map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn check_status(reply: Response) -> Result<Response, End> {
+    status(reply)
+}
+
+pub(crate) async fn resolve_city_did(
+    http: &Client,
+    origin: &str,
+) -> Result<(String, Option<i64>), End> {
+    let (did_bytes, offset) = get_with_date(http, &format!("{origin}/.well-known/zu-did")).await?;
+    let did = String::from_utf8_lossy(&did_bytes).trim().to_owned();
+    if did.is_empty() {
+        return Err(End::Fatal("city.unknown"));
+    }
+    Ok((did, offset))
+}
+
+/// Queries the active spaces (`type=space/item&to=<cityDid>`) served by the city at `address`,
+/// returning `(city_did, clock_offset_ms, spaces)` with `clock_offset_ms` computed from the
+/// server's HTTP `Date` header when present (`0` when omitted).
+pub async fn spaces(http: &Client, address: &str) -> Result<(String, i64, Vec<CitySpace>), End> {
+    let origin = origin(address).map_err(End::Fatal)?;
+    let (did, mut clock_offset) = resolve_city_did(http, &origin).await?;
+    let mut query = Query::across(SPACE_TYPE, Some(&did));
+    let mut rows: Vec<(i64, CitySpace)> = Vec::new();
+    for _ in 0..20 {
+        let url = query.url(&origin).map_err(|_| End::Fatal("city.unknown"))?;
+        let (raw, page_offset) = get_with_date(http, &url).await?;
+        if let Some(off) = page_offset {
+            clock_offset = Some(off);
+        }
+        let (held, next) = query.read(&raw).map_err(|_| End::Retry("city.busy"))?;
+        for record in &held.records {
+            let body = record.body.and_then(|cid| held.bodies.get(&cid));
+            let Some(Value::Map(body)) = body else { continue };
+            if matches!(body.get("off"), Some(Value::Bool(true))) {
+                continue;
+            }
+            let Some(Value::Str(name)) = body.get("name") else { continue };
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let place = match body.get("place") {
+                Some(Value::Str(p)) if !p.trim().is_empty() => Some(p.trim().to_owned()),
+                _ => None,
+            };
+            let order = match body.get("order") {
+                Some(Value::Int(ord)) => *ord,
+                _ => i64::MAX,
+            };
+            rows.push((
+                order,
+                CitySpace {
+                    path: format!("{}~{}", record.path.by, record.path.key),
+                    name: trimmed.to_owned(),
+                    place,
+                },
+            ));
+        }
+        let Some(next) = next else { break };
+        query.from = Some(next);
+    }
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)).then_with(|| a.1.path.cmp(&b.1.path))
+    });
+    let spaces = rows.into_iter().map(|(_, space)| space).collect();
+    Ok((did, clock_offset.unwrap_or(0), spaces))
 }
 
 /// The calendar of the city at `address`: the DID its domain confirms (map.md § HTTPS
@@ -676,6 +926,10 @@ async fn sign(
     Ok((papers.map_err(End::Fatal)?, named))
 }
 
+pub(crate) async fn deliver_records(http: &Client, origin: &str, held: &Held) -> Result<(), End> {
+    deliver(http, origin, held).await
+}
+
 /// Gives the records to the host at `origin`, with their bodies, a batch at a time (record.md
 /// § Delivering), and says what the host made of them.
 async fn deliver(http: &Client, origin: &str, held: &Held) -> Result<(), End> {
@@ -734,7 +988,7 @@ fn audio(end: End) -> End {
 }
 
 /// A part's loudness, one `'0'..='9'` a second of audio, as pol's archive draws its bars.
-struct Levels {
+pub(crate) struct Levels {
     t0: u32,
     lv: String,
     sec_idx: u32,
@@ -743,12 +997,12 @@ struct Levels {
 }
 
 impl Levels {
-    fn new(t0: u32) -> Self {
+    pub(crate) fn new(t0: u32) -> Self {
         Self { t0, lv: String::new(), sec_idx: 0, sec_peak: 0, has_sec: false }
     }
 
     /// A block at `t_ms` whose loudest sample is `peak` on the 16-bit scale.
-    fn push(&mut self, t_ms: u32, peak: i32) {
+    pub(crate) fn push(&mut self, t_ms: u32, peak: i32) {
         let idx = t_ms.saturating_sub(self.t0) / LV_WINDOW_MS;
         if self.has_sec && idx != self.sec_idx {
             self.lv.push(level_char(self.sec_peak));
@@ -765,7 +1019,7 @@ impl Levels {
         }
     }
 
-    fn finish(mut self) -> String {
+    pub(crate) fn finish(mut self) -> String {
         if self.has_sec {
             self.lv.push(level_char(self.sec_peak));
         }

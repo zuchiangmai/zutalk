@@ -7,9 +7,10 @@ import type { LocalShelf } from "./LocalShelf";
 import type { Quota } from "./Quota";
 import type { Setup } from "./Setup";
 import type { UpdateStatus } from "./UpdateStatus";
+import type { VenueStatus } from "./VenueStatus";
 
 /**
  * Bounded app state sent whole whenever it changes (`PLAN.md` §2.4, `P2.md` §3.6.1).
  * Anything that grows with recordings or history is fetched through [`Query`], never held here.
  */
-export type State = { version: string, me: string | null, auth: AuthFlow, handle: string | null, rotation_unsaved: boolean, update: string | null, update_status: UpdateStatus, keys: Array<[string, From]>, left: number | null, quota: Quota | null, setup: Setup, devices: Array<Device>, languages: Array<string>, exporters: Array<string>, host: HostState, unmoved: Array<[string, string]>, local_shelf: LocalShelf, captions: boolean, };
+export type State = { version: string, me: string | null, auth: AuthFlow, handle: string | null, rotation_unsaved: boolean, update: string | null, update_status: UpdateStatus, keys: Array<[string, From]>, left: number | null, quota: Quota | null, setup: Setup, devices: Array<Device>, languages: Array<string>, exporters: Array<string>, host: HostState, unmoved: Array<[string, string]>, local_shelf: LocalShelf, captions: boolean, venue: VenueStatus, };

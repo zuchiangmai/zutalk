@@ -12,7 +12,8 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
 use zutalk_core::app::hub::Core;
 use zutalk_core::app::proto::{
-    CAPTION_MIN_HEIGHT_PX, CAPTION_MIN_WIDTH_PX, CaptionScene, Command, Session, State, WindowRect,
+    CAPTION_MIN_HEIGHT_PX, CAPTION_MIN_WIDTH_PX, CaptionScene, Command, Session, State, VenuePhase,
+    WindowRect,
 };
 use zutalk_core::rt::signal::Reading;
 use zutalk_core::rt::supervise::Tree;
@@ -1404,13 +1405,137 @@ pub fn apply_captions(app: &AppHandle, ops: &[CaptionWindowOp]) -> CaptionWindow
     }
 }
 
-/// Prevents the display from sleeping while the standalone captions window is open (matching 0.8's
-/// `SubtitleDisplaySleepActivity`). Owned by a single supervised shell task: zero locks, and on
-/// macOS `caffeinate -d -w <pid>` automatically terminates if the app ever crashes.
+/// Orthogonal OS power-prevention requirements derived purely from `State` and active recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerPolicy {
+    pub system_awake: bool,
+    pub display_awake: bool,
+}
+
+impl PowerPolicy {
+    /// Computes system-awake (`recording || venue_active_not_paused`) and display-awake
+    /// (`state.captions || venue_stage_view`) flags.
+    pub const fn from_state(state: &State, recording: bool) -> Self {
+        let venue_active_not_paused = state.setup.venue.enabled
+            && matches!(state.venue.phase, VenuePhase::Armed | VenuePhase::Capturing);
+        let venue_stage_view = state.setup.venue.enabled && state.setup.venue.stage_view;
+        Self {
+            system_awake: recording || venue_active_not_paused,
+            display_awake: state.captions || venue_stage_view,
+        }
+    }
+}
+
+/// macOS `/usr/bin/caffeinate` argument vector for `policy`, or `None` when idle.
+pub fn caffeinate_args(policy: PowerPolicy, pid: &str) -> Option<Vec<String>> {
+    match (policy.system_awake, policy.display_awake) {
+        (false, false) => None,
+        (true, false) => Some(vec!["-i".into(), "-m".into(), "-s".into(), "-w".into(), pid.into()]),
+        (false, true) => Some(vec!["-d".into(), "-w".into(), pid.into()]),
+        (true, true) => {
+            Some(vec!["-d".into(), "-i".into(), "-m".into(), "-s".into(), "-w".into(), pid.into()])
+        }
+    }
+}
+
+/// Win32 `ES_CONTINUOUS` flag for `SetThreadExecutionState`.
+pub const WIN_ES_CONTINUOUS: u32 = 0x8000_0000;
+/// Win32 `ES_SYSTEM_REQUIRED` flag preventing idle system sleep.
+pub const WIN_ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+/// Win32 `ES_DISPLAY_REQUIRED` flag preventing display sleep.
+pub const WIN_ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+/// Win32 `SetThreadExecutionState` bitmask for `policy`.
+pub const fn windows_execution_flags(policy: PowerPolicy) -> u32 {
+    let mut flags = WIN_ES_CONTINUOUS;
+    if policy.system_awake {
+        flags |= WIN_ES_SYSTEM_REQUIRED;
+    }
+    if policy.display_awake {
+        flags |= WIN_ES_DISPLAY_REQUIRED;
+    }
+    flags
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+/// Applies Win32 `EXECUTION_STATE` bitmask on the calling worker thread (`SetThreadExecutionState`
+/// accepts a plain `u32` flag value with no pointers).
+#[cfg(target_os = "windows")]
+fn apply_windows_execution_state(flags: u32) {
+    let _ = unsafe { SetThreadExecutionState(flags) }; // dropped: Win32 returns previous execution flags
+}
+
+/// Dual-tier system and display sleep guard owned by a single supervised shell task: zero locks,
+/// and on macOS `caffeinate -w <pid>` automatically exits if the process ever crashes.
 #[derive(Default)]
-pub struct DisplaySleep {
+pub struct PowerGuard {
+    applied: PowerPolicy,
     #[cfg(target_os = "macos")]
     child: Option<std::process::Child>,
+}
+
+impl PowerGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub const fn applied(&self) -> PowerPolicy {
+        self.applied
+    }
+
+    pub fn set_policy(&mut self, policy: PowerPolicy) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::{Command as ProcessCommand, Stdio};
+            let child_alive =
+                self.child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none());
+            if policy == self.applied && (policy == PowerPolicy::default() || child_alive) {
+                return;
+            }
+            if let Some(mut prev) = self.child.take() {
+                let _ = prev.kill(); // dropped: child may already have exited
+                let _ = prev.wait(); // dropped: best-effort reap before applying next power policy
+            }
+            let pid = std::process::id().to_string();
+            if let Some(args) = caffeinate_args(policy, &pid) {
+                self.child = ProcessCommand::new("/usr/bin/caffeinate")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok(); // dropped: caffeinate is best-effort sleep guard on macOS
+            }
+            self.applied = policy;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if policy != self.applied {
+                apply_windows_execution_state(windows_execution_flags(policy));
+                self.applied = policy;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            self.applied = policy;
+        }
+    }
+}
+
+impl Drop for PowerGuard {
+    fn drop(&mut self) {
+        self.set_policy(PowerPolicy::default());
+    }
+}
+
+/// Prevents the display from sleeping while the standalone captions window is open.
+#[derive(Default)]
+pub struct DisplaySleep {
+    guard: PowerGuard,
 }
 
 impl DisplaySleep {
@@ -1418,35 +1543,66 @@ impl DisplaySleep {
         Self::default()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn set_active(&mut self, active: bool) {
-        use std::process::{Command as ProcessCommand, Stdio};
-        if active {
-            if self.child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none()) {
-                return;
-            }
-            let pid = std::process::id().to_string();
-            self.child = ProcessCommand::new("/usr/bin/caffeinate")
-                .args(["-d", "-w", &pid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok(); // dropped: caffeinate is best-effort display-sleep guard on macOS
-        } else if let Some(mut child) = self.child.take() {
-            let _ = child.kill(); // dropped: child may already have exited
-            let _ = child.wait(); // dropped: best-effort reap on hide
-        }
+        self.guard.set_policy(PowerPolicy { system_awake: false, display_awake: active });
     }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn set_active(&mut self, _active: bool) {}
 }
 
-impl Drop for DisplaySleep {
-    fn drop(&mut self) {
-        self.set_active(false);
+/// Watches `state` and `session` and applies orthogonal system-awake and display-awake policies
+/// through `apply` whenever the computed [`PowerPolicy`] changes.
+pub async fn run_power_guard_with<F>(
+    mut state: Reading<State>,
+    mut session: Reading<Option<Session>>,
+    mut apply: F,
+) where
+    F: AsyncFnMut(PowerPolicy),
+{
+    let mut current = PowerPolicy::default();
+    let initial = PowerPolicy::from_state(&state.now().1, session.now().1.is_some());
+    if initial != current {
+        current = initial;
+        apply(current).await;
     }
+    loop {
+        tokio::select! {
+            res = state.next() => {
+                if res.is_none() {
+                    break;
+                }
+            }
+            res = session.next() => {
+                if res.is_none() {
+                    break;
+                }
+            }
+        }
+        let want = PowerPolicy::from_state(&state.now().1, session.now().1.is_some());
+        if want != current {
+            current = want;
+            apply(current).await;
+        }
+    }
+    if current != PowerPolicy::default() {
+        apply(PowerPolicy::default()).await;
+    }
+}
+
+/// Watches `state` and `session` and updates the OS [`PowerGuard`] on `tree`'s blocking pool.
+pub async fn run_power_guard(tree: Tree, state: Reading<State>, session: Reading<Option<Session>>) {
+    let mut guard = Some(PowerGuard::new());
+    run_power_guard_with(state, session, async move |policy| {
+        if let Some(mut g) = guard.take()
+            && let Ok(returned) = tree
+                .blocking("shell.sleep", move || {
+                    g.set_policy(policy);
+                    g
+                })
+                .await
+        {
+            guard = Some(returned);
+        }
+    })
+    .await;
 }
 
 /// Watches `state.captions` and toggles display-sleep prevention on the blocking pool without

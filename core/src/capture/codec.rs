@@ -66,7 +66,7 @@ pub static FORMATS: &[Format] = &[
         bits: 16,
         bitrate_bps: 32_000,
         voice: true,
-        files_as_kept: false,
+        files_as_kept: true,
     },
     Format {
         id: "podcast",

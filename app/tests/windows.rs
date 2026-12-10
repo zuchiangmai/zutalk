@@ -9,14 +9,16 @@ use zutalk::windows::{
     CAPTION_GEO_DEBOUNCE_MS, CAPTION_GEO_SUPPRESS_MS, CAPTION_MIN_SCREEN_OVERLAP_PX, CaptionGeo,
     CaptionWindowOp, CaptionWindowSpec, CaptionWindowTracker, DEFAULT_SELF_VIEW_HEIGHT_PT,
     DEFAULT_SELF_VIEW_WIDTH_PT, DisplayInfo, DisplaySleep, FORCE_HIDE_OPS, GeometrySample,
-    MacCaptionPolicy, MacCollectionMode, MacWindowLevel, ScreenPoints, await_clean_exit_with,
-    clamp_rect_to_screens, default_scene_frame_cocoa, macos_caption_policy, ops_place_window,
-    physical_rect_to_cocoa_points, resolve_cocoa_frame, resolve_cocoa_position, run_display_sleep,
-    run_geometry_saver, run_geometry_saver_guarded,
+    MacCaptionPolicy, MacCollectionMode, MacWindowLevel, PowerPolicy, ScreenPoints,
+    WIN_ES_CONTINUOUS, WIN_ES_DISPLAY_REQUIRED, WIN_ES_SYSTEM_REQUIRED, await_clean_exit_with,
+    caffeinate_args, clamp_rect_to_screens, default_scene_frame_cocoa, macos_caption_policy,
+    ops_place_window, physical_rect_to_cocoa_points, resolve_cocoa_frame, resolve_cocoa_position,
+    run_display_sleep, run_geometry_saver, run_geometry_saver_guarded, run_power_guard_with,
+    windows_execution_flags,
 };
 use zutalk_core::app::proto::{
     CAPTION_MAX_EXTENT_PX, CAPTION_MIN_HEIGHT_PX, CAPTION_MIN_WIDTH_PX, CaptionPrefs, CaptionScene,
-    Command, Session, State, Status, WindowRect,
+    Command, Session, State, Status, VenuePhase, WindowRect,
 };
 use zutalk_core::rt::signal::Register;
 use zutalk_core::rt::stats::Stats;
@@ -887,4 +889,100 @@ async fn await_clean_exit_waits_for_session_clear_and_bounds_on_timeout() {
     let started = tokio::time::Instant::now();
     await_clean_exit_with(|| true, |_| async {}, &mut stuck_reading, 2_000).await;
     assert_eq!(started.elapsed(), Duration::from_millis(2_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dual_power_guard_separates_system_awake_and_display_awake_conditions() {
+    let _unused_legacy = (DisplaySleep::new, run_display_sleep, Tree::root, Stats::new);
+    let idle = PowerPolicy::default();
+    assert_eq!(caffeinate_args(idle, "4242"), None);
+    assert_eq!(windows_execution_flags(idle), WIN_ES_CONTINUOUS);
+
+    let sys_only = PowerPolicy { system_awake: true, display_awake: false };
+    assert_eq!(
+        caffeinate_args(sys_only, "4242"),
+        Some(vec!["-i".into(), "-m".into(), "-s".into(), "-w".into(), "4242".into()])
+    );
+    assert_eq!(windows_execution_flags(sys_only), WIN_ES_CONTINUOUS | WIN_ES_SYSTEM_REQUIRED);
+
+    let disp_only = PowerPolicy { system_awake: false, display_awake: true };
+    assert_eq!(
+        caffeinate_args(disp_only, "4242"),
+        Some(vec!["-d".into(), "-w".into(), "4242".into()])
+    );
+    assert_eq!(windows_execution_flags(disp_only), WIN_ES_CONTINUOUS | WIN_ES_DISPLAY_REQUIRED);
+
+    let both = PowerPolicy { system_awake: true, display_awake: true };
+    assert_eq!(
+        caffeinate_args(both, "4242"),
+        Some(vec!["-d".into(), "-i".into(), "-m".into(), "-s".into(), "-w".into(), "4242".into(),])
+    );
+    assert_eq!(
+        windows_execution_flags(both),
+        WIN_ES_CONTINUOUS | WIN_ES_SYSTEM_REQUIRED | WIN_ES_DISPLAY_REQUIRED
+    );
+
+    let state_reg = Register::new(State::default());
+    let session_reg = Register::new(None);
+    let log: Arc<Mutex<Vec<PowerPolicy>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_cb = log.clone();
+
+    let runner =
+        tokio::spawn(run_power_guard_with(state_reg.read(), session_reg.read(), move |policy| {
+            let log_inner = log_cb.clone();
+            async move {
+                log_inner.lock().unwrap().push(policy);
+            }
+        }));
+    tokio::task::yield_now().await;
+    assert!(log.lock().unwrap().is_empty());
+
+    state_reg.change(|cur| {
+        let mut next = cur.clone();
+        next.setup.venue.enabled = true;
+        next.venue.phase = VenuePhase::Armed;
+        Some(next)
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(*log.lock().unwrap(), vec![sys_only]);
+
+    state_reg.change(|cur| {
+        let mut next = cur.clone();
+        next.setup.venue.stage_view = true;
+        Some(next)
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(*log.lock().unwrap(), vec![sys_only, both]);
+
+    state_reg.change(|cur| {
+        let mut next = cur.clone();
+        next.venue.phase = VenuePhase::Paused;
+        Some(next)
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(*log.lock().unwrap(), vec![sys_only, both, disp_only]);
+
+    state_reg.change(|cur| {
+        let mut next = cur.clone();
+        next.setup.venue.stage_view = false;
+        Some(next)
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(*log.lock().unwrap(), vec![sys_only, both, disp_only, idle]);
+
+    session_reg.set(Some(Session {
+        id: "rec-power".into(),
+        started: 1,
+        status: Status::Recording,
+        outbound: false,
+        viewers: 0,
+        event_title: None,
+    }));
+    tokio::task::yield_now().await;
+    assert_eq!(*log.lock().unwrap(), vec![sys_only, both, disp_only, idle, sys_only]);
+
+    drop(state_reg);
+    drop(session_reg);
+    runner.await.unwrap();
+    assert_eq!(*log.lock().unwrap(), vec![sys_only, both, disp_only, idle, sys_only, idle]);
 }
