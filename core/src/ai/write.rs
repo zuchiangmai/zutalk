@@ -16,8 +16,8 @@ use crate::knowledge::topic::{
 use crate::live::lane::{SILENCE_RMS_MAX, block_rms};
 use crate::live::lang::{self, Script, profile};
 use crate::live::lines::{Assembler, Boundary, Line, Token, clean_tokens};
-use crate::record::shelf::{self, About, LINE, RECORDING, Said, Shelf};
-use crate::record::takes::RefineFailure;
+use crate::record::shelf::{self, About, RECORDING, Said, Shelf};
+use crate::record::takes::{self, RefineFailure};
 use crate::rt::queue::{self, Full};
 use crate::rt::supervise::{End, Tree};
 use icu_segmenter::WordSegmenter;
@@ -2013,10 +2013,7 @@ where
             journal.take = journal.take.max(about.about.take) + 1;
             journal.save(dir)?;
             let (take, preview) = (journal.take, shelf::preview(&said));
-            let key = |n: usize| format!("{}.{take}.{n:05}", plan.id);
-            let keyed: Vec<_> =
-                said.into_iter().enumerate().map(|(n, s)| (key(n), Some(s))).collect();
-            shelf.put(&plan.id, LINE, &keyed, now()).map_err(shelved)?;
+            takes::replace(shelf, &plan.id, take, said, now()).map_err(shelved)?;
             commit(CommitTake { take, length_ms, preview, at: now() }).await?;
             cleanup_files(dir);
             Ok(())

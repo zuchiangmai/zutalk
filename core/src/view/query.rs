@@ -703,7 +703,7 @@ fn execute_blocking(
             let Some(rec) = shelf.about(&id).map_err(|_| "shelf")? else {
                 return Ok((QueryValue::Recording(None), 0));
             };
-            let takes_list = if src.active_recording.as_deref() == Some(id.as_str()) {
+            let mut takes_list = if src.active_recording.as_deref() == Some(id.as_str()) {
                 let c0 = read_live_draft_chunk(shelf, &src.live_draft, &id, 0)?;
                 if c0.total_lines > 0 {
                     vec![takes::TakeInfo {
@@ -721,6 +721,7 @@ fn execute_blocking(
             } else {
                 takes::list(shelf, &id, rec.about.take).map_err(|_| "shelf")?
             };
+            takes_list.retain(|t| t.is_current);
             let filed = shelf
                 .kept::<Filing>(FILING)
                 .map_err(|_| "shelf")?

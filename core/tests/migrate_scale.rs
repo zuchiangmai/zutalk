@@ -643,7 +643,8 @@ async fn scale_175_recordings_migration_with_adoption_topics_queries_idempotency
             panic!("expected RecordingView");
         };
         let rec: RecordingView = *rec;
-        assert_eq!(rec.takes.len(), 2, "2-take recording exposes take 0 and take 1");
+        assert_eq!(rec.takes.len(), 1, "RecordingView exposes only the latest current take");
+        assert_eq!(rec.takes[0].take, 1);
         assert!(rec.row.audio, "f32 migrated recording has audio");
         assert_eq!(rec.speakers.get("1").map(String::as_str), Some("SPEAKER_ORACLE_CANARY_P7_A"));
         assert!(rec.note.contains(NOTE_CANARY));

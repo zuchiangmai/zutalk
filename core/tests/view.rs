@@ -687,7 +687,8 @@ async fn view_engine_executes_all_queries_and_cancels_superseded_search() {
     match r.value {
         QueryValue::Recording(Some(view)) => {
             assert_eq!(view.row.title, "Quarterly Budget");
-            assert_eq!(view.takes.len(), 2);
+            assert_eq!(view.takes.len(), 1);
+            assert_eq!(view.takes[0].take, 1);
             assert_eq!(view.notes.len(), 1);
             assert_eq!(view.filed, Some(filing));
             assert_eq!(view.refine, RefineStatus::Refined { take: 1 });

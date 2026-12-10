@@ -274,3 +274,29 @@ pub fn draft_coverage(shelf: &Shelf, id: &str) -> (bool, bool) {
         Err(_) => (false, false),
     }
 }
+
+/// Replaces all live lines of recording `id` with `said` under `take`, tombstoning every earlier
+/// or superseded take line in `<id>/lines.jsonl` and compacting obsolete bodies so only the single
+/// latest version remains.
+pub fn replace(shelf: &Shelf, id: &str, take: u32, said: Vec<Said>, now: i64) -> Result<(), Error> {
+    let prior = read_all(shelf, id, take)?;
+    let new_len = said.len();
+    let old_count: usize = prior.by_take.values().map(Vec::len).sum();
+    let mut updates: Vec<(String, Option<Said>)> = Vec::with_capacity(old_count + new_len);
+    for (prior_take, rows) in prior.by_take {
+        for (old_key, _) in rows {
+            let superseded = prior_take != take
+                || parse_key(id, &old_key).is_none_or(|(_, seq)| (seq as usize) >= new_len);
+            if superseded {
+                updates.push((old_key, None));
+            }
+        }
+    }
+    for (n, s) in said.into_iter().enumerate() {
+        updates.push((format!("{id}.{take}.{n:05}"), Some(s)));
+    }
+    shelf.put(id, LINE, &updates, now)?;
+    let compacted = Pack::compact(shelf.pack_path(id, LINE));
+    let _ = compacted; // dropped: opportunistic body GC; headers and live bodies stay intact
+    Ok(())
+}

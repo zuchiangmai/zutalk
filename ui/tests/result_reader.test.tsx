@@ -885,6 +885,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     );
     fireEvent.click(screen.getByRole('button', { name: 'Refine again' }));
     expect(onRefine).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('group', { name: 'Version' })).toBeNull();
   });
 
   it('FileArchiveView offers Re-file from filed phase and flips to submitting on empty state reset', () => {

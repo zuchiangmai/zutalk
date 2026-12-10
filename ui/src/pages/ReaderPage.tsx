@@ -161,7 +161,7 @@ export function ReaderView({
 }: ReaderViewProps) {
   const { row } = recording;
   const [tab, setTab] = useState<'transcript' | 'notes'>(initialTab);
-  const [selectedTake, setSelectedTake] = useState<number>(initialTake ?? recording.take);
+  const activeTake = initialTake ?? recording.take;
   const [titleDraft, setTitleDraft] = useState(row.title);
   const [openMenu, setOpenMenu] = useState<'more' | 'title' | 'export' | null>(null);
   const [fontPx, setFontPx] = useState<number>(() => readStoredReaderFontPx());
@@ -224,10 +224,6 @@ export function ReaderView({
   }, [openMenu]);
 
   useEffect(() => {
-    setSelectedTake(initialTake ?? recording.take);
-  }, [row.id, initialTake, recording.take]);
-
-  useEffect(() => {
     setActiveLangs(recording.shown);
   }, [row.id, recording.shown]);
 
@@ -256,20 +252,6 @@ export function ReaderView({
 
   const stepIdx = refineView.stepCode ? refineStepIndex(refineView.stepCode) : -1;
   const langsLabel = row.spoken.map((l) => langName(l, l)).join(' · ');
-
-  const takeOptions = useMemo<SegOption<string>[]>(() => {
-    const sorted = [...recording.takes].sort((a, b) => b.take - a.take);
-    return sorted.map((tk) => ({
-      value: String(tk.take),
-      label: tk.is_live
-        ? t('reader.version.live')
-        : sorted.length <= 2
-          ? t('reader.version.refined')
-          : t('reader.version.take', tk.take),
-    }));
-  }, [recording.takes]);
-
-  const hasMultipleTakes = recording.takes.length > 1;
 
   const tabOptions: SegOption<'transcript' | 'notes'>[] = [
     { value: 'transcript', label: t('reader.tab.transcript') },
@@ -337,7 +319,7 @@ export function ReaderView({
       if (targetAtMs !== null && lines.length > 0) {
         const idx = findLineIndexForTime(lines, targetAtMs);
         const totalTakeLines =
-          recording.takes.find((tk) => tk.take === selectedTake)?.lines ?? lines.length;
+          recording.takes.find((tk) => tk.take === activeTake)?.lines ?? lines.length;
         if (
           idx !== null &&
           (Math.abs(lines[idx][1].t0 - targetAtMs) <= TAG_JUMP_TOLERANCE_MS ||
@@ -348,7 +330,7 @@ export function ReaderView({
         }
       }
     },
-    [onLoadedLinesChange, recording.takes, selectedTake],
+    [onLoadedLinesChange, recording.takes, activeTake],
   );
 
   const handleTagClick = (tag: ContentTag) => {
@@ -365,7 +347,7 @@ export function ReaderView({
     const idx = findLineIndexForTime(loaded, tag.at_ms);
     if (idx !== null) {
       const [lineKey, said] = loaded[idx];
-      const totalTakeLines = recording.takes.find((tk) => tk.take === selectedTake)?.lines ?? loaded.length;
+      const totalTakeLines = recording.takes.find((tk) => tk.take === activeTake)?.lines ?? loaded.length;
       if (
         loaded.length < totalTakeLines &&
         row.length_ms > 0 &&
@@ -380,7 +362,7 @@ export function ReaderView({
         pendingTagAtMsRef.current = null;
       }
     } else if (row.length_ms > 0) {
-      const totalTakeLines = recording.takes.find((tk) => tk.take === selectedTake)?.lines ?? 0;
+      const totalTakeLines = recording.takes.find((tk) => tk.take === activeTake)?.lines ?? 0;
       if (totalTakeLines > 0) {
         const est = Math.min(totalTakeLines - 1, Math.max(0, Math.floor((tag.at_ms / row.length_ms) * totalTakeLines)));
         setScrollToIndex(est);
@@ -393,6 +375,20 @@ export function ReaderView({
     setTab('transcript');
     setActiveTag(null);
     pendingTagAtMsRef.current = null;
+    const loaded = loadedLinesRef.current;
+    const exact = note.anchor ? loaded.find(([k]) => k === note.anchor) : undefined;
+    if (exact) {
+      setFocusLineKey(exact[0]);
+      setScrollToIndex(parseLineIndex(exact[0]));
+      return;
+    }
+    const byTime = findLineIndexForTime(loaded, note.at_ms);
+    if (byTime !== null) {
+      const [fallbackKey] = loaded[byTime];
+      setFocusLineKey(fallbackKey);
+      setScrollToIndex(parseLineIndex(fallbackKey) ?? byTime);
+      return;
+    }
     setFocusLineKey(note.anchor);
     setScrollToIndex(parseLineIndex(note.anchor));
   };
@@ -639,7 +635,7 @@ export function ReaderView({
       {tab === 'transcript' ? (
         <>
           <div className="acts">
-            <Button onClick={() => onCopy(activeLangs, selectedTake)}>
+            <Button onClick={() => onCopy(activeLangs, activeTake)}>
               <Icon name="copy" size="s" />
               {t('act.copy')}
             </Button>
@@ -659,17 +655,6 @@ export function ReaderView({
                 </Pill>
               );
             })}
-
-            {hasMultipleTakes && (
-              <Seg
-                options={takeOptions}
-                value={String(selectedTake)}
-                ariaLabel={t('reader.version')}
-                onChange={(val) => {
-                  setSelectedTake(Number(val));
-                }}
-              />
-            )}
 
             <span className="spacer" />
 
@@ -729,7 +714,7 @@ export function ReaderView({
 
           <TranscriptList
             id={row.id}
-            take={selectedTake}
+            take={activeTake}
             speakers={recording.speakers}
             notes={recording.notes}
             activeLangs={activeLangs}
@@ -750,9 +735,13 @@ export function ReaderView({
           ) : (
             sortedNotes.map((note) => {
               const isEditing = editingNoteKey === note.key;
-              const anchorLine = note.anchor
-                ? loadedLinesRef.current.find(([k]) => k === note.anchor)?.[1]
+              const loaded = loadedLinesRef.current;
+              const exactAnchor = note.anchor
+                ? loaded.find(([k]) => k === note.anchor)?.[1]
                 : undefined;
+              const fallbackIdx =
+                !exactAnchor && loaded.length > 0 ? findLineIndexForTime(loaded, note.at_ms) : null;
+              const anchorLine = exactAnchor ?? (fallbackIdx !== null ? loaded[fallbackIdx][1] : undefined);
               const displayQuote = note.quote || (!note.text ? anchorLine?.text : undefined);
               const multiCount = note.anchors && note.anchors.length > 1 ? note.anchors.length : 0;
               return (

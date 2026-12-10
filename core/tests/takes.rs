@@ -379,6 +379,15 @@ async fn manual_refine_triggers_on_draft_retries_after_failure_and_re_refines() 
 
     assert!(!tape_dir.join(Journal::FILE).exists(), "write.json cleared on success");
     assert_eq!(s.about(ID).expect("about").expect("exists").about.take, 1);
+    assert_eq!(
+        takes::list(&s, ID, 1)
+            .expect("list after take 1")
+            .iter()
+            .map(|t| t.take)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(takes::read(&s, ID, 0).expect("draft purged after take 1").is_empty());
     assert!(
         app2.seen
             .of("refine.state")
@@ -388,17 +397,16 @@ async fn manual_refine_triggers_on_draft_retries_after_failure_and_re_refines() 
         app2.seen.of("refine.state")
     );
 
-    // Manual re-refine on already-refined take 1 produces take 2; takes 0, 1, 2 all readable.
     app2.send(Command::Refine { id: ID.into() });
     app2.wait_recording(ID, |r| r.is_some_and(|v| v.take == 2)).await;
     app2.wait_progress(|p| p.refine.is_none()).await;
     assert_eq!(s.about(ID).expect("about").expect("exists").about.take, 2);
 
     let takes_list = takes::list(&s, ID, 2).expect("list takes");
-    assert_eq!(takes_list.iter().map(|t| t.take).collect::<Vec<_>>(), vec![0, 1, 2]);
-    assert_eq!(takes::read(&s, ID, 0).expect("take 0").len(), 1);
-    assert_eq!(takes::read(&s, ID, 1).expect("take 1").len(), 1);
-    assert_eq!(takes::read(&s, ID, 2).expect("take 2").len(), 1);
+    assert_eq!(takes_list.iter().map(|t| t.take).collect::<Vec<_>>(), vec![2]);
+    assert!(takes::read(&s, ID, 0).expect("take 0 purged").is_empty());
+    assert!(takes::read(&s, ID, 1).expect("take 1 purged").is_empty());
+    assert_eq!(takes::read(&s, ID, 2).expect("take 2 kept").len(), 1);
 
     // Clean up helper import warning if unused.
     let _ = (config, signed_in);
