@@ -1337,7 +1337,14 @@ async fn with_their_own_key_captions_come_without_signing_in() {
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
 
-    // Whole transcript runs with the own key and turns the draft into a written record.
+    app.wait_library(|rows| {
+        rows.iter().any(|r| r.id == id && r.draft && r.audio && r.length_ms > 0)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(asked.lock().expect("one at a time").is_empty());
+
+    app.send(Command::Refine { id: id.clone() });
     app.wait_library(|rows| rows.iter().any(|r| r.id == id && !r.draft)).await;
     app.wait_progress(|p| p.refine.is_none()).await;
     let state = app.until(|_| true).await;
@@ -1376,8 +1383,7 @@ async fn with_their_own_key_captions_come_without_signing_in() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn drafts_without_a_key_wait_quietly_and_are_written_once_there_is_one() {
-    use zutalk_core::live::lines::Line;
-    use zutalk_core::record::shelf::{About, LINE, RECORDING, Said};
+    use zutalk_core::record::shelf::{About, RECORDING};
 
     let _store = STORE.lock().await;
     hub::nobody();
@@ -1388,10 +1394,6 @@ async fn drafts_without_a_key_wait_quietly_and_are_written_once_there_is_one() {
     let now = wall_ms() as i64;
     let shelf = hub::local_shelf(data);
     for id in ["draft1", "draft2"] {
-        let line =
-            Line { language: "en".into(), text: format!("Said in {id}."), ..Line::default() };
-        let said = Said { line, via: [("text".to_string(), "stt-rt-v6".to_string())].into() };
-        shelf.put(id, LINE, &[(format!("{id}.0.00000"), Some(said))], now).expect("draft line");
         let about =
             About { started: now, length_ms: 1_000, spoken: vec!["en".into()], ..About::default() };
         shelf.put(id, RECORDING, &[(id.to_string(), Some(about))], now).expect("draft record");

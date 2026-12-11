@@ -109,15 +109,18 @@ fn a_draft_is_owed_its_transcript_waits_for_a_key_or_is_owed_nothing() {
 }
 
 #[test]
-fn owed_for_skips_auto_refine_only_for_complete_draft_on_zu_svc_city() {
+fn owed_for_transcribes_automatically_only_when_no_live_draft_lines_exist() {
     use zutalk_core::app::proto::From::{Granted, Nowhere, Own};
 
-    assert_eq!(owed_for(true, true, false, Nowhere, true, true, false), Owed::Waits("keys.none"));
+    assert_eq!(owed_for(true, true, false, Nowhere, true, true, false), Owed::No);
+    assert_eq!(owed_for(true, true, false, Nowhere, true, false, false), Owed::Waits("keys.none"));
     assert_eq!(owed_for(true, true, false, Granted, true, true, false), Owed::No);
+    assert_eq!(owed_for(true, true, false, Granted, true, true, true), Owed::No);
+    assert_eq!(owed_for(true, true, false, Granted, false, true, true), Owed::No);
+    assert_eq!(owed_for(true, true, false, Own, true, true, false), Owed::No);
+    assert_eq!(owed_for(true, true, false, Own, false, true, true), Owed::No);
     assert_eq!(owed_for(true, true, false, Granted, true, false, false), Owed::Yes);
-    assert_eq!(owed_for(true, true, false, Granted, true, true, true), Owed::Yes);
-    assert_eq!(owed_for(true, true, false, Granted, false, true, false), Owed::Yes);
-    assert_eq!(owed_for(true, true, false, Own, true, true, false), Owed::Yes);
+    assert_eq!(owed_for(true, true, false, Own, false, false, false), Owed::Yes);
     assert_eq!(owed_for(false, true, false, Granted, true, false, false), Owed::No);
     assert_eq!(owed_for(true, false, false, Granted, true, false, false), Owed::No);
     assert_eq!(owed_for(true, true, true, Granted, true, false, false), Owed::No);

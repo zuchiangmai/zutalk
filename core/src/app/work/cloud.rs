@@ -27,7 +27,7 @@ use crate::record::takes::{self, RefineEvent, RefineFailure, RefineStatus, refin
 use crate::rt::queue::Tx;
 use crate::rt::signal::{Reading, Register};
 use crate::rt::stats::Counter;
-use crate::rt::supervise::{End, Tree, again, again_until};
+use crate::rt::supervise::{End, Tree, again, again_wait_ms};
 use crate::view::query::ViewEngine;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -40,6 +40,10 @@ use zeroize::Zeroizing;
 use zutalk_log::{Id, info, warn};
 
 const WHOLE: &str = "stt-async-v6";
+/// Short quiet retry wait in ms when a refine attempt already checkpointed new progress on disk.
+const PROGRESS_RETRY_MS: u64 = 15_000;
+/// Margin in ms added past host cooldown expiry so an immediate retry is not locally throttled.
+const PROGRESS_RETRY_MARGIN_MS: u64 = 250;
 
 /// Computes the target concurrent `refine_bg` slot limit from the active Soniox key source and
 /// cached server quota (`maxAsyncPerUser`, clamped to `1..=REFINE_MAX_JOBS`).
@@ -76,6 +80,7 @@ struct RefineGateState {
 pub(super) struct RefineGate {
     state: Mutex<RefineGateState>,
     notify: Notify,
+    settled: Notify,
 }
 
 impl RefineGate {
@@ -88,7 +93,16 @@ impl RefineGate {
                 queue: VecDeque::new(),
             }),
             notify: Notify::new(),
+            settled: Notify::new(),
         })
+    }
+
+    pub(super) fn notify_settled(&self) {
+        self.settled.notify_waiters();
+    }
+
+    pub(super) async fn wait_settled(&self) {
+        self.settled.notified().await;
     }
 
     pub(super) fn set_limit(self: &Arc<Self>, next: usize) {
@@ -1028,6 +1042,7 @@ impl WriteCtx {
                 _ => self.keys.live_sent_seconds(),
             };
             self.keys.settle_live(used_s).await;
+            self.refine_bg.notify_settled();
         }
         if recovered == Ok(0) {
             let tape_dir = self.tape();
@@ -1149,6 +1164,7 @@ impl WriteCtx {
         if self.cancel.is_cancelled() {
             let used_s = self.keys.live_sent_seconds();
             self.keys.settle_live(used_s).await;
+            self.refine_bg.notify_settled();
             self.clear_cancel_slot();
             let sent = self
                 .results
@@ -1237,187 +1253,226 @@ impl WriteCtx {
         }
         sync_refine_limit(&self.refine_bg, &self.keys);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let initial_slot: Mutex<Option<(RefinePermit, tokio::time::Instant)>> =
-            Mutex::new(Some((initial_permit, queued_at)));
-        let initial_ref = &initial_slot;
-        let slot: Mutex<Option<RefinePermit>> = Mutex::new(None);
-        let slot_ref = &slot;
+        let mut initial_slot = Some((initial_permit, queued_at));
         let state: Mutex<RefineStatus> = Mutex::new(self.from_state.clone());
         let state_ref = &state;
         let entered = AtomicBool::new(false);
         let entered_ref = &entered;
+        let last_progress: Mutex<(String, u32, u32)> = Mutex::new(("closing".into(), 0, 0));
+        let last_progress_ref = &last_progress;
         self.progress.queue(ProgressLane::Refine, &self.id);
-        let written = again_until(
-            &self.cancel,
-            || async {
-                let first = initial_ref.lock().unwrap_or_else(PoisonError::into_inner).take();
-                let (permit, waited_ms) = match first {
-                    Some((permit, at)) => (permit, at.elapsed().as_millis() as u64),
-                    None => {
-                        let wait_at = tokio::time::Instant::now();
-                        let Some(permit) = self.refine_bg.acquire_retry(&self.cancel).await else {
-                            return Err(End::Done);
-                        };
-                        (permit, wait_at.elapsed().as_millis() as u64)
+        let mut retry_n: u32 = 0;
+        let written = loop {
+            let (permit, waited_ms) = match initial_slot.take() {
+                Some((permit, at)) => (permit, at.elapsed().as_millis() as u64),
+                None => {
+                    let wait_at = tokio::time::Instant::now();
+                    let Some(permit) = self.refine_bg.acquire_retry(&self.cancel).await else {
+                        break Err(End::Done);
+                    };
+                    (permit, wait_at.elapsed().as_millis() as u64)
+                }
+            };
+            info!("job.start", kind = "write", job = seq, waited_ms = waited_ms);
+            let started = std::time::Instant::now();
+            let before_mark = write::checkpoint_watermark(&self.tape());
+            let outcome = async {
+                if self.cancel.is_cancelled() {
+                    return Err(End::Done);
+                }
+                let about = match self.shelf.about(&self.id) {
+                    Ok(Some(read))
+                        if (self.manual || read.about.take == 0) && tape::kept(&self.tape()) =>
+                    {
+                        read.about
                     }
+                    _ => return Ok(()),
                 };
-                info!("job.start", kind = "write", job = seq, waited_ms = waited_ms);
-                let started = std::time::Instant::now();
-                let outcome = async {
-                    if self.cancel.is_cancelled() {
-                        return Err(End::Done);
+                if !self.manual {
+                    let read_shelf = self.shelf.clone();
+                    let read_id = self.id.clone();
+                    let (has_draft_lines, _) = self
+                        .work_tree
+                        .blocking("takes.draft", move || {
+                            takes::draft_coverage(&read_shelf, &read_id)
+                        })
+                        .await
+                        .unwrap_or((false, false));
+                    if has_draft_lines {
+                        self.spawn_auto_titles();
+                        return Ok(());
                     }
-                    let about = match self.shelf.about(&self.id) {
-                        Ok(Some(read))
-                            if (self.manual || read.about.take == 0)
-                                && tape::kept(&self.tape()) =>
-                        {
-                            read.about
-                        }
-                        _ => return Ok(()),
-                    };
-                    if !self.manual && self.keys.from(Service::Soniox) == From::Granted {
-                        let read_shelf = self.shelf.clone();
-                        let read_id = self.id.clone();
-                        let (has_draft_lines, has_incomplete_draft) = self
-                            .work_tree
-                            .blocking("takes.draft", move || {
-                                takes::draft_coverage(&read_shelf, &read_id)
-                            })
-                            .await
-                            .unwrap_or((false, false));
-                        if has_draft_lines && !has_incomplete_draft {
-                            if self.keys.probe_backend_once().await.is_some() {
-                                sync_refine_limit(&self.refine_bg, &self.keys);
-                            }
-                            if self.keys.is_zu_svc() {
-                                self.spawn_auto_titles();
-                                return Ok(());
-                            }
-                        }
-                    }
-                    if self.cancel.is_cancelled() {
-                        return Err(End::Done);
-                    }
-                    if !entered_ref.swap(true, Ordering::AcqRel) {
-                        let mut cur = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
-                        let from = cur.code();
-                        let next = refine_step(&cur, RefineEvent::Start, now());
-                        info!(
-                            "refine.state",
-                            rec = Id(&self.id),
-                            from = from,
-                            to = next.code(),
-                            why = "",
-                            take = about.take
-                        );
-                        *cur = next;
-                        let init = writing(&self.id, "closing");
-                        self.progress.set(ProgressLane::Refine, init);
-                        self.views
-                            .set_active_refine(self.id.clone(), Some(("closing".into(), 0, 0)));
-                    }
-                    let all_topics = topic::list(&self.shelf).unwrap_or_default();
-                    let ctx = topic::assemble_context(&all_topics, &about.topics, &about.title);
+                }
+                if self.cancel.is_cancelled() {
+                    return Err(End::Done);
+                }
+                self.keys.flush_pending_settle().await;
+                if !self.live_active.load(Ordering::Relaxed) {
+                    self.keys.retire_idle_warm().await;
+                }
+                if !entered_ref.swap(true, Ordering::AcqRel) {
+                    let mut cur = state_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                    let from = cur.code();
+                    let next = refine_step(&cur, RefineEvent::Start, now());
                     info!(
-                        "topic.context",
+                        "refine.state",
                         rec = Id(&self.id),
-                        where = "refine",
-                        topics = ctx.topic_count,
-                        terms = ctx.terms.len(),
-                        pairs = ctx.translation_pairs.len(),
-                        text_chars = ctx.text.chars().count(),
+                        from = from,
+                        to = next.code(),
+                        why = "",
+                        take = about.take
                     );
-                    let key = keys::derive("tape", &self.id)?;
-                    let (soniox, openrouter) =
-                        (self.config.soniox.clone(), self.config.openrouter.clone());
-                    let terms: Vec<_> =
-                        ctx.terms.into_iter().map(|t| (t.said, t.written)).collect();
-                    let translation_pairs: Vec<_> =
-                        ctx.translation_pairs.into_iter().map(|p| (p.source, p.target)).collect();
-                    let plan = write::Plan {
-                        id: self.id.clone(),
-                        spoken: about.spoken,
-                        into: about.shown,
-                        terms,
-                        topic: about.title,
-                        general: ctx.general,
-                        background: ctx.text,
-                        translation_pairs,
-                        model: WHOLE.into(),
-                        soniox,
-                        openrouter,
-                        segment_max_ms: None,
-                    };
-                    let progress = |step: &str, done: usize, of: usize| {
-                        let (done, of) = (done as u32, of as u32);
-                        let w = Writing { done, of, ..writing(&self.id, step) };
-                        self.progress.set(ProgressLane::Refine, w.clone());
-                        self.views.set_active_refine(self.id.clone(), Some((w.step, done, of)));
-                    };
-                    let commit = |staged: write::CommitTake| {
-                        let index_sync = self.index_sync.clone();
-                        let id = self.id.clone();
-                        let shelf = self.shelf.clone();
-                        async move { index_sync.commit_take(id, shelf, staged).await }
-                    };
-                    let tape = (self.tape(), key);
-                    let write_end = write::write_with_commit(
-                        &self.http,
-                        MAX_TRANSCRIBE_WAIT_MS,
-                        &self.work_tree,
-                        &self.shelf,
-                        (&tape.0, &tape.1),
-                        &plan,
-                        &*self.keys,
-                        Some(&self.live_active),
-                        Some(&self.cancel),
-                        now,
-                        progress,
-                        commit,
-                    )
-                    .await;
-                    if self.cancel.is_cancelled() {
-                        return Err(End::Done);
-                    }
-                    match write_end {
-                        End::Done => Ok(()),
-                        End::Retry(c) => {
-                            let w = writing(&self.id, c);
-                            self.progress.set(ProgressLane::Refine, w);
-                            self.views.set_active_refine(self.id.clone(), Some((c.into(), 0, 0)));
-                            Err(End::Retry(c))
-                        }
-                        end => Err(end),
-                    }
+                    *cur = next;
+                    let init = writing(&self.id, "closing");
+                    self.progress.set(ProgressLane::Refine, init);
+                    self.views.set_active_refine(self.id.clone(), Some(("closing".into(), 0, 0)));
+                } else {
+                    let (prev_step, prev_done, prev_of) =
+                        last_progress_ref.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    let resumed =
+                        Writing { done: prev_done, of: prev_of, ..writing(&self.id, &prev_step) };
+                    self.progress.set(ProgressLane::Refine, resumed);
+                    self.views
+                        .set_active_refine(self.id.clone(), Some((prev_step, prev_done, prev_of)));
                 }
+                let all_topics = topic::list(&self.shelf).unwrap_or_default();
+                let ctx = topic::assemble_context(&all_topics, &about.topics, &about.title);
+                info!(
+                    "topic.context",
+                    rec = Id(&self.id),
+                    where = "refine",
+                    topics = ctx.topic_count,
+                    terms = ctx.terms.len(),
+                    pairs = ctx.translation_pairs.len(),
+                    text_chars = ctx.text.chars().count(),
+                );
+                let key = keys::derive("tape", &self.id)?;
+                let (soniox, openrouter) =
+                    (self.config.soniox.clone(), self.config.openrouter.clone());
+                let terms: Vec<_> = ctx.terms.into_iter().map(|t| (t.said, t.written)).collect();
+                let translation_pairs: Vec<_> =
+                    ctx.translation_pairs.into_iter().map(|p| (p.source, p.target)).collect();
+                let plan = write::Plan {
+                    id: self.id.clone(),
+                    spoken: about.spoken,
+                    into: about.shown,
+                    terms,
+                    topic: about.title,
+                    general: ctx.general,
+                    background: ctx.text,
+                    translation_pairs,
+                    model: WHOLE.into(),
+                    soniox,
+                    openrouter,
+                    segment_max_ms: None,
+                };
+                let progress = |step: &str, done: usize, of: usize| {
+                    let (done, of) = (done as u32, of as u32);
+                    *last_progress_ref.lock().unwrap_or_else(PoisonError::into_inner) =
+                        (step.to_owned(), done, of);
+                    let w = Writing { done, of, ..writing(&self.id, step) };
+                    self.progress.set(ProgressLane::Refine, w.clone());
+                    self.views.set_active_refine(self.id.clone(), Some((w.step, done, of)));
+                };
+                let commit = |staged: write::CommitTake| {
+                    let index_sync = self.index_sync.clone();
+                    let id = self.id.clone();
+                    let shelf = self.shelf.clone();
+                    async move { index_sync.commit_take(id, shelf, staged).await }
+                };
+                let tape = (self.tape(), key);
+                let write_end = write::write_with_commit(
+                    &self.http,
+                    MAX_TRANSCRIBE_WAIT_MS,
+                    &self.work_tree,
+                    &self.shelf,
+                    (&tape.0, &tape.1),
+                    &plan,
+                    &*self.keys,
+                    Some(&self.live_active),
+                    Some(&self.cancel),
+                    now,
+                    progress,
+                    commit,
+                )
                 .await;
-                let ms = started.elapsed().as_millis() as u64;
-                match &outcome {
-                    Ok(()) => {
-                        info!("job.done", kind = "write", job = seq, code = "ok", ms = ms);
-                        self.jobs_done.add(1);
+                if self.cancel.is_cancelled() {
+                    return Err(End::Done);
+                }
+                match write_end {
+                    End::Done => Ok(()),
+                    End::Retry(c) => Err(End::Retry(c)),
+                    end => Err(end),
+                }
+            }
+            .await;
+            let ms = started.elapsed().as_millis() as u64;
+            match &outcome {
+                Ok(()) => {
+                    info!("job.done", kind = "write", job = seq, code = "ok", ms = ms);
+                    self.jobs_done.add(1);
+                }
+                Err(End::Done) if self.cancel.is_cancelled() => {
+                    info!("job.done", kind = "write", job = seq, code = "cancelled", ms = ms);
+                }
+                Err(end) => {
+                    let c = code(*end);
+                    warn!("job.done", kind = "write", job = seq, code = c, ms = ms);
+                    self.jobs_failed.add(1);
+                }
+            }
+            drop(permit);
+            match outcome {
+                Err(End::Retry(why)) => {
+                    if self.cancel.is_cancelled() {
+                        break Err(End::Done);
                     }
-                    Err(End::Done) if self.cancel.is_cancelled() => {
-                        info!("job.done", kind = "write", job = seq, code = "cancelled", ms = ms);
+                    let after_mark = write::checkpoint_watermark(&self.tape());
+                    let made_progress = after_mark > before_mark;
+                    if made_progress {
+                        retry_n = 0;
                     }
-                    Err(end) => {
-                        let c = code(*end);
-                        warn!("job.done", kind = "write", job = seq, code = c, ms = ms);
-                        self.jobs_failed.add(1);
+                    retry_n = retry_n.saturating_add(1);
+                    let quiet_progress_retry = made_progress && why != "quota.held";
+                    let wait_ms = if quiet_progress_retry {
+                        self.keys
+                            .all_busy_remaining_ms()
+                            .saturating_add(PROGRESS_RETRY_MARGIN_MS)
+                            .max(PROGRESS_RETRY_MS)
+                    } else {
+                        again_wait_ms(retry_n)
+                    };
+                    if !quiet_progress_retry {
+                        let (_, prev_done, prev_of) = last_progress_ref
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        let w = Writing { done: prev_done, of: prev_of, ..writing(&self.id, why) };
+                        self.progress.set(ProgressLane::Refine, w);
+                        self.views.set_active_refine(
+                            self.id.clone(),
+                            Some((why.into(), prev_done, prev_of)),
+                        );
+                    }
+                    warn!("job.again", kind = "write", why = why, wait_ms = wait_ms, n = retry_n);
+                    if why == "quota.held" {
+                        tokio::select! {
+                            biased;
+                            () = self.cancel.cancelled() => break Err(End::Done),
+                            () = self.refine_bg.wait_settled() => {}
+                            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = self.cancel.cancelled() => break Err(End::Done),
+                            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                        }
                     }
                 }
-                if matches!(outcome, Err(End::Retry(_))) {
-                    *slot_ref.lock().unwrap_or_else(PoisonError::into_inner) = Some(permit);
-                }
-                outcome
-            },
-            |why, wait_ms, n| {
-                warn!("job.again", kind = "write", why = why, wait_ms = wait_ms, n = n);
-                let _ = slot_ref.lock().unwrap_or_else(PoisonError::into_inner).take(); // dropped: release gate before sleeping
-            },
-        )
-        .await;
+                done => break done,
+            }
+        };
         if self.cancel.is_cancelled() {
             write::cleanup_cancelled(&self.http, &self.tape(), &self.config.soniox, &*self.keys)
                 .await;

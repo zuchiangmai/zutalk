@@ -970,7 +970,9 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                     let dir = tapes.join(&rec_id);
                     if let Ok(journal) = write::Journal::load(&dir)
                         && journal.failed.as_ref().is_some_and(|f| {
-                            f.code == "keys.async_refused" || f.code == "keys.none"
+                            f.code == "keys.async_refused"
+                                || f.code == "keys.none"
+                                || f.code == "keys.quota"
                         })
                     {
                         let _ = write::clear_failure(&dir); // dropped: best-effort retry unlock after entering own key
@@ -1843,12 +1845,8 @@ fn run_survey(
         if audio && write::Journal::load(&tapes.join(&id)).is_ok_and(|j| j.failed.is_some()) {
             continue;
         }
-        let (has_draft_lines, has_incomplete_draft) = if soniox_from == From::Granted && zu_svc_city
-        {
-            takes::draft_coverage(shelf, &id)
-        } else {
-            (false, false)
-        };
+        let (has_draft_lines, has_incomplete_draft) =
+            if audio { takes::draft_coverage(shelf, &id) } else { (false, false) };
         match write::owed_for(
             draft,
             audio,

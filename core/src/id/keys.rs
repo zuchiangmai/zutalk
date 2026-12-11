@@ -940,6 +940,9 @@ impl Ours {
             "big" => End::Fatal("city.big"),
             "bad" => End::Fatal("request-refused"),
             "busy" if text.contains("key is configured") => End::Fatal("keys.none"),
+            "busy" if text.contains("reserved by an active live session") => {
+                End::Retry("quota.held")
+            }
             "busy" => End::Retry("busy"),
             _ if status == StatusCode::TOO_MANY_REQUESTS => End::Retry("busy"),
             _ => End::Retry("server"),
@@ -1151,6 +1154,11 @@ impl Chain {
     /// Remaining live-caption host cooldown in ms (`0` when using own keys or live is ready).
     pub fn busy_remaining_ms(&self) -> u64 {
         self.issuer.as_ref().map_or(0, Ours::live_busy_remaining_ms)
+    }
+
+    /// Remaining shared host cooldown across all capability buckets in ms (`0` when ready).
+    pub fn all_busy_remaining_ms(&self) -> u64 {
+        self.issuer.as_ref().map_or(0, Ours::busy_remaining_ms)
     }
 
     /// True when a fresh live key is cached locally without needing a network request.

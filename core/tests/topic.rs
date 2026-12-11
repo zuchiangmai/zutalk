@@ -736,6 +736,8 @@ async fn granted_key_async_refusal_keeps_draft_with_clear_code_after_topic_conte
         ..config_on(dir.path(), &our_server.uri())
     });
 
+    app.wait_library(|rows| rows.iter().any(|r| r.id == rec_id && r.draft)).await;
+    app.send(Command::Refine { id: rec_id.into() });
     app.notice("keys.async_refused").await;
     app.wait_recording(rec_id, |r| {
         r.is_some_and(|v| {

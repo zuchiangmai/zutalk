@@ -18,6 +18,7 @@ export type TopBarProps = {
   onCopyHostLink?: (link: string) => void;
   onShowHostQr?: () => void;
   venueCity?: string | null;
+  lowQuotaMinutes?: number | null;
   children?: ReactNode;
 };
 
@@ -35,6 +36,7 @@ export function TopBar({
   onCopyHostLink,
   onShowHostQr,
   venueCity = null,
+  lowQuotaMinutes = null,
   children,
 }: TopBarProps) {
   const isLiveOutbound = Boolean(session?.outbound || (host.is === 'Live' && host.outbound));
@@ -58,6 +60,12 @@ export function TopBar({
         <span>{t('home.back_to_live')}</span>
       </Pill>
     ) : null;
+  const lowQuotaTag =
+    typeof lowQuotaMinutes === 'number' && lowQuotaMinutes > 0 ? (
+      <Tag tone="warn" className="num">
+        {t('quota.low_minutes', lowQuotaMinutes)}
+      </Tag>
+    ) : null;
 
   if (outbound) {
     return (
@@ -77,6 +85,7 @@ export function TopBar({
             {eventTitle ? ` · ${eventTitle}` : ''}
           </span>
           <span className="spacer" />
+          {lowQuotaTag}
           {liveReturnPill}
           {link && onCopyHostLink && (
             <Pill onClick={() => onCopyHostLink(link)}>
@@ -122,6 +131,7 @@ export function TopBar({
       </span>
       {eventTitle && <Tag>{t('host.can_file_after', eventTitle)}</Tag>}
       <span className="spacer" />
+      {lowQuotaTag}
       {liveReturnPill}
       {children}
       {update && !recording && (

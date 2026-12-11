@@ -1204,3 +1204,331 @@ async fn ai_429_does_not_block_live_caption_lease_or_other_calls() {
     assert!(live_res.is_ok(), "live lease must succeed immediately while AI is throttled");
     assert_eq!(backend.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn reserved_live_balance_maps_to_quota_held_without_arming_rate_limit_cooldown() {
+    use std::sync::atomic::AtomicU8;
+    use zutalk_core::id::keys::{BACKEND_UNKNOWN, Me, Ours};
+    use zutalk_core::rt::supervise::End;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/upload"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("content-type", "application/vnd.ipld.drisl")
+                .set_body_bytes(
+                    Value::Map(BTreeMap::from([
+                        ("err".into(), Value::Str("busy".into())),
+                        (
+                            "text".into(),
+                            Value::Str(
+                                "balance temporarily reserved by an active live session".into(),
+                            ),
+                        ),
+                    ]))
+                    .encode(),
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let ours = Ours::new(
+        server.uri(),
+        Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[9; 32])) },
+        zutalk_core::rt::http::client().expect("http"),
+    );
+    let backend = AtomicU8::new(BACKEND_UNKNOWN);
+
+    assert_eq!(
+        ours.call_zu_svc("upload", Value::Map(BTreeMap::new()), &backend).await,
+        Err(End::Retry("quota.held"))
+    );
+    assert_eq!(ours.busy_remaining_ms(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsettled_half_line_settles_as_live_draft_and_progress_resets_retry_backoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zutalk_core::app::proto::{Query, QueryValue};
+
+    let _store = STORE.lock().await;
+    store(true);
+    let calls = Arc::new(Mutex::new(PolCalls::default()));
+    let translate_batches: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    let translate_attempt = Arc::new(AtomicUsize::new(0));
+
+    let pol = MockServer::start().await;
+    let origin = pol.uri();
+
+    {
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/quota"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                drisl_reply(Value::Map(quota_fields(720_000)))
+            })
+            .mount(&pol)
+            .await;
+    }
+    {
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/live"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let Value::Map(args) = Value::decode(&req.body).expect("live args") else {
+                    panic!("expected map");
+                };
+                let count = match args.get("count") {
+                    Some(Value::Int(n)) => *n,
+                    _ => 1,
+                };
+                let keys: Vec<Value> =
+                    (0..count).map(|i| Value::Str(format!("temp:ws-{}", i + 1))).collect();
+                let mut out = quota_fields(630_000);
+                out.insert("session".into(), Value::Str("sess-half-1".into()));
+                out.insert("keys".into(), Value::List(keys));
+                out.insert("sessionCapS".into(), Value::Int(1_800));
+                drisl_reply(Value::Map(out))
+            })
+            .mount(&pol)
+            .await;
+    }
+    {
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/settle"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("left".into(), Value::Int(719_800)),
+                    ("alreadyClosed".into(), Value::Bool(false)),
+                ])))
+            })
+            .mount(&pol)
+            .await;
+    }
+    {
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/titles"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let tag = Value::Map(BTreeMap::from([
+                    ("label".into(), Value::Str("现场".into())),
+                    ("atMs".into(), Value::Int(120)),
+                ]));
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("titles".into(), Value::List(vec![Value::Str("未封口半句现场稿".into())])),
+                    ("tags".into(), Value::List(vec![tag])),
+                    ("model".into(), Value::Str("deepseek-flash".into())),
+                ])))
+            })
+            .mount(&pol)
+            .await;
+    }
+    {
+        let calls = calls.clone();
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/upload"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let Value::Map(args) = Value::decode(&req.body).expect("upload args") else {
+                    panic!("expected map");
+                };
+                let done = matches!(args.get("done"), Some(Value::Bool(true)));
+                calls.lock().expect("lock").uploads.push((1, done));
+                drisl_reply(Value::Map(BTreeMap::from([(
+                    "job".into(),
+                    Value::Str("job-batch-25".into()),
+                )])))
+            })
+            .mount(&pol)
+            .await;
+    }
+    {
+        let calls = calls.clone();
+        let origin = origin.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/job"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                calls.lock().expect("lock").jobs += 1;
+                let mut tokens = Vec::new();
+                for idx in 0..25i64 {
+                    let base = idx * 3_000;
+                    tokens.push(Value::Map(BTreeMap::from([
+                        ("text".into(), Value::Str(format!("Sentence {}", idx + 1))),
+                        ("startMs".into(), Value::Int(base)),
+                        ("endMs".into(), Value::Int(base + 400)),
+                        ("speaker".into(), Value::Str("1".into())),
+                        ("language".into(), Value::Str("en".into())),
+                    ])));
+                    tokens.push(Value::Map(BTreeMap::from([
+                        ("text".into(), Value::Str(".".into())),
+                        ("startMs".into(), Value::Int(base + 400)),
+                        ("endMs".into(), Value::Int(base + 450)),
+                        ("speaker".into(), Value::Str("1".into())),
+                        ("language".into(), Value::Str("en".into())),
+                    ])));
+                }
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("done".into(), Value::Bool(true)),
+                    ("model".into(), Value::Str("stt-async-v6".into())),
+                    ("tokens".into(), Value::List(tokens)),
+                ])))
+            })
+            .mount(&pol)
+            .await;
+    }
+    {
+        let origin = origin.clone();
+        let batches = translate_batches.clone();
+        let attempt = translate_attempt.clone();
+        Mock::given(method("POST"))
+            .and(path("/.well-known/zu-svc/zutalk/translate"))
+            .respond_with(move |req: &Request| {
+                verify_zu_auth(req, &origin);
+                let Value::Map(args) = Value::decode(&req.body).expect("translate args") else {
+                    panic!("expected map");
+                };
+                let Some(Value::List(lines)) = args.get("lines") else {
+                    panic!("missing lines");
+                };
+                batches.lock().expect("lock").push(lines.len());
+                let n = attempt.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    return ResponseTemplate::new(503)
+                        .insert_header("content-type", DRISL_CT)
+                        .set_body_bytes(
+                            Value::Map(BTreeMap::from([
+                                ("err".into(), Value::Str("busy".into())),
+                                ("text".into(), Value::Str("upstream timeout".into())),
+                            ]))
+                            .encode(),
+                        );
+                }
+                let answers: Vec<Value> = lines
+                    .iter()
+                    .map(|item| {
+                        let Value::Map(m) = item else { panic!("expected line map") };
+                        let Some(Value::Int(id)) = m.get("id") else { panic!("missing id") };
+                        Value::Map(BTreeMap::from([
+                            ("id".into(), Value::Int(*id)),
+                            ("unclear".into(), Value::Bool(false)),
+                            ("facts".into(), Value::List(Vec::new())),
+                            (
+                                "to".into(),
+                                Value::Map(BTreeMap::from([(
+                                    "zh".into(),
+                                    Value::Str(format!("第 {} 句。", id + 1)),
+                                )])),
+                            ),
+                        ]))
+                    })
+                    .collect();
+                drisl_reply(Value::Map(BTreeMap::from([
+                    ("model".into(), Value::Str("deepseek-flash".into())),
+                    ("answers".into(), Value::List(answers)),
+                ])))
+            })
+            .mount(&pol)
+            .await;
+    }
+
+    let soniox = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("ws port");
+    let realtime = format!("ws://{}", soniox.local_addr().expect("addr"));
+    let ws_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = soniox.accept().await else { break };
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.expect("ws");
+                let _ = ws.next().await;
+                let half = json!({
+                    "tokens": [
+                        {
+                            "text": "Speaking mid sentence when stopped",
+                            "start_ms": 100,
+                            "end_ms": 500,
+                            "is_final": false,
+                            "language": "en",
+                            "speaker": "1"
+                        }
+                    ],
+                    "total_audio_proc_ms": 550
+                });
+                let _ = ws.send(Message::text(half.to_string())).await;
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let mut app = App::with(Config { realtime, ..config_on(dir.path(), &pol.uri()) });
+    app.until(|s| s.left == Some(720_000)).await;
+    app.send(Command::Setup {
+        setup: Setup {
+            spoken: vec!["en".into()],
+            shown: vec!["en".into(), "zh".into()],
+            ..Setup::default()
+        },
+    });
+
+    app.send(Command::Start);
+    let rec_id = app.session(|s| s.is_some()).await.expect("session").id;
+    app.frame(|f| f.columns.iter().any(|c| !c.lines.is_empty())).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+
+    let settled = app
+        .wait_recording(&rec_id, |v| {
+            v.is_some_and(|r| r.row.title_by == TitleBy::Ai && r.row.length_ms > 0)
+        })
+        .await
+        .expect("settled live draft");
+    assert!(settled.row.draft);
+    assert_eq!(settled.take, 0);
+    assert_eq!(settled.refine, RefineStatus::Draft { why: None });
+    let draft_chunk = app.transcript(&rec_id, Some(0), 0).await;
+    assert!(!draft_chunk.lines.is_empty());
+    assert!(draft_chunk.lines.iter().any(|(_, s)| s.line.incomplete));
+    assert!(
+        calls.lock().expect("lock").uploads.is_empty(),
+        "unsettled trailing half-line must settle as live draft without automatic refine"
+    );
+
+    ws_task.abort();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    app.send(Command::Refine { id: rec_id.clone() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        if let Ok(reply) = app.core.query(Query::Recording { id: rec_id.clone() }).await
+            && let QueryValue::Recording(Some(view)) = reply.value
+            && matches!(view.refine, RefineStatus::Refined { take: 1 })
+            && !view.row.draft
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "manual refine did not finish in 35s");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert_eq!(
+        translate_batches.lock().expect("lock").as_slice(),
+        &[20, 5, 5],
+        "25 lines must split into 20+5 batches and retry only the uncheckpointed 5-line batch"
+    );
+    assert_eq!(calls.lock().expect("lock").jobs, 1, "audio must not be re-transcribed on retry");
+    let again_logs = app.seen.of("job.again");
+    let write_agains: Vec<_> =
+        again_logs.iter().filter(|l| l.text("kind") == Some("write")).collect();
+    assert_eq!(write_agains.len(), 1);
+    assert_eq!(write_agains[0].u64("n"), Some(1));
+    let wait_ms = write_agains[0].u64("wait_ms").expect("wait_ms");
+    assert!((15_000..=16_000).contains(&wait_ms), "expected ~15s progress retry, got {wait_ms}");
+}

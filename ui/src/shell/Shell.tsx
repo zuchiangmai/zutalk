@@ -41,7 +41,7 @@ import { LivePage } from '../pages/LivePage';
 import { OutboundPage } from '../pages/OutboundPage';
 import { ReaderPage } from '../pages/ReaderPage';
 import { ResultPage } from '../pages/ResultPage';
-import { SettingsPage } from '../pages/SettingsPage';
+import { SettingsPage, lowQuotaMinutes } from '../pages/SettingsPage';
 import { VenuePage } from '../pages/VenuePage';
 import { CommandPalette } from './CommandPalette';
 import { HealthOverlayConnected } from './HealthOverlay';
@@ -301,6 +301,7 @@ export function Shell() {
             update={state?.update ?? null}
             recording={session !== null || importing || venueRunning}
             venueCity={homeVenueCity}
+            lowQuotaMinutes={lowQuotaMinutes(state)}
             onUpdate={() => void send({ do: 'Update' })}
             onGoLive={() => go({ page: 'live' })}
             onStopOutbound={() => void send({ do: 'StopOutbound' })}

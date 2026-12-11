@@ -336,7 +336,9 @@ async fn manual_refine_triggers_on_draft_retries_after_failure_and_re_refines() 
     };
     let mut app = App::with(cfg);
 
-    // Boot survey auto-attempts refine, hits 401 on granted key -> persists keys.async_refused.
+    app.wait_library(|rows| rows.iter().any(|r| r.id == ID && r.draft)).await;
+    assert!(app.outlet.progress.now().1.refine.is_none());
+    app.send(Command::Refine { id: ID.into() });
     app.notice("keys.async_refused").await;
     app.wait_progress(|p| p.refine.is_none()).await;
     app.wait_recording(ID, |r| {
@@ -372,8 +374,12 @@ async fn manual_refine_triggers_on_draft_retries_after_failure_and_re_refines() 
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(asked.lock().expect("asked").is_empty(), "boot survey should skip failed draft");
 
-    // Entering an own Soniox key clears keys.async_refused and triggers automatic refine -> take 1.
     app2.send(Command::OwnKey { service: "soniox".into(), key: Some("sk-own-working".into()) });
+    app2.wait_recording(ID, |r| {
+        r.is_some_and(|v| v.refine == RefineStatus::Draft { why: None } && v.row.draft)
+    })
+    .await;
+    app2.send(Command::Refine { id: ID.into() });
     app2.wait_library(|rows| rows.iter().any(|r| r.id == ID && !r.draft)).await;
     app2.wait_progress(|p| p.refine.is_none()).await;
 

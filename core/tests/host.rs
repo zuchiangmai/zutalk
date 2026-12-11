@@ -1028,6 +1028,12 @@ async fn host_city_and_caption_secrets_never_reach_logs_diagnose_lock_or_setting
     app.send(&scope, Command::Stop);
     app.session(|s| s.is_none()).await;
     app.wait_recording(&rec_id, |v| {
+        v.is_some_and(|r| r.row.length_ms > 0 && r.take == 0 && r.row.draft)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    app.send(&scope, Command::Refine { id: rec_id.clone() });
+    app.wait_recording(&rec_id, |v| {
         v.is_some_and(|r| r.row.length_ms > 0 && r.take == 1 && !r.row.draft)
     })
     .await;

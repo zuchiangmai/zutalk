@@ -35,7 +35,7 @@ export function refineStepIndex(step: string): number {
 
 function isKeyError(code?: string): boolean {
   if (!code) return false;
-  return code.startsWith('keys.') || code === 'key' || code === 'quota';
+  return code.startsWith('keys.') || code.startsWith('quota') || code === 'key';
 }
 
 export type ResultViewProps = {
@@ -136,7 +136,19 @@ export function ResultView({
       }
     : refineStatusView(recording.refine, row.audio);
 
+  const lastStepRef = useRef<{ id: string; idx: number }>({ id: row.id, idx: 0 });
+  if (lastStepRef.current.id !== row.id) {
+    lastStepRef.current = { id: row.id, idx: 0 };
+  }
   const stepIdx = refineView.stepCode ? refineStepIndex(refineView.stepCode) : -1;
+  if (stepIdx >= 0) {
+    lastStepRef.current.idx = stepIdx;
+  } else if (refineView.kind !== 'refining') {
+    lastStepRef.current.idx = 0;
+  }
+  const fallbackStepIdx = typeof refineView.of === 'number' && refineView.of > 0 ? 3 : 0;
+  const displayStepIdx =
+    stepIdx >= 0 ? stepIdx : Math.max(lastStepRef.current.idx, fallbackStepIdx);
   const langsLabel = row.spoken.map((l) => langName(l, l)).join(' · ');
 
   const commitTitle = () => {
@@ -244,7 +256,7 @@ export function ResultView({
                   <i
                     key={s}
                     className={
-                      stepIdx >= 0 ? (i < stepIdx ? 'done' : i === stepIdx ? 'now' : '') : i === 0 ? 'now' : ''
+                      i < displayStepIdx ? 'done' : i === displayStepIdx ? 'now' : ''
                     }
                   />
                 ))}
@@ -252,12 +264,19 @@ export function ResultView({
               <span className="shimmer" style={{ fontSize: 12.5 }}>
                 {activeImport
                   ? `${t('import.active')} · ${word('step code', activeImport.step)}`
-                  : t('result.refining', word('step code', refineView.stepCode ?? 'closing'))}
+                  : stepIdx >= 0
+                    ? t('result.refining', word('step code', refineView.stepCode ?? 'closing'))
+                    : word('step code', refineView.stepCode ?? 'closing')}
               </span>
               {typeof refineView.of === 'number' && refineView.of > 0 && (
                 <span className="num k">
                   {refineView.done ?? 0} / {refineView.of}
                 </span>
+              )}
+              {refineView.stepCode === 'quota.held' && (
+                <Pill quiet onClick={onOpenSettings}>
+                  {t('refine.open_settings')}
+                </Pill>
               )}
             </>
           )}

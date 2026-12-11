@@ -475,10 +475,11 @@ describe('I8 UI scale & fault visibility acceptance', () => {
         ).toBeTruthy();
       });
 
-      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
       expect(sent).toContainEqual({ do: 'Refine', id: 'fault-rec' });
 
-      fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
+      const settingsButtons = screen.getAllByRole('button', { name: 'Settings' });
+      fireEvent.click(settingsButtons[settingsButtons.length - 1]);
       await waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy());
 
       // 3. Command refusal ('busy') -> surfaces NoticeToast and can be dismissed

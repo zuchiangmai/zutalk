@@ -227,7 +227,7 @@ describe('ResultView four refine states', () => {
     expect(screen.getByText('Audio destroyed · cannot refine')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Refine' })).toBeNull();
 
-    // 4. Failed('keys.async_refused') -> error copy, Try again, and Open settings
+    // 4. Failed('keys.async_refused') -> error copy, Try Again, and Settings
     handlers.onRefine.mockClear();
     const failedRec = makeRecording({
       row: { ...rec.row, draft: true, audio: true, refine_failed: 'keys.async_refused' },
@@ -236,10 +236,38 @@ describe('ResultView four refine states', () => {
     rerender(<ResultView recording={failedRec} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
     expect(screen.getByText('Refine failed')).toBeTruthy();
     expect(screen.getByText('Not refined · needs a key that can transcribe the whole recording')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
     expect(handlers.onRefine).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(handlers.onOpenSettings).toHaveBeenCalledTimes(1);
+
+    const translatingWork: Writing = { id: rec.row.id, step: 'translating', done: 120, of: 340 };
+    rerender(
+      <ResultView recording={rec} progressRefine={translatingWork} exporters={EMPTY.exporters} {...handlers} />,
+    );
+    const busyWork: Writing = { id: rec.row.id, step: 'busy', done: 120, of: 340 };
+    rerender(
+      <ResultView recording={rec} progressRefine={busyWork} exporters={EMPTY.exporters} {...handlers} />,
+    );
+    expect(screen.getByText('Server busy, retrying…')).toBeTruthy();
+    expect(screen.getByText('120 / 340')).toBeTruthy();
+    const barsAfterBusy = container.querySelectorAll('.steps i');
+    expect(barsAfterBusy[0]?.className).toBe('done');
+    expect(barsAfterBusy[3]?.className).toBe('now');
+
+    const heldWork: Writing = { id: rec.row.id, step: 'quota.held', done: 120, of: 340 };
+    rerender(
+      <ResultView recording={rec} progressRefine={heldWork} exporters={EMPTY.exporters} {...handlers} />,
+    );
+    expect(screen.getByText('Paused while recording')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
+
+    const quotaFailed = makeRecording({
+      row: { ...rec.row, draft: true, audio: true, refine_failed: 'keys.quota' },
+      refine: { is: 'Failed', code: 'keys.quota', at: 1_760_002_700_000 },
+    });
+    rerender(<ResultView recording={quotaFailed} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
+    expect(screen.getByText('Quota reached. Add an API key in Settings.')).toBeTruthy();
   });
 });
 

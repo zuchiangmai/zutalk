@@ -579,6 +579,34 @@ describe('SettingsPage', () => {
     expect(screen.queryByText('Granted quota')).toBeNull();
   });
 
+  it('settings_highlights_low_community_quota_under_30_minutes_as_warn_tag', () => {
+    const state: State = {
+      ...EMPTY,
+      me: 'did:zu:7kq2mxw4abcdef1234f9a',
+      left: 18 * 60 * 50,
+      keys: [
+        ['soniox', 'Granted'],
+        ['openrouter', 'Granted'],
+      ],
+    };
+    const bus: Bus = {
+      async send() {},
+      async query(): Promise<QueryReply> {
+        return { version: 1, value: { view: 'Glossary', data: [] } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: state });
+        return () => {};
+      },
+    };
+
+    stopBus = startBus(bus);
+    render(<SettingsPage />);
+
+    const badge = screen.getByText('18m left');
+    expect(badge.className).toContain('warn');
+  });
+
   it('settings_shows_local_adoption_banner_and_two_step_discard', () => {
     const sent: Command[] = [];
     const state: State = {

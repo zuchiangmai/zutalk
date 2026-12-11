@@ -613,6 +613,8 @@ async fn quota_async_refusal_still_titles_draft_with_openrouter() {
         ..config_on(dir.path(), &our_server.uri())
     });
 
+    app.wait_library(|rows| rows.iter().any(|r| r.id == rec_id && r.draft)).await;
+    app.send(Command::Refine { id: rec_id.into() });
     app.notice("keys.async_refused").await;
     let view = app
         .wait_recording(rec_id, |v| {
@@ -846,8 +848,13 @@ async fn knowledge_and_ai_titles_never_leak_to_logs_diagnose_or_settings() {
     wait_for_tape(data_dir.path(), &rec_id).await;
     app.send(&scope, Command::Stop);
     app.session(|s| s.is_none()).await;
+    app.wait_recording(&rec_id, |v| {
+        v.is_some_and(|r| r.row.length_ms > 0 && r.take == 0 && r.row.draft)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    app.send(&scope, Command::Refine { id: rec_id.clone() });
 
-    // 3. Wait for refine AND automatic AI title generation to complete, then export Diagnose.
     app.wait_recording(&rec_id, |v| {
         v.is_some_and(|r| {
             !r.row.draft

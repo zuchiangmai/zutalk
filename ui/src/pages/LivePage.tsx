@@ -33,6 +33,7 @@ import { Button, Pill, Seg, type SegOption } from '../ds/primitives';
 import { QrCode } from '../ds/QrCode';
 import { sessionStatusView } from '../ds/stateView';
 import { TopBar } from '../shell/TopBar';
+import { lowQuotaMinutes } from './SettingsPage';
 import { shortenAudienceLink } from './HostPage';
 import { LiveCaptions } from './LiveCaptions';
 
@@ -153,6 +154,7 @@ export type LiveViewProps = {
   transcriptLines?: readonly [string, Said][];
   shownLangs?: readonly string[];
   signedIn?: boolean;
+  lowQuotaMins?: number | null;
   hasMoreHistory?: boolean;
   initialNotesOpen?: boolean;
   onPause: () => void;
@@ -193,6 +195,7 @@ export function LiveView({
   transcriptLines = [],
   shownLangs,
   signedIn = false,
+  lowQuotaMins = null,
   hasMoreHistory = false,
   initialNotesOpen = false,
   onPause,
@@ -391,6 +394,7 @@ export function LiveView({
         session={session}
         update={update}
         recording
+        lowQuotaMinutes={lowQuotaMins}
         onUpdate={onUpdate}
         onStopOutbound={onStopOutbound}
         onCopyHostLink={onCopyHostLink}
@@ -917,6 +921,7 @@ export function LivePage() {
       transcriptLines={transcriptLines}
       shownLangs={state?.setup.shown}
       signedIn={Boolean(state?.me)}
+      lowQuotaMins={lowQuotaMinutes(state)}
       hasMoreHistory={earliestLoadedChunk > 0}
       onLoadMoreHistory={() =>
         setExtraBackChunks((prev) => ({

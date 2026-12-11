@@ -86,27 +86,24 @@ pub fn owed(draft: bool, audio: bool, moved: bool, key: bool) -> Owed {
     }
 }
 
-/// Pure decision for post-stop and boot auto-refinement: on a `pol` `zu-svc` city host with
-/// community quota (`From::Granted`), a live recording whose take 0 already captured complete
-/// draft lines (`has_draft_lines && !has_incomplete_draft`) settles directly onto `take 0` without
-/// automatic whole-recording upload; imported audio (`!has_draft_lines`), drafts with gap or
-/// incomplete lines (`has_incomplete_draft`), own keys (`From::Own`), and manual `Refine` run
-/// whole-recording write.
+/// Pure decision for post-stop and boot auto-transcription: any recording that already captured
+/// live draft lines (`has_draft_lines`) settles directly onto `take 0` and runs whole-recording
+/// refinement only when explicitly requested via `Refine`; recordings without live draft lines
+/// (`!has_draft_lines`, such as imported audio files or audio-only sessions) transcribe
+/// automatically once a key is available.
 pub fn owed_for(
     draft: bool,
     audio: bool,
     moved: bool,
     soniox: From,
-    zu_svc_city: bool,
+    _zu_svc_city: bool,
     has_draft_lines: bool,
-    has_incomplete_draft: bool,
+    _has_incomplete_draft: bool,
 ) -> Owed {
-    if !draft || !audio || moved {
+    if !draft || !audio || moved || has_draft_lines {
         Owed::No
     } else if soniox == From::Nowhere {
         Owed::Waits("keys.none")
-    } else if soniox == From::Granted && zu_svc_city && has_draft_lines && !has_incomplete_draft {
-        Owed::No
     } else {
         Owed::Yes
     }
@@ -133,7 +130,9 @@ const SENTENCE_MS: u32 = 4_000; // at a sentence-final mark, once it has run thi
 const CAP_MS: u32 = 20_000; // before it runs longer than this, or has more characters.
 const CAP_CHARS: usize = 240;
 const CLOSERS: [char; 10] = ['"', '\'', '”', '’', '」', '』', ')', '）', ']', '】'];
-const BATCH: usize = 40; // lines in one request to a translator
+/// Transcript lines sent in one translation batch so LLM generation stays well below 60 s.
+pub const BATCH_LINES: usize = 20;
+const BATCH: usize = BATCH_LINES;
 const CONTEXT: usize = 20; // lines said before them, to understand them by
 /// Initial Soniox async poll interval (first 2 polls) for fast completion on short clips.
 pub const POLL_INITIAL_MS: u64 = 1_500;
@@ -1043,6 +1042,25 @@ fn load_json_opt<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(DISK),
     }
+}
+
+/// Returns monotonic on-disk checkpoint progress `(completed_segments, said_ready, via_entries)`
+/// so outer retry scheduling can detect forward progress across transient failures.
+pub(crate) fn checkpoint_watermark(dir: &Path) -> (usize, usize, usize) {
+    let Ok(journal) = Journal::load(dir) else {
+        return (0, 0, 0);
+    };
+    let done_segments = journal.segments.iter().filter(|s| s.done).count();
+    let said_ready = usize::from(journal.said_ready);
+    let via_entries = if journal.said_ready {
+        load_json_opt::<Vec<Said>>(&said_checkpoint_path(dir))
+            .ok()
+            .flatten()
+            .map_or(0, |rows| rows.iter().map(|s| s.via.len()).sum())
+    } else {
+        0
+    };
+    (done_segments, said_ready, via_entries)
 }
 
 /// Removes all local write-checkpoint artifacts in `dir` (`write.json`, `write.seg.*.json`, `write.said.json`).

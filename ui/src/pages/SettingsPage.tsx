@@ -35,6 +35,7 @@ export const KEEP_OPTIONS: readonly (number | null)[] = [null, 30, 7, 0];
 const QUALITY_OPTIONS: readonly Quality[] = ['Meeting', 'Podcast', 'Master'];
 
 const LIVE_MICROS_PER_LANE_SECOND = 50;
+const LOW_QUOTA_WARN_MS = 30 * 60_000;
 
 /** Maps selected caption languages to concurrent Soniox stream lanes (1 for 1–2 langs, 3 for 3–4 langs). */
 export function captionLanesFor(shown: readonly string[]): 1 | 3 {
@@ -45,6 +46,18 @@ export function captionLanesFor(shown: readonly string[]): 1 | 3 {
 export function quotaRemainingMs(leftMicros: number, shown: readonly string[]): number {
   const rate = LIVE_MICROS_PER_LANE_SECOND * captionLanesFor(shown);
   return Math.floor(Math.max(0, leftMicros) / rate) * 1000;
+}
+
+/** Returns rounded remaining minutes when signed-in community quota falls below 30 minutes (and > 0), else null. */
+export function lowQuotaMinutes(
+  state: Pick<State, 'me' | 'left' | 'keys' | 'setup'> | null | undefined,
+): number | null {
+  if (!state?.me || state.left === null || state.left <= 0) return null;
+  const usesGranted = state.keys.some(([svc, from]) => svc === 'soniox' && from === 'Granted');
+  if (!usesGranted) return null;
+  const remMs = quotaRemainingMs(state.left, state.setup.shown);
+  if (remMs <= 0 || remMs >= LOW_QUOTA_WARN_MS) return null;
+  return Math.max(1, Math.ceil(remMs / 60_000));
 }
 
 function avatarInitial(handle: string | null, did: string): string {
@@ -274,11 +287,19 @@ export function SettingsView({
                     <Tag>{t('settings.quota_lanes', captionLanesFor(state.setup.shown))}</Tag>
                   )}
                   <span className="spacer" />
-                  {state.left !== null && (
-                    <span className="k num">
-                      {t('left', clock(quotaRemainingMs(state.left, state.setup.shown)))}
-                    </span>
-                  )}
+                  {state.left !== null &&
+                    (state.left > 0 && quotaRemainingMs(state.left, state.setup.shown) < LOW_QUOTA_WARN_MS ? (
+                      <Tag tone="warn" className="num">
+                        {t(
+                          'quota.low_minutes',
+                          Math.max(1, Math.ceil(quotaRemainingMs(state.left, state.setup.shown) / 60_000)),
+                        )}
+                      </Tag>
+                    ) : (
+                      <span className="k num">
+                        {t('left', clock(quotaRemainingMs(state.left, state.setup.shown)))}
+                      </span>
+                    ))}
                   {state.left === 0 && <Tag tone="warn">{t('code.quota')}</Tag>}
                   <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
                 </div>
