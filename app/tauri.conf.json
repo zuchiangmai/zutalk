@@ -46,7 +46,7 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "bundleVersion": "94",
+      "bundleVersion": "95",
       "entitlements": "Entitlements.plist",
       "minimumSystemVersion": "12.5",
       "signingIdentity": "-"
