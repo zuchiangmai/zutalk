@@ -18,7 +18,7 @@ async function boot(): Promise<void> {
     const bus =
       '__TAURI_INTERNALS__' in window || !import.meta.env.DEV
         ? tauri
-        : (await import('../dev/mock')).mockBus(page === 'captions');
+        : (await import('../dev/mock')).mockBus(page === 'captions', true);
     startBus(bus);
   }
 

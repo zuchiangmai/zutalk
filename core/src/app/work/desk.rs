@@ -220,6 +220,7 @@ pub(super) enum DeskOut {
     Copied,
     Diagnosed,
     RotationSaved,
+    TopicsChanged,
     TopicRemembered,
     TopicRemoved(String),
     Booted {
@@ -609,7 +610,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             refresh_topic_caches(env, &shelf);
             env.views.invalidate(ViewKind::Glossary, None);
             env.views.invalidate(ViewKind::Knowledge, None);
-            Ok(DeskOut::Silent)
+            Ok(DeskOut::TopicsChanged)
         }
         Job::SaveTopic { topic } => {
             let shelf = snapshot(identity).shelf?;
@@ -628,7 +629,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                         terms = saved.terms.len(),
                         code = "ok"
                     );
-                    Ok(DeskOut::Silent)
+                    Ok(DeskOut::TopicsChanged)
                 }
                 Err(c) => {
                     warn!("topic.saved", op = "save", pinned = is_pinned, terms = 0usize, code = c);
@@ -681,7 +682,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                         terms = saved.terms.len(),
                         code = "ok"
                     );
-                    Ok(DeskOut::Silent)
+                    Ok(DeskOut::TopicsChanged)
                 }
                 Err(c) => {
                     warn!(

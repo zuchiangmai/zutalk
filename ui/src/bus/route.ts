@@ -6,6 +6,7 @@ export type SettingsSection = 'account' | 'quota' | 'general' | 'venue' | 'syste
 export type Route =
   | { page: 'home' }
   | { page: 'host' }
+  | { page: 'venue' }
   | { page: 'live' }
   | { page: 'result'; id: string; hostEvent?: HostEvent }
   | { page: 'reader'; id: string; tab?: 'transcript' | 'notes'; take?: number; lineKey?: string }
@@ -57,8 +58,31 @@ export function routeStep(current: Route, event: RouteEvent): Route {
   }
 }
 
-const routeCell = createCell<Route>({ page: 'home' });
-let lastMainRoute: Route = { page: 'home' };
+function readInitialRoute(): Route {
+  const params = new URLSearchParams(globalThis.location?.search ?? '');
+  const view = params.get('view');
+  if (view === 'venue' || view === 'venue-live') return { page: 'venue' };
+  if (view === 'settings-venue') return { page: 'settings', section: 'venue' };
+  return { page: 'home' };
+}
+
+function readInitialVenueSelected(): boolean {
+  const params = new URLSearchParams(globalThis.location?.search ?? '');
+  return params.get('mode') === 'venue';
+}
+
+const venueSelectedCell = createCell<boolean>(readInitialVenueSelected());
+
+export const venueSelectedSource: Source<boolean> = venueSelectedCell;
+
+/** Selects or deselects Venue Mode on the Home screen before pressing Start Venue. */
+export function setVenueSelected(selected: boolean): void {
+  venueSelectedCell.set(selected);
+}
+
+const initialRoute = readInitialRoute();
+const routeCell = createCell<Route>(initialRoute);
+let lastMainRoute: Route = isSettingsRoute(initialRoute) ? { page: 'home' } : initialRoute;
 
 export const routeSource: Source<Route> = routeCell;
 
@@ -101,5 +125,6 @@ export function leaveSettings(): void {
 
 export function resetRoute(): void {
   lastMainRoute = { page: 'home' };
+  venueSelectedCell.set(false);
   routeCell.set({ page: 'home' });
 }

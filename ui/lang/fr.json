@@ -626,5 +626,11 @@
   "venue.parts_progress": "{0}/{1} parties",
   "venue.dock_uploading": "Envoi {0} {1}% · {2} synchronisés",
   "venue.dock_synced": "{0} synchronisés",
-  "venue.share_qr": "Partager QR"
+  "venue.share_qr": "Partager QR",
+  "venue.entry": "Salle",
+  "venue.start": "Démarrer la salle",
+  "venue.stop": "Quitter la salle",
+  "venue.back": "Retour à la salle",
+  "venue.mic_off": "Micro coupé",
+  "venue.archive_dest": "Archives · {0}"
 }

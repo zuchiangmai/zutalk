@@ -591,8 +591,8 @@
   "file.hold_hint": "请按住 1.5 秒完成确认",
   "identity.recover.show": "显示",
   "identity.recover.hide": "隐藏",
-  "settings.nav.venue": "场地模式",
-  "venue.enable": "场地模式",
+  "settings.nav.venue": "驻地模式",
+  "venue.enable": "驻地模式",
   "venue.on": "开启",
   "venue.off": "关闭",
   "venue.city": "城邦服务器",
@@ -626,5 +626,11 @@
   "venue.parts_progress": "{0}/{1} 段",
   "venue.dock_uploading": "正在上传 {0} {1}% · 已同步 {2}",
   "venue.dock_synced": "已同步 {0}",
-  "venue.share_qr": "分享二维码"
+  "venue.share_qr": "分享二维码",
+  "venue.entry": "驻地",
+  "venue.start": "开始驻地",
+  "venue.stop": "结束驻地",
+  "venue.back": "回到驻地",
+  "venue.mic_off": "未开麦",
+  "venue.archive_dest": "城邦档案馆 · {0}"
 }

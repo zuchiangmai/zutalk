@@ -88,6 +88,16 @@ fn clone_source(source: &Source) -> Source {
     }
 }
 
+fn same_source(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (Source::Mic { device: da }, Source::Mic { device: db }) => da == db,
+        (Source::System, Source::System) => true,
+        (Source::Both { device: da }, Source::Both { device: db }) => da == db,
+        (Source::File(pa), Source::File(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
 /// Persisted Venue Mode configuration inside `Setup` (`settings.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -250,7 +260,7 @@ impl SpoolPartMeta {
 }
 
 /// Atomic manifest persisted at `<data>/venue-spool/<reel_key>/reel.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReelManifest {
     pub reel_key: String,
@@ -266,26 +276,9 @@ pub struct ReelManifest {
     pub uploaded_mask: u64,
     pub sealed_delivered: bool,
     pub fatal_error: Option<String>,
-}
-
-impl Default for ReelManifest {
-    fn default() -> Self {
-        Self {
-            reel_key: String::new(),
-            city: String::new(),
-            city_did: String::new(),
-            space: String::new(),
-            space_name: String::new(),
-            start: 0,
-            end: 0,
-            state: ReelState::Recording,
-            last_at: 0,
-            parts: Vec::new(),
-            uploaded_mask: 0,
-            sealed_delivered: false,
-            fatal_error: None,
-        }
-    }
+    pub spoken: Vec<String>,
+    pub shown: Vec<String>,
+    pub terms: Vec<String>,
 }
 
 impl ReelManifest {
@@ -571,30 +564,39 @@ pub struct ActiveReelWriter {
     open_part: Option<OpenPart>,
 }
 
+struct ReelCreateMeta {
+    reel_key: String,
+    city: String,
+    city_did: String,
+    space: String,
+    space_name: String,
+    spoken: Vec<String>,
+    shown: Vec<String>,
+    terms: Vec<String>,
+}
+
 impl ActiveReelWriter {
-    #[allow(clippy::too_many_arguments)]
     fn create(
         spool_root: &Path,
-        reel_key: String,
-        city: String,
-        city_did: String,
-        space: String,
-        space_name: String,
+        meta: ReelCreateMeta,
         start_ms: i64,
         format: &'static Format,
         delay: u32,
     ) -> io::Result<Self> {
-        let reel_dir = spool_root.join(&reel_key);
+        let reel_dir = spool_root.join(&meta.reel_key);
         fs::create_dir_all(&reel_dir)?;
         let manifest = ReelManifest {
-            reel_key,
-            city,
-            city_did,
-            space,
-            space_name,
+            reel_key: meta.reel_key,
+            city: meta.city,
+            city_did: meta.city_did,
+            space: meta.space,
+            space_name: meta.space_name,
             start: start_ms,
             end: start_ms,
             state: ReelState::Recording,
+            spoken: meta.spoken,
+            shown: meta.shown,
+            terms: meta.terms,
             ..ReelManifest::default()
         };
         save_manifest(&reel_dir, &manifest)?;
@@ -726,6 +728,7 @@ impl ActiveReelWriter {
 
 /// Shared runtime state between `venue.capture` and `venue.upload`.
 struct SharedVenue {
+    active: bool,
     setup: VenueSetup,
     me: Option<Me>,
     city_did: Option<String>,
@@ -742,6 +745,7 @@ struct SharedVenue {
     recent_synced: VecDeque<VenueTransfer>,
     spoken: Vec<String>,
     shown: Vec<String>,
+    terms: Vec<String>,
     sound_source: Source,
     keys: Arc<Chain>,
     lane_setup: lane::Setup,
@@ -858,9 +862,11 @@ fn list_manifests(spool_root: &Path) -> Vec<ReelManifest> {
 
 /// Boxed payload for [`VenueCmd::Configure`] keeping `VenueCmd` compact on the bounded queue.
 pub struct VenueConfigure {
+    pub active: bool,
     pub setup: VenueSetup,
     pub spoken: Vec<String>,
     pub shown: Vec<String>,
+    pub terms: Vec<String>,
     pub source: Source,
     pub keys: Arc<Chain>,
     pub lane_setup: lane::Setup,
@@ -916,6 +922,7 @@ impl VenueHandle {
         let upload_wake = Arc::new(Notify::new());
         let clock_offset_ms = Arc::new(AtomicI64::new(0));
         let shared = Arc::new(Mutex::new(SharedVenue {
+            active: false,
             setup: VenueSetup::default(),
             me: None,
             city_did: None,
@@ -932,6 +939,7 @@ impl VenueHandle {
             recent_synced: VecDeque::with_capacity(VENUE_RECENT_TRANSFERS_ROWS),
             spoken: Vec::new(),
             shown: Vec::new(),
+            terms: Vec::new(),
             sound_source: Source::Mic { device: None },
             keys: Arc::new(Chain::new(None)),
             lane_setup: lane::Setup {
@@ -1067,7 +1075,7 @@ async fn run_capture_loop(
     loop {
         let timer_active = hearing.is_some()
             || writer.is_some()
-            || shared.lock().unwrap_or_else(PoisonError::into_inner).setup.enabled;
+            || shared.lock().unwrap_or_else(PoisonError::into_inner).active;
         tokio::select! {
             biased;
             cmd = cmd_rx.recv() => {
@@ -1076,17 +1084,31 @@ async fn run_capture_loop(
                 let mut reset_fatal = false;
                 match cmd {
                     VenueCmd::Configure(cfg) => {
-                        let VenueConfigure { setup, spoken, shown, source, keys, lane_setup } =
-                            *cfg;
+                        let VenueConfigure {
+                            active,
+                            setup,
+                            spoken,
+                            shown,
+                            terms,
+                            source,
+                            keys,
+                            lane_setup,
+                        } = *cfg;
                         let setup = setup.normalized();
                         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
                         let space_changed = guard.setup.space != setup.space && !setup.space.is_empty();
                         let city_changed = guard.setup.city != setup.city;
-                        let source_changed = guard.sound_source.code() != source.code();
-                        let captions_off = !setup.live_captions;
+                        let source_changed = !same_source(&guard.sound_source, &source);
+                        let langs_changed = guard.spoken != spoken || guard.shown != shown;
+                        let captions_off = !active || !setup.live_captions;
+                        if guard.active != active {
+                            guard.paused_until_ms = None;
+                        }
+                        guard.active = active;
                         guard.setup = setup;
                         guard.spoken = spoken;
                         guard.shown = shown;
+                        guard.terms = terms;
                         guard.sound_source = source;
                         guard.keys = keys;
                         guard.lane_setup = lane_setup;
@@ -1095,14 +1117,14 @@ async fn run_capture_loop(
                             reset_fatal = true;
                         }
                         drop(guard);
-                        if captions_off && let Some(bridge) = live_bridge.take() {
+                        if (captions_off || langs_changed) && let Some(bridge) = live_bridge.take() {
                             stop_live_bridge(bridge, &frame_reg);
                         }
                         if source_changed && hearing.is_some() {
                             hearing = None;
                             audio_rx = None;
                         }
-                        if space_changed && vad.phase() == VadPhase::Capturing {
+                        if active && space_changed && vad.phase() == VadPhase::Capturing {
                             let out = vad.switch_space(now_ms);
                             apply_vad_ops(
                                 out.ops,
@@ -1250,7 +1272,9 @@ async fn run_capture_loop(
                         guard.paused_until_ms = None;
                     }
                     let gate = VadGate {
-                        enabled: guard.setup.enabled && !guard.setup.space.is_empty(),
+                        enabled: guard.active
+                            && guard.setup.enabled
+                            && !guard.setup.space.is_empty(),
                         quiet_hours_on: guard.setup.quiet_hours_on,
                         quiet_start_min: guard.setup.quiet_start_min,
                         quiet_end_min: guard.setup.quiet_end_min,
@@ -1389,7 +1413,7 @@ fn reconcile_gate_and_device(
             guard.paused_until_ms = None;
         }
         let gate = VadGate {
-            enabled: guard.setup.enabled && !guard.setup.space.is_empty(),
+            enabled: guard.active && guard.setup.enabled && !guard.setup.space.is_empty(),
             quiet_hours_on: guard.setup.quiet_hours_on,
             quiet_start_min: guard.setup.quiet_start_min,
             quiet_end_min: guard.setup.quiet_end_min,
@@ -1482,23 +1506,26 @@ fn apply_vad_ops(
                 let Ok(reel_key) = keys::fresh() else {
                     continue;
                 };
-                let (city, city_did, space, space_name) = {
+                let meta = {
                     let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    (
-                        guard.setup.city.clone(),
-                        guard.city_did.clone().unwrap_or_default(),
-                        guard.setup.space.clone(),
-                        guard.setup.space_name.clone(),
-                    )
+                    ReelCreateMeta {
+                        reel_key,
+                        city: guard.setup.city.clone(),
+                        city_did: guard.city_did.clone().unwrap_or_default(),
+                        space: guard.setup.space.clone(),
+                        space_name: guard.setup.space_name.clone(),
+                        spoken: guard.spoken.clone(),
+                        shown: guard.shown.clone(),
+                        terms: guard.terms.clone(),
+                    }
                 };
-                if space.is_empty() {
+                if meta.space.is_empty() {
                     continue;
                 }
                 *encoder = Encoder::new(format).ok(); // dropped: capture loop skips encode if libopus open fails
-                if let Ok(mut active) = ActiveReelWriter::create(
-                    spool_root, reel_key, city, city_did, space, space_name, start_ms, format,
-                    delay,
-                ) {
+                if let Ok(mut active) =
+                    ActiveReelWriter::create(spool_root, meta, start_ms, format, delay)
+                {
                     info!("venue.reel", op = "open", why = "speech", parts = 0u32, ms = 0u64);
                     let mut checkpointed = false;
                     for frame in &preroll {
@@ -1864,6 +1891,9 @@ async fn upload_pass(
             end: manifest.end,
             state: if sending_sealed { ReelState::Sealed } else { ReelState::Recording },
             parts,
+            spoken: manifest.spoken.clone(),
+            shown: manifest.shown.clone(),
+            terms: manifest.terms.clone(),
         };
         let now_aligned =
             (wall_ms() as i64).saturating_add(clock_offset_ms.load(Ordering::Relaxed));

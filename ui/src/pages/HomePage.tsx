@@ -12,10 +12,12 @@ import {
   progressSource,
   send,
   sessionSource,
+  setVenueSelected,
   stateSource,
   t,
   useQuery,
   useSource,
+  venueSelectedSource,
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
@@ -46,9 +48,14 @@ export type HomeViewProps = {
   progress: Progress;
   topics?: readonly TopicSummary[];
   onStart: () => void;
+  onStartVenue?: () => void;
   onSetup: (setup: Setup) => void;
   onImport: () => void;
   onHost?: () => void;
+  onToggleVenue?: () => void;
+  onSwitchVenueSpace?: (space: string, spaceName: string) => void;
+  onOpenVenueSettings?: () => void;
+  venueSelected?: boolean;
   onGoLive: () => void;
   onOpenSettings: () => void;
   onOpenQuota?: () => void;
@@ -64,9 +71,14 @@ export function HomeView({
   progress,
   topics = [],
   onStart,
+  onStartVenue,
   onSetup,
   onImport,
   onHost,
+  onToggleVenue,
+  onSwitchVenueSpace,
+  onOpenVenueSettings,
+  venueSelected = false,
   onGoLive,
   onOpenSettings,
   onOpenQuota,
@@ -77,6 +89,12 @@ export function HomeView({
   const [picker, setPicker] = useState<'spoken' | 'shown' | 'topics' | null>(null);
   const { setup, devices, languages, unmoved } = state;
   const recording = session !== null;
+  const venueEnabled = setup.venue.enabled;
+  const venueRunning = state.venue.phase !== 'Off';
+  const isVenueMode = venueEnabled && venueSelected;
+  const micBusy = recording || venueRunning;
+  const activeSpacePath = state.venue.space || setup.venue.space;
+  const primaryLabel = isVenueMode ? t('venue.start') : t('start');
   const captionKeyReady = hasCaptionKey(state);
 
   const activeSpoken = setup.spoken;
@@ -133,13 +151,19 @@ export function HomeView({
       <button
         type="button"
         className="rec"
-        aria-label={t('start')}
-        disabled={recording}
-        onClick={onStart}
+        aria-label={primaryLabel}
+        disabled={micBusy}
+        onClick={() => {
+          if (isVenueMode && onStartVenue) {
+            onStartVenue();
+          } else {
+            onStart();
+          }
+        }}
       >
         <Icon name="mic" />
       </button>
-      <div className="stage-t">{t('start')}</div>
+      <div className="stage-t">{primaryLabel}</div>
 
       {!captionKeyReady && (
         <div className="home-key-guard">
@@ -170,6 +194,13 @@ export function HomeView({
         <Pill quiet onClick={onGoLive}>
           <span className="dot live" />
           {t('home.back_to_live')}
+        </Pill>
+      )}
+
+      {!recording && venueRunning && onToggleVenue && (
+        <Pill quiet onClick={onToggleVenue}>
+          <span className={`dot${state.venue.phase === 'Capturing' ? ' live' : ''}`} />
+          {t('venue.back')}
         </Pill>
       )}
 
@@ -342,12 +373,53 @@ export function HomeView({
           />
         </div>
 
-        <span className="set-k">{t('home.keep')}</span>
-        <div className="set-v">
-          <Pill quiet onClick={onOpenSettings}>
-            {keepLabel(setup.keep)}
-          </Pill>
-        </div>
+        {isVenueMode ? (
+          <>
+            <span className="set-k">{t('venue.space')}</span>
+            <div className="set-v">
+              {state.venue.spaces.map((sp) => {
+                const selected = sp.path === activeSpacePath;
+                return (
+                  <Pill
+                    key={sp.path}
+                    active={selected}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      onSetup({
+                        ...setup,
+                        venue: {
+                          ...setup.venue,
+                          space: sp.path,
+                          space_name: sp.name,
+                        },
+                      });
+                      onSwitchVenueSpace?.(sp.path, sp.name);
+                    }}
+                  >
+                    {sp.name}
+                  </Pill>
+                );
+              })}
+              <Pill
+                quiet
+                aria-label={t('settings.nav.venue')}
+                onClick={onOpenVenueSettings ?? onOpenSettings}
+              >
+                <Icon name="settings" size="s" />
+                {state.venue.spaces.length === 0 && <span>{t('venue.load_spaces')}</span>}
+              </Pill>
+            </div>
+          </>
+        ) : (
+          <>
+            <span className="set-k">{t('home.keep')}</span>
+            <div className="set-v">
+              <Pill quiet onClick={onOpenSettings}>
+                {keepLabel(setup.keep)}
+              </Pill>
+            </div>
+          </>
+        )}
       </div>
 
       <div className="stage-foot">
@@ -355,12 +427,30 @@ export function HomeView({
           <Icon name="upload" size="s" />
           {t('import')}
         </Pill>
-        {onHost && (
-          <Pill quiet disabled={recording} onClick={onHost}>
-            <Icon name="broadcast" size="s" />
-            {t('host.entry')}
-          </Pill>
-        )}
+        <div className="stage-foot-end">
+          {venueEnabled && onToggleVenue && (
+            <Pill
+              quiet={!isVenueMode && !venueRunning}
+              active={isVenueMode || venueRunning}
+              aria-pressed={venueRunning ? undefined : isVenueMode}
+              disabled={recording}
+              onClick={onToggleVenue}
+            >
+              {venueRunning ? (
+                <span className={`dot${state.venue.phase === 'Capturing' ? ' live' : ''}`} />
+              ) : (
+                <Icon name="pin" size="s" />
+              )}
+              {venueRunning ? t('venue.back') : t('venue.entry')}
+            </Pill>
+          )}
+          {onHost && (
+            <Pill quiet disabled={micBusy} onClick={onHost}>
+              <Icon name="broadcast" size="s" />
+              {t('host.entry')}
+            </Pill>
+          )}
+        </div>
       </div>
 
       {(moveOld || unmoved.length > 0) && (
@@ -401,6 +491,7 @@ export function HomePage() {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const progress = useSource(progressSource);
+  const venueSelected = useSource(venueSelectedSource);
   const topicsQuery = useQuery({ view: 'Topics' });
 
   if (!state) {
@@ -417,11 +508,46 @@ export function HomePage() {
       session={session}
       progress={progress}
       topics={Array.isArray(topicsQuery.data) ? topicsQuery.data : []}
+      venueSelected={state.setup.venue.enabled && venueSelected}
       onStart={() => void send({ do: 'Start' })}
+      onStartVenue={() => {
+        if (!state.me) {
+          openIdentitySheet('ask');
+          return;
+        }
+        const hasCity = Boolean(state.setup.venue.city.trim());
+        const hasSpace = Boolean(state.setup.venue.space.trim() || state.venue.space.trim());
+        if (!hasCity || !hasSpace) {
+          void send({ do: 'VenueStart' });
+          return;
+        }
+        if (!state.setup.venue.live_captions && state.setup.shown.length > 0) {
+          void send({
+            do: 'Setup',
+            setup: {
+              ...state.setup,
+              venue: { ...state.setup.venue, live_captions: true },
+            },
+          });
+        }
+        void send({ do: 'VenueStart' });
+        go({ page: 'venue' });
+      }}
       onSetup={(setup) => void send({ do: 'Setup', setup })}
       onImport={() => {
         void importFiles();
       }}
+      onToggleVenue={() => {
+        if (state.venue.phase !== 'Off') {
+          go({ page: 'venue' });
+          return;
+        }
+        setVenueSelected(!venueSelected);
+      }}
+      onSwitchVenueSpace={(space, space_name) =>
+        void send({ do: 'VenueSwitchSpace', space, space_name })
+      }
+      onOpenVenueSettings={() => go({ page: 'settings', section: 'venue' })}
       onHost={() => {
         if (!state.me) {
           openIdentitySheet('ask');

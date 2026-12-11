@@ -626,5 +626,11 @@
   "venue.parts_progress": "{0}/{1} パート",
   "venue.dock_uploading": "{0} 送信中 {1}% · {2} 同期済み",
   "venue.dock_synced": "{0} 同期済み",
-  "venue.share_qr": "QR を共有"
+  "venue.share_qr": "QR を共有",
+  "venue.entry": "常駐",
+  "venue.start": "常駐を開始",
+  "venue.stop": "常駐を終了",
+  "venue.back": "常駐に戻る",
+  "venue.mic_off": "マイクオフ",
+  "venue.archive_dest": "アーカイブ · {0}"
 }

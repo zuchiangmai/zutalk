@@ -626,5 +626,11 @@
   "venue.parts_progress": "{0}/{1} 파트",
   "venue.dock_uploading": "{0} 업로드 중 {1}% · {2}개 동기화됨",
   "venue.dock_synced": "{0}개 동기화됨",
-  "venue.share_qr": "QR 공유"
+  "venue.share_qr": "QR 공유",
+  "venue.entry": "상주",
+  "venue.start": "상주 시작",
+  "venue.stop": "상주 종료",
+  "venue.back": "상주로 돌아가기",
+  "venue.mic_off": "마이크 꺼짐",
+  "venue.archive_dest": "아카이브 · {0}"
 }

@@ -742,6 +742,8 @@ pub enum Command {
         space: String,
         space_name: String,
     },
+    VenueStart,
+    VenueStop,
     VenuePause {
         minutes: u32,
     },
@@ -860,6 +862,8 @@ impl std::fmt::Debug for Command {
                 .field("space", space)
                 .field("space_name", &"…")
                 .finish(),
+            Command::VenueStart => f.write_str("VenueStart"),
+            Command::VenueStop => f.write_str("VenueStop"),
             Command::VenuePause { minutes } => {
                 f.debug_struct("VenuePause").field("minutes", minutes).finish()
             }
@@ -920,6 +924,8 @@ impl Command {
             Command::File { .. } => "File",
             Command::VenueSpaces { .. } => "VenueSpaces",
             Command::VenueSwitchSpace { .. } => "VenueSwitchSpace",
+            Command::VenueStart => "VenueStart",
+            Command::VenueStop => "VenueStop",
             Command::VenuePause { .. } => "VenuePause",
             Command::VenueResume => "VenueResume",
             Command::VenueSeal => "VenueSeal",
@@ -934,7 +940,8 @@ impl Command {
             Command::HostArm { .. }
             | Command::File { .. }
             | Command::RefreshQuota
-            | Command::DiscardLocal => true,
+            | Command::DiscardLocal
+            | Command::VenueStart => true,
             Command::Start
             | Command::Import { .. }
             | Command::Pause
@@ -976,6 +983,7 @@ impl Command {
             | Command::City { .. }
             | Command::VenueSpaces { .. }
             | Command::VenueSwitchSpace { .. }
+            | Command::VenueStop
             | Command::VenuePause { .. }
             | Command::VenueResume
             | Command::VenueSeal

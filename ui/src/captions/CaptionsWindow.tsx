@@ -14,6 +14,7 @@ import type { Frame } from '$proto/Frame';
 import type { Mode } from '$proto/Mode';
 import type { SceneStyle } from '$proto/SceneStyle';
 import type { Session } from '$proto/Session';
+import type { VenuePhase } from '$proto/VenuePhase';
 import type { WindowRect } from '$proto/WindowRect';
 import {
   frameSource,
@@ -96,6 +97,7 @@ function trimColumnLines(col: Column, maxLines: number): Column {
 export type CaptionsWindowViewProps = {
   frame: Frame | null;
   session?: Session | null;
+  venuePhase?: VenuePhase;
   mode: Mode;
   prefs?: CaptionPrefs;
   outbound: boolean;
@@ -121,6 +123,7 @@ export type CaptionsWindowViewProps = {
 export function CaptionsWindowView({
   frame,
   session = null,
+  venuePhase = 'Off',
   mode,
   prefs,
   outbound,
@@ -399,13 +402,22 @@ export function CaptionsWindowView({
 
   const sView = session ? sessionStatusView(session.status) : null;
   const isPaused = session?.status.is === 'Paused';
+  const venueRunning = !session && venuePhase !== 'Off';
   const statusText = sView
     ? sView.detailCode
       ? `${t(sView.labelKey)} · ${word('code', sView.detailCode)}`
       : t(sView.labelKey)
-    : t('code.recording.none');
+    : venueRunning
+      ? t(`venue.phase.${venuePhase}`)
+      : t('code.recording.none');
   const statusDotTone = !session
-    ? 'idle'
+    ? venueRunning
+      ? degradedLangs.length > 0 || venuePhase === 'Paused'
+        ? 'warn'
+        : venuePhase === 'Capturing'
+          ? 'live'
+          : 'idle'
+      : 'idle'
     : degradedLangs.length > 0 || isPaused || session.status.is === 'Behind' || session.status.is === 'AudioOnly'
       ? 'warn'
       : 'live';
@@ -677,7 +689,13 @@ export function CaptionsWindowView({
           columns={trimmedColumns}
           layout={mode}
           keepLines={maxLines}
-          emptyText={session ? t('listening') : t('code.recording.none')}
+          emptyText={
+            session || venuePhase === 'Armed' || venuePhase === 'Capturing'
+              ? t('listening')
+              : venueRunning
+                ? t(`venue.phase.${venuePhase}`)
+                : t('code.recording.none')
+          }
           onReconnect={onReconnect}
         />
       </div>
@@ -800,6 +818,7 @@ export function CaptionsWindow() {
     <CaptionsWindowView
       frame={frame}
       session={session}
+      venuePhase={state?.venue.phase ?? 'Off'}
       mode={mode}
       prefs={prefs}
       outbound={outbound}

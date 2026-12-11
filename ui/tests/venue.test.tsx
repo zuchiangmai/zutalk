@@ -10,8 +10,9 @@ import type { QueryReply } from '$proto/QueryReply';
 import type { State } from '$proto/State';
 import { EMPTY } from '../dev/mock';
 import { type Bus, resetChannel, startBus } from '../src/bus/channel';
-import { go, resetRoute } from '../src/bus/route';
+import { go, resetRoute, routeSource } from '../src/bus/route';
 import { ui } from '../src/bus/words';
+import { CaptionsWindowView } from '../src/captions/CaptionsWindow';
 import { VenueView } from '../src/pages/VenuePage';
 import { Shell } from '../src/shell/Shell';
 import { installDomMocks } from './dom';
@@ -70,6 +71,47 @@ function createVenueTestBus(initial: State) {
             space_name: cmd.space_name,
           },
         });
+      } else if (cmd.do === 'VenueStart') {
+        const space = current.setup.venue.space || current.venue.space;
+        const space_name = current.setup.venue.space_name || current.venue.space_name;
+        pushState({
+          ...current,
+          venue: {
+            ...current.venue,
+            phase: 'Armed',
+            space,
+            space_name,
+            paused_until_ms: null,
+          },
+        });
+      } else if (cmd.do === 'VenueStop') {
+        pushState({
+          ...current,
+          captions: false,
+          host: { is: 'Idle' },
+          venue: {
+            ...current.venue,
+            phase: 'Off',
+            reel_started_ms: null,
+            elapsed_ms: 0,
+            paused_until_ms: null,
+          },
+        });
+      } else if (cmd.do === 'Captions') {
+        pushState({ ...current, captions: cmd.show });
+      } else if (cmd.do === 'HostArm') {
+        pushState({
+          ...current,
+          host: {
+            is: 'Live',
+            event: cmd.event,
+            outbound: cmd.captions,
+            link: cmd.captions ? 'https://talk.zuzalu.ink/r/venue1#secret' : null,
+            viewers: 4,
+          },
+        });
+      } else if (cmd.do === 'StopOutbound') {
+        pushState({ ...current, host: { is: 'Idle' } });
       } else if (cmd.do === 'VenuePause') {
         pushState({
           ...current,
@@ -175,12 +217,82 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     });
   });
 
-  it('switches spaces mid-stream, pauses/resumes mic, shows offline transfers, and collapses into Stage View', () => {
+  it('toggles Venue Mode in-place on HomePage, switches spaces, auto-enables live captions, and dispatches VenueStart', () => {
+    const homeVenueReady: State = {
+      ...EMPTY,
+      me: 'did:zu:operator',
+      keys: [
+        ['soniox', 'Granted'],
+        ['openrouter', 'Granted'],
+      ],
+      left: 5_000_000,
+      setup: {
+        ...EMPTY.setup,
+        spoken: ['zh'],
+        shown: ['zh', 'en'],
+        venue: {
+          ...EMPTY.setup.venue,
+          enabled: true,
+          city: 'zuchiangmai.com',
+          space: 'zu://did:zu:org/space/item/main-stage',
+          space_name: 'Main Stage',
+          live_captions: false,
+          stage_view: false,
+        },
+      },
+      venue: {
+        ...EMPTY.venue,
+        phase: 'Off',
+        space: 'zu://did:zu:org/space/item/main-stage',
+        space_name: 'Main Stage',
+        spaces: [
+          {
+            path: 'zu://did:zu:org/space/item/main-stage',
+            name: 'Main Stage',
+            place: '1F Hall',
+          },
+          {
+            path: 'zu://did:zu:org/space/item/workshop-b',
+            name: 'Workshop B',
+            place: '2F Studio',
+          },
+        ],
+      },
+    };
+
+    const { bus, sent } = createVenueTestBus(homeVenueReady);
+    stopBus = startBus(bus);
+
+    render(<Shell />);
+    expect(screen.getByRole('button', { name: 'Start recording' })).toBeTruthy();
+    expect(screen.getByText('On this device only')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Venue' }));
+    expect(screen.getByRole('button', { name: 'Start Venue' })).toBeTruthy();
+    expect(screen.getByText('City Archive · zuchiangmai.com')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Workshop B' }));
+    expect(sent).toContainEqual({
+      do: 'VenueSwitchSpace',
+      space: 'zu://did:zu:org/space/item/workshop-b',
+      space_name: 'Workshop B',
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Venue' }));
+    expect(
+      sent.some((c) => c.do === 'Setup' && c.setup.venue.live_captions === true),
+    ).toBe(true);
+    expect(sent).toContainEqual({ do: 'VenueStart' });
+    expect(routeSource.getSnapshot()).toEqual({ page: 'venue' });
+  });
+
+  it('switches spaces mid-stream, exposes all 3 live subtitle surfaces in 1 click, pauses/resumes mic, and stops Venue', () => {
     const venueState: State = {
       ...EMPTY,
       me: 'did:zu:operator',
       setup: {
         ...EMPTY.setup,
+        shown: ['zh', 'en'],
         venue: {
           ...EMPTY.setup.venue,
           enabled: true,
@@ -234,11 +346,13 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
 
     const { bus, sent, pushState } = createVenueTestBus(venueState);
     stopBus = startBus(bus);
+    go({ page: 'venue' });
 
     render(<Shell />);
     expect(screen.queryByText('New recording')).toBeNull();
     expect(screen.getByText('Server transfers')).toBeTruthy();
     expect(screen.getByText(/Offline · 2 queued/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Live screen captions' })).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Main Stage/i }));
     const menu = screen.getByRole('menu', { name: 'Switch space' });
@@ -252,6 +366,16 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Seal segment' }));
     expect(sent).toContainEqual({ do: 'VenueSeal' });
 
+    fireEvent.click(screen.getByRole('button', { name: 'Caption window' }));
+    expect(
+      sent.some((c) => c.do === 'Setup' && c.setup.venue.live_captions === true),
+    ).toBe(true);
+    expect(sent).toContainEqual({ do: 'Captions', show: true });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share QR' }));
+    expect(sent).toContainEqual({ do: 'HostArm', event: null, captions: true });
+    expect(screen.getByText('4 watching')).toBeTruthy();
+
     fireEvent.click(screen.getByRole('button', { name: 'Pause 30m' }));
     expect(sent).toContainEqual({ do: 'VenuePause', minutes: 30 });
     expect(screen.getByRole('heading', { name: 'Microphone off' })).toBeTruthy();
@@ -262,6 +386,11 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     act(() => {
       pushState({
         ...venueState,
+        captions: true,
+        setup: {
+          ...venueState.setup,
+          venue: { ...venueState.setup.venue, live_captions: true },
+        },
         venue: { ...venueState.venue, offline: false },
       });
     });
@@ -269,12 +398,17 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Stage View' }));
     expect(screen.queryByLabelText('Server transfers')).toBeNull();
     expect(screen.getByText('Uploading Main Stage 50% · 3 synced')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Close caption window' })).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Console View' }));
     expect(screen.getByLabelText('Server transfers')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'End Venue' }));
+    expect(sent).toContainEqual({ do: 'VenueStop' });
+    expect(routeSource.getSnapshot()).toEqual({ page: 'home' });
   });
 
-  it('renders pure VenueView directly with zero bus coupling', () => {
+  it('renders pure VenueView directly and shows Venue phase status in CaptionsWindowView', () => {
     const noop = () => {};
     const view = render(
       <VenueView
@@ -305,5 +439,20 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
       />,
     );
     expect(within(view.container).getByText('Quiet hours 23:30–07:30')).toBeTruthy();
+
+    const capWin = render(
+      <CaptionsWindowView
+        frame={null}
+        session={null}
+        venuePhase="Capturing"
+        mode="Audience"
+        outbound={false}
+        onToggleMode={noop}
+        onClose={noop}
+        onReconnect={noop}
+      />,
+    );
+    expect(within(capWin.container).getByRole('status').textContent).toBe('Capturing');
+    expect(within(capWin.container).getByText('Listening for speech…')).toBeTruthy();
   });
 });

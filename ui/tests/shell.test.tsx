@@ -787,4 +787,65 @@ describe('Standalone Settings workspace inside Shell', () => {
       stop();
     }
   });
+
+  it('shows active Venue return and End Venue controls in TopBar when browsing Library while Venue is running', () => {
+    const sent: Command[] = [];
+    const stop = startBus({
+      send: async (cmd) => {
+        sent.push(cmd);
+      },
+      query: async (q): Promise<QueryReply> => {
+        if (q.view === 'LibrarySummary') {
+          return { version: 1, value: { view: 'LibrarySummary', data: { total: 0, months: [] } } };
+        }
+        return {
+          version: 1,
+          value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } },
+        };
+      },
+      listen(on) {
+        on({
+          kind: 'State',
+          is: {
+            ...EMPTY,
+            me: 'did:zu:operator',
+            setup: {
+              ...EMPTY.setup,
+              venue: {
+                ...EMPTY.setup.venue,
+                enabled: true,
+                city: 'zuchiangmai.com',
+                space: 'zu://did:zu:org/space/item/main-stage',
+                space_name: 'Main Stage',
+              },
+            },
+            venue: {
+              ...EMPTY.venue,
+              phase: 'Capturing',
+              space: 'zu://did:zu:org/space/item/main-stage',
+              space_name: 'Main Stage',
+              reel_started_ms: Date.now() - 30_000,
+              elapsed_ms: 30_000,
+            },
+          },
+        });
+        return () => {};
+      },
+    });
+
+    try {
+      go({ page: 'library', month: null });
+      render(<Shell />);
+
+      const stopBtn = screen.getByRole('button', { name: 'End Venue' });
+      fireEvent.click(stopBtn);
+      expect(sent).toContainEqual({ do: 'VenueStop' });
+
+      const backBtn = screen.getByRole('button', { name: /Main Stage.*Back to Venue/i });
+      fireEvent.click(backBtn);
+      expect(routeSource.getSnapshot()).toEqual({ page: 'venue' });
+    } finally {
+      stop();
+    }
+  });
 });

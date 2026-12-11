@@ -876,6 +876,33 @@ pub fn assemble_context(
     TopicContext { topic_count: active.len(), general, text, terms, translation_pairs }
 }
 
+/// Extracts deduplicated non-empty vocabulary strings from an assembled [`TopicContext`] in topic
+/// order (`said`, localized `written` forms, and explicit `translation_pairs`).
+pub fn context_terms(ctx: &TopicContext) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        if out.len() >= CONTEXT_MAX_TERMS {
+            return;
+        }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    for term in &ctx.terms {
+        push(&term.said);
+        for form in term.written.values() {
+            push(form);
+        }
+    }
+    for pair in &ctx.translation_pairs {
+        push(&pair.source);
+        push(&pair.target);
+    }
+    out
+}
+
 /// Projects an assembled [`TopicContext`] onto one live Soniox stream setup (`P6.md` §3.3).
 pub fn apply_live(ctx: &TopicContext, stream: &Stream, setup: LaneSetup) -> LaneSetup {
     let into = match stream {

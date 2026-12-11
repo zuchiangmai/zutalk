@@ -214,7 +214,7 @@ export function LiveView({
   const [draft, setDraft] = useState('');
   const [lockedAnchor, setLockedAnchor] = useState<LiveAnchor | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
-  const [arrange, setArrange] = useState<ArrangeMode>('stacked');
+  const [arrange, setArrange] = useState<ArrangeMode>('side');
   const [fontPx, setFontPx] = useState<number>(readLiveFontPx);
   const [following, setFollowing] = useState(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -374,8 +374,8 @@ export function LiveView({
   };
 
   const arrangeOptions: SegOption<ArrangeMode>[] = [
-    { value: 'stacked', label: t('captions.arrange.stacked') },
     { value: 'side', label: t('captions.arrange.side') },
+    { value: 'stacked', label: t('captions.arrange.stacked') },
   ];
 
   const liveStageStyle = { '--live-font-px': `${fontPx}px` } as CSSProperties;

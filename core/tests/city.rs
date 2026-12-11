@@ -977,3 +977,75 @@ fn ogg_played(bytes: &[u8]) -> Vec<f32> {
     }
     played.split_off(pre_skip)
 }
+
+#[test]
+fn sign_reel_encodes_bounded_spoken_shown_and_terms_only_when_non_empty() {
+    use zutalk_core::out::city::{
+        REEL_LANG_UNITS, REEL_LANGS_MAX, REEL_TERM_UNITS, REEL_TERMS_MAX, ReelPart, ReelSpec,
+        ReelState, sign_reel,
+    };
+
+    let me = Me { did: ME.into(), key: Arc::new(key(ME)) };
+    let blob = Blob { cid: Cid::of(Codec::Raw, b"ogg"), mime: "audio/ogg".into(), size: 3 };
+    let part = ReelPart { t0: 0, dur: 1_000, lv: "5".into(), file: blob };
+
+    let empty_held = sign_reel(
+        &me,
+        CITY,
+        "reel-empty-meta",
+        &ReelSpec {
+            space: format!("{ORGANIZER}~main-stage"),
+            space_name: Some("Main Stage".into()),
+            start: NOW,
+            end: NOW + 1_000,
+            state: ReelState::Recording,
+            parts: vec![part.clone()],
+            spoken: vec!["   ".into()],
+            shown: Vec::new(),
+            terms: vec!["".into()],
+        },
+        NOW + 1_000,
+    )
+    .unwrap();
+    let empty_body = json_of(&empty_held.bodies[&empty_held.records[0].body.unwrap()]);
+    assert!(empty_body.get("spoken").is_none());
+    assert!(empty_body.get("shown").is_none());
+    assert!(empty_body.get("terms").is_none());
+
+    let mut raw_spoken: Vec<String> = (0..25).map(|i| format!("lang-{i}")).collect();
+    raw_spoken[0] = format!("  {}  ", "z".repeat(60));
+    let mut raw_terms: Vec<String> = (0..210).map(|i| format!("Term {i}")).collect();
+    raw_terms.insert(0, "  Zuzalu  ".into());
+    raw_terms.insert(1, "Zuzalu".into());
+    raw_terms.insert(2, "清".repeat(140));
+
+    let rich_held = sign_reel(
+        &me,
+        CITY,
+        "reel-rich-meta",
+        &ReelSpec {
+            space: format!("{ORGANIZER}~main-stage"),
+            space_name: Some("Main Stage".into()),
+            start: NOW,
+            end: NOW + 1_000,
+            state: ReelState::Sealed,
+            parts: vec![part],
+            spoken: raw_spoken,
+            shown: vec!["zh".into(), "en".into(), "zh".into()],
+            terms: raw_terms,
+        },
+        NOW + 2_000,
+    )
+    .unwrap();
+    let rich_body = json_of(&rich_held.bodies[&rich_held.records[0].body.unwrap()]);
+    let spoken = rich_body["spoken"].as_array().unwrap();
+    assert_eq!(spoken.len(), REEL_LANGS_MAX);
+    assert_eq!(spoken[0].as_str().unwrap().encode_utf16().count(), REEL_LANG_UNITS);
+
+    assert_eq!(rich_body["shown"], json!(["zh", "en"]));
+
+    let terms = rich_body["terms"].as_array().unwrap();
+    assert_eq!(terms.len(), REEL_TERMS_MAX);
+    assert_eq!(terms[0], "Zuzalu");
+    assert_eq!(terms[1].as_str().unwrap().encode_utf16().count(), REEL_TERM_UNITS);
+}

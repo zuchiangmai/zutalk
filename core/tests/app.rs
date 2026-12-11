@@ -165,6 +165,8 @@ fn commands_that_need_a_person_are_listed_in_one_table() {
         (Command::Term { said: "ZuTalk".into(), written: None }, false),
         (Command::City { address: "pol.example".into() }, false),
         (Command::File { id: "id".into(), event: "e1".into(), audio: true }, true),
+        (Command::VenueStart, true),
+        (Command::VenueStop, false),
         (Command::Diagnose, false),
     ];
     for (command, expected) in cases {
@@ -527,6 +529,7 @@ async fn what_needs_a_person_says_so_and_writes_nothing() {
     for cmd in [
         Command::HostArm { event: None, captions: true },
         Command::File { id: id.clone(), event: "e1".into(), audio: true },
+        Command::VenueStart,
     ] {
         app.send(cmd);
         app.notice("sign_in.first").await;

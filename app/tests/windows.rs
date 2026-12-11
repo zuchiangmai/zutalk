@@ -940,6 +940,19 @@ async fn dual_power_guard_separates_system_awake_and_display_awake_conditions() 
     state_reg.change(|cur| {
         let mut next = cur.clone();
         next.setup.venue.enabled = true;
+        next.setup.venue.stage_view = true;
+        next.venue.phase = VenuePhase::Off;
+        Some(next)
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "Home screen with VenuePhase::Off must never hold display_awake even when stage_view=true"
+    );
+
+    state_reg.change(|cur| {
+        let mut next = cur.clone();
+        next.setup.venue.stage_view = false;
         next.venue.phase = VenuePhase::Armed;
         Some(next)
     });
@@ -964,7 +977,7 @@ async fn dual_power_guard_separates_system_awake_and_display_awake_conditions() 
 
     state_reg.change(|cur| {
         let mut next = cur.clone();
-        next.setup.venue.stage_view = false;
+        next.venue.phase = VenuePhase::Off;
         Some(next)
     });
     tokio::task::yield_now().await;

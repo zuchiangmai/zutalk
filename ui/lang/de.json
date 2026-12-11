@@ -626,5 +626,11 @@
   "venue.parts_progress": "{0}/{1} Teile",
   "venue.dock_uploading": "Lädt {0} {1}% · {2} synchronisiert",
   "venue.dock_synced": "{0} synchronisiert",
-  "venue.share_qr": "QR teilen"
+  "venue.share_qr": "QR teilen",
+  "venue.entry": "Raum",
+  "venue.start": "Raum starten",
+  "venue.stop": "Raum beenden",
+  "venue.back": "Zurück zum Raum",
+  "venue.mic_off": "Mikrofon aus",
+  "venue.archive_dest": "Stadtarchiv · {0}"
 }

@@ -1077,6 +1077,14 @@
   padding-top: 18px;
   border-top: 1px solid var(--line);
 }
+.stage-foot-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
 
 .caps {
   flex: 1;
@@ -3906,7 +3914,7 @@ mark.hl-noted:hover {
 .venue-rail {
   border-left: 1px solid var(--line);
   background: var(--wash);
-  padding: 20px;
+  padding: 20px 20px 68px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -4003,4 +4011,48 @@ mark.hl-noted:hover {
     border-left: 0;
     border-top: 1px solid var(--line);
   }
+}
+.proto-switch {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line2);
+  background: color-mix(in srgb, var(--raise) 92%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-sm);
+}
+.proto-switch.is-top {
+  top: 14px;
+  bottom: auto;
+}
+.proto-opt {
+  min-width: 28px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink2);
+  font: 600 12px/1 var(--f-ui);
+  cursor: pointer;
+}
+.proto-opt:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+.proto-opt.on {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.proto-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--line2);
 }

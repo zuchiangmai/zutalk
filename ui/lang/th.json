@@ -626,5 +626,11 @@
   "venue.parts_progress": "{0}/{1} ส่วน",
   "venue.dock_uploading": "กำลังอัปโหลด {0} {1}% · ซิงก์แล้ว {2}",
   "venue.dock_synced": "ซิงก์แล้ว {0}",
-  "venue.share_qr": "แชร์ QR"
+  "venue.share_qr": "แชร์ QR",
+  "venue.entry": "ห้องประจำ",
+  "venue.start": "เริ่มห้องประจำ",
+  "venue.stop": "จบห้องประจำ",
+  "venue.back": "กลับไปห้องประจำ",
+  "venue.mic_off": "ปิดไมโครโฟน",
+  "venue.archive_dest": "คลังเมือง · {0}"
 }

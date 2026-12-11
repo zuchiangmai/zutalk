@@ -54,6 +54,14 @@ pub const SPACE_TYPE: &str = "space/item";
 pub const REEL_TYPE: &str = "tape/reel";
 /// Maximum 5-minute parts allowed on a single `tape/reel` record (`pol` `ReelBody` limit).
 pub const REEL_PARTS_MAX: usize = 64;
+/// Maximum `spoken` or `shown` language entries carried on a `tape/reel` record.
+pub const REEL_LANGS_MAX: usize = 20;
+/// Maximum UTF-16 code units per language code on a `tape/reel` record.
+pub const REEL_LANG_UNITS: usize = 40;
+/// Maximum glossary terms carried on a `tape/reel` record.
+pub const REEL_TERMS_MAX: usize = 200;
+/// Maximum UTF-16 code units per glossary term on a `tape/reel` record.
+pub const REEL_TERM_UNITS: usize = 120;
 
 /// The note's key is the take's after this, as pol's archive finds a take by its note.
 const NOTE_KEY_PREFIX: &str = "tape-";
@@ -139,9 +147,10 @@ pub struct CitySpace {
 }
 
 /// Lifecycle state written on a `tape/reel` record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReelState {
+    #[default]
     Recording,
     Sealed,
 }
@@ -166,7 +175,7 @@ pub struct ReelPart {
 }
 
 /// Unsigned payload specification for one incremental or sealed `tape/reel` record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReelSpec {
     pub space: String,
     pub space_name: Option<String>,
@@ -174,6 +183,9 @@ pub struct ReelSpec {
     pub end: i64,
     pub state: ReelState,
     pub parts: Vec<ReelPart>,
+    pub spoken: Vec<String>,
+    pub shown: Vec<String>,
+    pub terms: Vec<String>,
 }
 
 /// Where a recording was filed and how that went, as the person keeps it (`talk/filing`, under
@@ -478,6 +490,26 @@ pub fn normalize_space_ref(raw: &str) -> Result<String, &'static str> {
     Ok(normalized)
 }
 
+fn clean_reel_strings(items: &[String], max_items: usize, max_units: usize) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clipped = clip(trimmed, max_units);
+        if clipped.is_empty() || !seen.insert(clipped.clone()) {
+            continue;
+        }
+        out.push(text(&clipped));
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out
+}
+
 /// Signs an incremental or sealed `tape/reel` record addressed to `city_did` at timestamp `at`.
 pub fn sign_reel(
     me: &Me,
@@ -509,6 +541,18 @@ pub fn sign_reel(
     fields.push(("state", text(spec.state.as_str())));
     fields.push(("mime", text("audio/ogg")));
     fields.push(("parts", Value::List(parts.collect())));
+    let spoken = clean_reel_strings(&spec.spoken, REEL_LANGS_MAX, REEL_LANG_UNITS);
+    if !spoken.is_empty() {
+        fields.push(("spoken", Value::List(spoken)));
+    }
+    let shown = clean_reel_strings(&spec.shown, REEL_LANGS_MAX, REEL_LANG_UNITS);
+    if !shown.is_empty() {
+        fields.push(("shown", Value::List(shown)));
+    }
+    let terms = clean_reel_strings(&spec.terms, REEL_TERMS_MAX, REEL_TERM_UNITS);
+    if !terms.is_empty() {
+        fields.push(("terms", Value::List(terms)));
+    }
 
     let body = map(fields);
     let path = Path::new(&me.did, REEL_TYPE, reel_key).map_err(|_| "id.sign")?;

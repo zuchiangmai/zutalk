@@ -1192,6 +1192,9 @@ impl Work {
                         Ok(DeskOut::RotationSaved) => {
                             let _ = results.send(Msg::RotationSaved).await; // dropped: the hub has ended
                         }
+                        Ok(DeskOut::TopicsChanged) => {
+                            let _ = results.send(Msg::TopicsChanged).await; // dropped: the hub has ended
+                        }
                         Ok(DeskOut::TopicRemembered) => {
                             let _ = results.send(Msg::TopicRemembered).await; // dropped: the hub has ended
                         }
@@ -1892,9 +1895,10 @@ impl Work {
         handle
     }
 
-    pub(crate) fn configure_venue(&self, setup: &Setup) -> Result<(), &'static str> {
+    pub(crate) fn configure_venue(&self, setup: &Setup, active: bool) -> Result<(), &'static str> {
         let already_started = self.venue.lock().unwrap_or_else(PoisonError::into_inner).is_some();
         if !setup.venue.enabled
+            && !active
             && !already_started
             && !self.config.data.join(VENUE_SPOOL_DIR).is_dir()
         {
@@ -1910,19 +1914,28 @@ impl Work {
         let snap = snapshot(&self.identity);
         let topics = self.current_topics();
         let context = topic::assemble_context(&topics, &setup.topics, &setup.venue.space_name);
+        let terms: Vec<String> =
+            topic::context_terms(&context).into_iter().take(city::REEL_TERMS_MAX).collect();
+        let translation_terms = context
+            .translation_pairs
+            .iter()
+            .map(|p| (p.source.clone(), p.target.clone()))
+            .collect();
         let lane_setup = crate::live::lane::Setup {
             endpoint: self.config.realtime.clone(),
             model: "stt-rt-v6".into(),
             spoken: setup.spoken.clone(),
             general: context.general,
             text: context.text,
-            terms: context.terms.into_iter().map(|t| t.said).collect(),
-            ..crate::live::lane::Setup::default()
+            terms: terms.clone(),
+            translation_terms,
         };
         handle.offer(VenueCmd::Configure(Box::new(VenueConfigure {
+            active,
             setup: setup.venue.clone(),
             spoken: setup.spoken.clone(),
             shown: setup.shown.clone(),
+            terms,
             source,
             keys: snap.keys,
             lane_setup,

@@ -495,11 +495,15 @@ export function SettingsView({
               ariaLabel={t('venue.enable')}
               onChange={(val) => {
                 if (recording) return;
+                const nextEnabled = val === 'on';
+                if (!nextEnabled && state.venue.phase !== 'Off') {
+                  void send({ do: 'VenueStop' });
+                }
                 onSetup({
                   ...state.setup,
                   venue: {
                     ...venueSetup,
-                    enabled: val === 'on',
+                    enabled: nextEnabled,
                     tz_offset_min: -new Date().getTimezoneOffset(),
                   },
                 });

@@ -232,7 +232,7 @@ function makeTakeInfos(rec: MockRec): TakeInfo[] {
     }));
 }
 
-export function mockBus(recording = false): Bus {
+export function mockBus(recording = false, preview = false): Bus {
   const now = Date.now();
   const makeDemoQuota = () => ({
     resets_at: Date.now() + 12 * HOUR_MS,
@@ -274,8 +274,75 @@ export function mockBus(recording = false): Bus {
       { id: 'mbp', name: 'MacBook Pro Microphone', default: true },
       { id: 'usb', name: 'USB Microphone', default: false },
     ],
-    unmoved: [['Board call', 'migrate.audio'] as [string, string]],
+    unmoved: preview ? [] : ([['Board call', 'migrate.audio'] as [string, string]]),
   });
+
+  if (preview) {
+    s.handle = 'recorder.zuchiangmai.com';
+    s.update = null;
+    s.update_status = { is: 'Idle' };
+    s.setup.language = 'zh-Hans';
+    s.setup.spoken = ['zh'];
+    s.setup.shown = ['zh', 'en'];
+    s.setup.keep = null;
+    s.setup.city = 'zuchiangmai.com';
+    s.setup.venue = {
+      enabled: true,
+      city: 'zuchiangmai.com',
+      space: 'zu://did:zu:zcm/space/item/main-stage',
+      space_name: 'Main Stage',
+      quiet_hours_on: true,
+      quiet_start_min: 23 * 60 + 30,
+      quiet_end_min: 7 * 60 + 30,
+      live_captions: true,
+      stage_view: false,
+      tz_offset_min: 480,
+    };
+    s.venue = {
+      phase: 'Off',
+      space: 'zu://did:zu:zcm/space/item/main-stage',
+      space_name: 'Main Stage',
+      reel_started_ms: null,
+      elapsed_ms: 0,
+      paused_until_ms: null,
+      queued_segments: 0,
+      queued_bytes: 0,
+      synced_reels: 3,
+      offline: false,
+      last_error: null,
+      spaces: [
+        { path: 'zu://did:zu:zcm/space/item/main-stage', name: 'Main Stage', place: '1F Hall' },
+        { path: 'zu://did:zu:zcm/space/item/workshop-b', name: 'Workshop B', place: '2F Studio' },
+        { path: 'zu://did:zu:zcm/space/item/garden-pavilion', name: 'Garden Pavilion', place: 'Courtyard' },
+      ],
+      transfers: [
+        {
+          reel_key: 'reel-prev-2',
+          space: 'zu://did:zu:zcm/space/item/main-stage',
+          space_name: 'Main Stage',
+          start: now - 50 * 60_000,
+          end: now - 15 * 60_000,
+          parts_done: 7,
+          parts_total: 7,
+          bytes_queued: 0,
+          state: 'Synced',
+          error: null,
+        },
+        {
+          reel_key: 'reel-prev-1',
+          space: 'zu://did:zu:zcm/space/item/workshop-b',
+          space_name: 'Workshop B',
+          start: now - 110 * 60_000,
+          end: now - 70 * 60_000,
+          parts_done: 8,
+          parts_total: 8,
+          bytes_queued: 0,
+          state: 'Synced',
+          error: null,
+        },
+      ],
+    };
+  }
 
   const makeRow = (
     id: string,
@@ -490,7 +557,7 @@ export function mockBus(recording = false): Bus {
     queued_files: 0,
     refine: null,
     file: null,
-    move_old: { id: 'r4', step: 'moving', done: 41, of: 175 },
+    move_old: preview ? null : { id: 'r4', step: 'moving', done: 41, of: 175 },
     title: null,
   };
   let session: Session | null = null;
@@ -676,6 +743,10 @@ export function mockBus(recording = false): Bus {
 
   const handlers: { [D in Command['do']]: (c: Extract<Command, { do: D }>) => void } = {
     Start: () => {
+      if (session || s.venue.phase !== 'Off') {
+        on({ kind: 'Notice', is: 'recording.under_way' });
+        return;
+      }
       const id = `s${Date.now()}`;
       const outbound = s.host.is === 'Armed' && s.host.captions && s.host.link !== null;
       const viewers = s.host.is === 'Armed' && outbound ? s.host.viewers : 0;
@@ -774,10 +845,13 @@ export function mockBus(recording = false): Bus {
       s.setup = c.setup;
       if (!c.setup.venue.enabled) {
         s.venue.phase = 'Off';
-      } else if (s.venue.phase === 'Off') {
-        s.venue.phase = c.setup.venue.space ? 'Armed' : 'Off';
-        s.venue.space = c.setup.venue.space;
-        s.venue.space_name = c.setup.venue.space_name;
+        s.venue.reel_started_ms = null;
+        s.venue.elapsed_ms = 0;
+        s.venue.paused_until_ms = null;
+        s.captions = false;
+        if (s.host.is !== 'Idle') {
+          s.host = { is: 'Idle' };
+        }
       }
     },
     Change: ({ id, change: c }) => {
@@ -870,6 +944,10 @@ export function mockBus(recording = false): Bus {
         on({ kind: 'Notice', is: 'sign_in.first' });
         return;
       }
+      if (session || (s.venue.phase !== 'Off' && (c.event !== null || !c.captions))) {
+        on({ kind: 'Notice', is: 'recording.under_way' });
+        return;
+      }
       if (!c.captions) {
         s.host = { is: 'Armed', event: c.event, captions: false, link: null, viewers: 0 };
         return;
@@ -877,13 +955,17 @@ export function mockBus(recording = false): Bus {
       s.host = { is: 'Arming', event: c.event, captions: true };
       later(400, () => {
         if (s.host.is === 'Arming') {
-          s.host = {
-            is: 'Armed',
-            event: s.host.event,
-            captions: true,
-            link: `${globalThis.location?.origin ?? 'http://localhost'}/r/live#${KEY}`,
-            viewers: 2,
-          };
+          const roomLink = `${globalThis.location?.origin ?? 'http://localhost'}/r/live#${KEY}`;
+          s.host =
+            s.venue.phase !== 'Off'
+              ? { is: 'Live', event: null, outbound: true, link: roomLink, viewers: 2 }
+              : {
+                  is: 'Armed',
+                  event: s.host.event,
+                  captions: true,
+                  link: roomLink,
+                  viewers: 2,
+                };
         }
       });
     },
@@ -1161,8 +1243,9 @@ export function mockBus(recording = false): Bus {
         return;
       }
       s.venue.spaces = [
-        { path: 'zu://did:zu:org/space/item/main-stage', name: 'Main Stage', place: '1F Hall' },
-        { path: 'zu://did:zu:org/space/item/workshop-b', name: 'Workshop B', place: '2F Studio' },
+        { path: 'zu://did:zu:zcm/space/item/main-stage', name: 'Main Stage', place: '1F Hall' },
+        { path: 'zu://did:zu:zcm/space/item/workshop-b', name: 'Workshop B', place: '2F Studio' },
+        { path: 'zu://did:zu:zcm/space/item/garden-pavilion', name: 'Garden Pavilion', place: 'Courtyard' },
       ];
       if (!s.setup.venue.space && s.venue.spaces[0]) {
         s.setup.venue.space = s.venue.spaces[0].path;
@@ -1170,37 +1253,106 @@ export function mockBus(recording = false): Bus {
         s.venue.space = s.venue.spaces[0].path;
         s.venue.space_name = s.venue.spaces[0].name;
       }
-      if (s.setup.venue.enabled && s.venue.phase === 'Off') {
-        s.venue.phase = 'Armed';
-      }
     },
     VenueSwitchSpace: ({ space, space_name }) => {
       s.setup.venue.space = space;
       s.setup.venue.space_name = space_name;
       s.venue.space = space;
       s.venue.space_name = space_name;
-      if (s.setup.venue.enabled && s.venue.phase === 'Off') {
-        s.venue.phase = 'Armed';
+    },
+    VenueStart: () => {
+      if (!s.me) {
+        on({ kind: 'Notice', is: 'sign_in.first' });
+        return;
       }
+      if (session) {
+        on({ kind: 'Notice', is: 'recording.under_way' });
+        return;
+      }
+      const space = s.setup.venue.space.trim() || s.venue.space.trim();
+      const spaceName = s.setup.venue.space_name.trim() || s.venue.space_name.trim() || space;
+      if (!s.setup.venue.city.trim() || !space) {
+        on({ kind: 'Notice', is: 'city.none' });
+        return;
+      }
+      s.setup.venue.enabled = true;
+      s.setup.venue.space = space;
+      s.setup.venue.space_name = spaceName;
+      s.venue.space = space;
+      s.venue.space_name = spaceName;
+      s.venue.paused_until_ms = null;
+      const started = Date.now();
+      s.venue.phase = 'Capturing';
+      s.venue.reel_started_ms = started - 42_000;
+      s.venue.elapsed_ms = 42_000;
+      s.venue.transfers = [
+        {
+          reel_key: `reel-live-${started}`,
+          space,
+          space_name: spaceName,
+          start: started - 42_000,
+          end: started,
+          parts_done: 1,
+          parts_total: 2,
+          bytes_queued: 184_320,
+          state: 'Uploading',
+          error: null,
+        },
+        ...s.venue.transfers.filter((tr) => tr.state === 'Synced').slice(0, 4),
+      ];
+      emitLevel({ peak: 0.68, rms: 0.42 });
+      const langs = s.setup.shown.filter((l) => l in SCRIPT);
+      emitFrame(talk(42_000, langs.length ? langs : ['zh', 'en']));
+    },
+    VenueStop: () => {
+      if (s.venue.phase !== 'Off') {
+        s.venue.synced_reels += 1;
+      }
+      s.venue.phase = 'Off';
+      s.venue.reel_started_ms = null;
+      s.venue.elapsed_ms = 0;
+      s.venue.paused_until_ms = null;
+      s.captions = false;
+      if (s.host.is !== 'Idle') {
+        s.host = { is: 'Idle' };
+      }
+      s.venue.transfers = s.venue.transfers.map((tr) =>
+        tr.state === 'Synced' ? tr : { ...tr, parts_done: tr.parts_total, bytes_queued: 0, state: 'Synced' },
+      );
+      emitLevel({ peak: 0, rms: 0 });
+      emitFrame([]);
     },
     VenuePause: ({ minutes }) => {
       s.venue.phase = 'Paused';
       s.venue.paused_until_ms = Date.now() + minutes * 60_000;
+      emitLevel({ peak: 0, rms: 0 });
     },
     VenueResume: () => {
       s.venue.paused_until_ms = null;
-      s.venue.phase = s.setup.venue.enabled ? 'Armed' : 'Off';
+      s.venue.phase = 'Capturing';
+      s.venue.reel_started_ms = Date.now() - Math.max(12_000, s.venue.elapsed_ms);
+      emitLevel({ peak: 0.62, rms: 0.38 });
     },
     VenueSeal: () => {
       if (s.venue.phase === 'Capturing') {
         s.venue.phase = 'Armed';
         s.venue.synced_reels += 1;
+        s.venue.elapsed_ms = 0;
+        s.venue.reel_started_ms = null;
       }
     },
     Diagnose: () => on({ kind: 'Notice', is: 'diagnose.done' }),
   };
 
   if (recording) handlers.Start({ do: 'Start' });
+  if (preview) {
+    const params = new URLSearchParams(globalThis.location?.search ?? '');
+    const view = params.get('view');
+    const opt = params.get('opt');
+    if (view === 'venue-live' || (view === 'venue' && opt !== '3')) {
+      handlers.VenueStart({ do: 'VenueStart' });
+    }
+  }
 
   return {
     async send(c) {
@@ -1390,14 +1542,24 @@ export function mockBus(recording = false): Bus {
       emit();
       emitProgress();
       if (session) emitSession();
+      if (s.venue.phase === 'Capturing') {
+        const langs = s.setup.shown.filter((l) => l in SCRIPT);
+        emitFrame(talk(42_000, langs.length ? langs : ['zh', 'en']));
+        emitLevel({ rms: 0.42, peak: 0.68 });
+      }
       let tick = 0;
       const id = setInterval(() => {
         tick++;
         const live = session && session.status.is !== 'Paused';
-        if (live) {
-          const elapsed = Date.now() - session!.started;
+        const venueLive = s.venue.phase === 'Capturing' && s.venue.reel_started_ms !== null;
+        if (live || venueLive) {
+          const elapsed = live
+            ? Date.now() - session!.started
+            : Date.now() - (s.venue.reel_started_ms ?? Date.now());
           const langs = s.setup.shown.filter((l) => l in SCRIPT);
-          emitFrame(talk(elapsed, langs.length ? langs : ['zh', 'en']));
+          if (live || s.setup.venue.live_captions) {
+            emitFrame(talk(elapsed, langs.length ? langs : ['zh', 'en']));
+          }
           const wave = 0.25 + 0.55 * Math.abs(Math.sin(tick * 0.45));
           emitLevel({ rms: Number(wave.toFixed(3)), peak: Number(Math.min(1, wave * 1.25).toFixed(3)) });
           if (tick % 10 === 0) {

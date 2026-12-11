@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LibraryFilter } from '$proto/LibraryFilter';
 import {
+  clock,
   diagnose,
   go,
   importFiles,
@@ -19,11 +20,13 @@ import {
   send,
   sessionSource,
   setOverlay,
+  setVenueSelected,
   stateSource,
   t,
   toggleOverlay,
   useQuery,
   useSource,
+  venueSelectedSource,
 } from '../bus';
 import { activeStyle, updateActiveStyle } from '../captions/style';
 import { Icon } from '../ds/icons';
@@ -92,7 +95,9 @@ export function Shell() {
   const [dropHover, setDropHover] = useState(false);
   const dragDepthRef = useRef(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const venueSelected = useSource(venueSelectedSource);
   const inSettings = isSettingsRoute(route);
+  const venueCapturing = state?.venue.phase === 'Capturing';
 
   const tzOffsetMin = useMemo(() => -new Date().getTimezoneOffset(), []);
   const recentQuery = useQuery({
@@ -104,10 +109,19 @@ export function Shell() {
   const summaryQuery = useQuery({ view: 'LibrarySummary', tz_offset_min: tzOffsetMin });
 
   useEffect(() => {
-    if (!session) return;
+    if (!session && !venueCapturing) return;
     const id = setInterval(() => setNowMs(Date.now()), SIDEBAR_CLOCK_TICK_MS);
     return () => clearInterval(id);
-  }, [session]);
+  }, [session, venueCapturing]);
+
+  useEffect(() => {
+    if (state && !state.setup.venue.enabled && venueSelected) {
+      setVenueSelected(false);
+    }
+    if (route.page === 'venue' && state && !state.setup.venue.enabled && state.venue.phase === 'Off') {
+      go({ page: 'home' });
+    }
+  }, [route.page, state, venueSelected]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -214,14 +228,26 @@ export function Shell() {
   };
 
   const importing = progress.imports.length > 0 || progress.queued_imports > 0;
-  const venueActive = Boolean(state?.setup.venue.enabled) && !inSettings;
+  const venueRunning = Boolean(state && state.venue.phase !== 'Off');
+  const onVenuePage = !inSettings && route.page === 'venue';
+  const venueFullWindow = onVenuePage;
+  const venueSpaceName =
+    state?.venue.space_name || state?.setup.venue.space_name || t('venue.entry');
+  const venueElapsedMs =
+    state?.venue.phase === 'Capturing' && state.venue.reel_started_ms !== null
+      ? Math.max(state.venue.elapsed_ms, nowMs - state.venue.reel_started_ms)
+      : (state?.venue.elapsed_ms ?? 0);
+  const homeVenueCity =
+    route.page === 'home' && Boolean(state?.setup.venue.enabled) && venueSelected
+      ? state?.setup.venue.city || state?.setup.city || 'zuchiangmai.com'
+      : null;
 
   return (
     <div
       className="zt zt-shell"
       data-theme={theme}
-      data-page={venueActive ? 'venue' : route.page}
-      data-workspace={inSettings ? 'settings' : venueActive ? 'venue' : 'app'}
+      data-page={route.page}
+      data-workspace={inSettings ? 'settings' : venueFullWindow ? 'venue' : 'app'}
       data-drop={dropHover ? 'on' : undefined}
     >
       {inSettings ? (
@@ -236,7 +262,7 @@ export function Shell() {
           handle={state?.handle ?? null}
           venueEnabled={Boolean(state?.setup.venue.enabled)}
         />
-      ) : venueActive ? null : (
+      ) : venueFullWindow ? null : (
         <Sidebar
           recent={recentQuery.data?.rows ?? []}
           summary={summaryQuery.data}
@@ -267,13 +293,14 @@ export function Shell() {
             </Pill>
           </div>
         )}
-        {!inSettings && !venueActive && route.page !== 'live' && route.page !== 'host' && (
+        {!inSettings && !onVenuePage && route.page !== 'live' && route.page !== 'host' && (
           <TopBar
             host={host}
             session={session}
             liveElapsedMs={liveElapsedMs}
             update={state?.update ?? null}
-            recording={session !== null || importing}
+            recording={session !== null || importing || venueRunning}
+            venueCity={homeVenueCity}
             onUpdate={() => void send({ do: 'Update' })}
             onGoLive={() => go({ page: 'live' })}
             onStopOutbound={() => void send({ do: 'StopOutbound' })}
@@ -288,10 +315,26 @@ export function Shell() {
                 say('link');
               }
             }}
-          />
+          >
+            {venueRunning && (
+              <>
+                <Pill active onClick={() => go({ page: 'venue' })}>
+                  <span className={`dot${venueCapturing ? ' live' : ''}`} />
+                  {venueCapturing && <span className="num">{clock(venueElapsedMs)}</span>}
+                  <span>{venueSpaceName}</span>
+                  <span>·</span>
+                  <span>{t('venue.back')}</span>
+                </Pill>
+                <Pill quiet onClick={() => void send({ do: 'VenueStop' })}>
+                  <Icon name="stop" size="s" />
+                  <span>{t('venue.stop')}</span>
+                </Pill>
+              </>
+            )}
+          </TopBar>
         )}
 
-        {venueActive ? (
+        {route.page === 'venue' ? (
           <VenuePage />
         ) : route.page === 'home' ? (
           <HomePage />

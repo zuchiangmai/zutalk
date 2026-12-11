@@ -73,7 +73,9 @@ export function VenueView({
   onPause30m,
   onResume,
   onSeal,
+  onToggleCaptions,
   onOpenSettings,
+  onStopVenue,
   onShareQr,
   onStopQr,
   onCopyLink,
@@ -87,7 +89,9 @@ export function VenueView({
   onPause30m: () => void;
   onResume: () => void;
   onSeal: () => void;
+  onToggleCaptions?: () => void;
   onOpenSettings: () => void;
+  onStopVenue?: () => void;
   onShareQr: () => void;
   onStopQr: () => void;
   onCopyLink: (link: string) => void;
@@ -241,6 +245,27 @@ export function VenueView({
 
           <span className="spacer" />
 
+          <Pill
+            quiet={!state.captions}
+            active={state.captions}
+            aria-pressed={state.captions}
+            aria-label={
+              stageView ? (state.captions ? t('captions.close') : t('captions.open')) : undefined
+            }
+            title={state.captions ? t('captions.close') : t('captions.open')}
+            onClick={() => {
+              if (!state.captions && !venueSetup.live_captions) {
+                onSetup({
+                  ...state.setup,
+                  venue: { ...venueSetup, live_captions: true },
+                });
+              }
+              onToggleCaptions?.();
+            }}
+          >
+            <Icon name="captions" size="s" />
+            {!stageView && <span>{t('captions')}</span>}
+          </Pill>
           {!stageView && (
             <Pill onClick={() => toggleStageView(true)}>
               <Icon name="maximize" size="s" />
@@ -251,6 +276,12 @@ export function VenueView({
             <Icon name="settings" size="s" />
             {!stageView && <span>{t('nav.settings')}</span>}
           </Pill>
+          {onStopVenue && (
+            <Pill onClick={onStopVenue}>
+              <Icon name="stop" size="s" />
+              <span>{t('venue.stop')}</span>
+            </Pill>
+          )}
         </header>
 
         <div className={`venue-canvas${stageView ? ' is-podium' : ''}`}>
@@ -303,6 +334,17 @@ export function VenueView({
               </div>
               <h2 className="venue-state-title">{activeSpaceName}</h2>
               <p className="k">{t(`venue.phase.${venue.phase}`)}</p>
+              <Pill
+                onClick={() =>
+                  onSetup({
+                    ...state.setup,
+                    venue: { ...venueSetup, live_captions: true },
+                  })
+                }
+              >
+                <Icon name="captions" size="s" />
+                <span>{t('venue.live_captions')}</span>
+              </Pill>
             </div>
           )}
         </div>
@@ -329,6 +371,12 @@ export function VenueView({
               <Icon name="minimize" size="s" />
               <span>{t('venue.console_view')}</span>
             </Pill>
+            {onStopVenue && (
+              <Pill quiet onClick={onStopVenue}>
+                <Icon name="stop" size="s" />
+                <span>{t('venue.stop')}</span>
+              </Pill>
+            )}
           </footer>
         ) : (
           <footer className="venue-controls">
@@ -401,45 +449,54 @@ export function VenueView({
             )}
           </div>
 
-          {venueSetup.live_captions && (
-            <div className="venue-qr-card">
-              <div className="line" style={{ minHeight: 0 }}>
-                <span style={{ fontWeight: 600, fontSize: 13 }}>
-                  {t('host.audience_captions')}
-                </span>
-                <span className="spacer" />
-                {hostLink ? (
-                  <Pill quiet onClick={onStopQr}>
-                    {t('act.unshare')}
-                  </Pill>
-                ) : (
-                  <Pill disabled={host.is === 'Arming'} onClick={onShareQr}>
-                    <Icon name="qrcode" size="s" />
-                    <span>{t('venue.share_qr')}</span>
-                  </Pill>
-                )}
-              </div>
-              {hostLink && (
-                <div className="venue-qr-body">
-                  <QrCode value={hostLink} size={132} label={t('qr')} />
-                  <div className="venue-qr-foot">
-                    <span className="k num">{t('host.watching', hostViewers)}</span>
-                    <Pill quiet onClick={() => onCopyLink(hostLink)}>
-                      <Icon name="copy" size="s" />
-                      <span>{shortenAudienceLink(hostLink)}</span>
-                    </Pill>
-                  </div>
-                </div>
+          <div className="venue-qr-card">
+            <div className="line" style={{ minHeight: 0 }}>
+              <span style={{ fontWeight: 600, fontSize: 13 }}>
+                {t('host.audience_captions')}
+              </span>
+              <span className="spacer" />
+              {hostLink ? (
+                <Pill quiet onClick={onStopQr}>
+                  {t('act.unshare')}
+                </Pill>
+              ) : (
+                <Pill
+                  disabled={host.is === 'Arming'}
+                  onClick={() => {
+                    if (!venueSetup.live_captions) {
+                      onSetup({
+                        ...state.setup,
+                        venue: { ...venueSetup, live_captions: true },
+                      });
+                    }
+                    onShareQr();
+                  }}
+                >
+                  <Icon name="qrcode" size="s" />
+                  <span>{t('venue.share_qr')}</span>
+                </Pill>
               )}
             </div>
-          )}
+            {hostLink && (
+              <div className="venue-qr-body">
+                <QrCode value={hostLink} size={132} label={t('qr')} />
+                <div className="venue-qr-foot">
+                  <span className="k num">{t('host.watching', hostViewers)}</span>
+                  <Pill quiet onClick={() => onCopyLink(hostLink)}>
+                    <Icon name="copy" size="s" />
+                    <span>{shortenAudienceLink(hostLink)}</span>
+                  </Pill>
+                </div>
+              </div>
+            )}
+          </div>
         </aside>
       )}
     </div>
   );
 }
 
-/** Bus-connected Venue Desk rendered whenever `state.setup.venue.enabled` is active. */
+/** Bus-connected Venue Desk started from the Home screen `Start Venue` button. */
 export function VenuePage() {
   const state = useSource(stateSource);
   const frame = useSource(frameSource);
@@ -475,7 +532,12 @@ export function VenuePage() {
       onPause30m={() => void send({ do: 'VenuePause', minutes: 30 })}
       onResume={() => void send({ do: 'VenueResume' })}
       onSeal={() => void send({ do: 'VenueSeal' })}
+      onToggleCaptions={() => void send({ do: 'Captions', show: !state.captions })}
       onOpenSettings={() => go({ page: 'settings', section: 'venue' })}
+      onStopVenue={() => {
+        void send({ do: 'VenueStop' });
+        go({ page: 'home' });
+      }}
       onShareQr={() => {
         if (!state.me) {
           openIdentitySheet('ask');

@@ -17,6 +17,7 @@ export type TopBarProps = {
   onCancelHost?: () => void;
   onCopyHostLink?: (link: string) => void;
   onShowHostQr?: () => void;
+  venueCity?: string | null;
   children?: ReactNode;
 };
 
@@ -33,6 +34,7 @@ export function TopBar({
   onCancelHost,
   onCopyHostLink,
   onShowHostQr,
+  venueCity = null,
   children,
 }: TopBarProps) {
   const isLiveOutbound = Boolean(session?.outbound || (host.is === 'Live' && host.outbound));
@@ -115,8 +117,8 @@ export function TopBar({
   return (
     <header className="top">
       <span className="private">
-        <Icon name="lock" size="s" />
-        {t('private.local')}
+        <Icon name={venueCity ? 'archive' : 'lock'} size="s" />
+        {venueCity ? t('venue.archive_dest', venueCity) : t('private.local')}
       </span>
       {eventTitle && <Tag>{t('host.can_file_after', eventTitle)}</Tag>}
       <span className="spacer" />

@@ -627,7 +627,16 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     fireEvent.click(followBtn);
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
 
+    const layoutGroup = screen.getByRole('group', { name: 'Switch caption layout' });
+    const layoutButtons = Array.from(layoutGroup.querySelectorAll('button'));
+    expect(layoutButtons.map((b) => b.textContent)).toEqual(['Side by side', 'Stacked']);
+    expect(layoutButtons[0]?.getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('.caps.Reading')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stacked' }));
+    expect(layoutButtons[1]?.getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(screen.getByRole('button', { name: 'Side by side' }));
+    expect(layoutButtons[0]?.getAttribute('aria-pressed')).toBe('true');
     expect(container.querySelector('.caps.Reading')).toBeTruthy();
     localStorage.removeItem(LIVE_FONT_STORAGE_KEY);
   });

@@ -16,11 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
 use zu::{Cid, Codec, Held, PublicKey, Query, Record, SecretKey, Value};
-use zutalk_core::app::proto::{Command, VenuePhase, VenueSetup, VenueTransferState};
+use zutalk_core::app::proto::{
+    Command, HostEvent, Query as AppQuery, QueryValue, Setup, Topic, TranslationPair, VenuePhase,
+    VenueSetup, VenueTransferState,
+};
 use zutalk_core::capture::audio::{Hear, Hearing, Sink, Source, Tell};
 use zutalk_core::capture::clock::Block;
 use zutalk_core::capture::codec::{Encoder, Format, named};
 use zutalk_core::id::keys::Me;
+use zutalk_core::knowledge::glossary::Term;
 use zutalk_core::out::audio::{OggOpus, opus_packets};
 use zutalk_core::out::city::{
     self, REEL_TYPE, ReelPart, ReelSpec, ReelState, SPACE_TYPE, parse_http_date_ms, sign_reel,
@@ -195,6 +199,16 @@ impl FakeMic {
             sink(block.clone());
         }
     }
+
+    async fn wait_active(&self, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.active.load(Ordering::Acquire) != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("microphone active count reached expected value");
+    }
 }
 
 fn speech_pcm(block_idx: u32) -> Vec<i16> {
@@ -271,6 +285,9 @@ async fn spaces_query_sorts_active_spaces_and_parses_http_date_clock_offset() {
             end: 1_800_000_300_000,
             state: ReelState::Sealed,
             parts: vec![ReelPart { t0: 0, dur: 300_000, lv: "AAAA".into(), file: blob }],
+            spoken: vec!["zh".into(), "en".into()],
+            shown: vec!["zh".into(), "en".into(), "th".into()],
+            terms: vec!["Zuzalu".into(), "ZuChiangMai".into()],
         },
         1_800_000_300_100,
     )
@@ -283,6 +300,9 @@ async fn spaces_query_sorts_active_spaces_and_parses_http_date_clock_offset() {
     assert_eq!(body_json["state"], "sealed");
     assert_eq!(body_json["mime"], "audio/ogg");
     assert_eq!(body_json["spaceName"], "Main Stage");
+    assert_eq!(body_json["spoken"], json!(["zh", "en"]));
+    assert_eq!(body_json["shown"], json!(["zh", "en", "th"]));
+    assert_eq!(body_json["terms"], json!(["Zuzalu", "ZuChiangMai"]));
 }
 
 #[test]
@@ -323,6 +343,9 @@ fn power_loss_ogg_part_truncates_to_last_valid_crc_page_and_stamps_eos() {
         start: 1_800_000_000_000,
         end: 1_800_000_001_000,
         state: ReelState::Recording,
+        spoken: vec!["zh".into()],
+        shown: vec!["zh".into(), "en".into()],
+        terms: vec!["ZuChiangMai".into()],
         ..ReelManifest::default()
     };
     fs::write(reel_dir.join("reel.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -350,6 +373,9 @@ fn power_loss_ogg_part_truncates_to_last_valid_crc_page_and_stamps_eos() {
     assert_eq!(saved.state, ReelState::Sealed);
     assert_eq!(saved.parts.len(), 1);
     assert_eq!(saved.parts[0].dur, expected_dur);
+    assert_eq!(saved.spoken, vec!["zh"]);
+    assert_eq!(saved.shown, vec!["zh", "en"]);
+    assert_eq!(saved.terms, vec!["ZuChiangMai"]);
 
     let empty_part = reel_dir.join("001.ogg.part");
     fs::write(&empty_part, b"corrupt").unwrap();
@@ -379,7 +405,47 @@ async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pa
     let mut app = App::with(cfg);
     let initial = app.until(|s| s.me.as_deref() == Some(ME)).await;
 
+    app.send(Command::VenueStart);
+    app.notice("city.none").await;
+
+    app.send(Command::Term {
+        said: "Zuzalu".into(),
+        written: Some([("zh".into(), "祖扎鲁".into())].into()),
+    });
+    app.send(Command::SaveTopic {
+        topic: Topic {
+            id: "longevity-summit".into(),
+            name: "Longevity Summit".into(),
+            terms: vec![Term {
+                said: "Cordis".into(),
+                written: [("zh".into(), "科迪斯".into())].into(),
+            }],
+            translation_terms: vec![TranslationPair {
+                source: "City Archive".into(),
+                target: "城邦档案馆".into(),
+            }],
+            ..Topic::default()
+        },
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(reply) = app.query(AppQuery::Topics).await
+                && let QueryValue::Topics(list) = reply.value
+                && list.iter().any(|t| t.id == "longevity-summit")
+                && list.iter().any(|t| t.pinned && t.terms_count >= 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("topics persisted before VenueStart");
+
     let mut setup = initial.setup.clone();
+    setup.spoken = vec!["zh".into(), "en".into()];
+    setup.shown = vec!["zh".into(), "en".into(), "th".into()];
+    setup.topics = vec!["longevity-summit".into()];
     setup.venue = VenueSetup {
         enabled: true,
         city: server.uri(),
@@ -394,11 +460,49 @@ async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pa
     };
     app.send(Command::Setup { setup });
 
-    let armed =
-        app.until(|s| s.venue.phase == VenuePhase::Armed && s.venue.spaces.len() == 2).await;
+    let loaded = app
+        .until(|s| {
+            s.venue.spaces.len() == 2
+                && !s.setup.venue.space.is_empty()
+                && s.setup.topics == vec!["longevity-summit".to_owned()]
+        })
+        .await;
+    assert_eq!(
+        loaded.venue.phase,
+        VenuePhase::Off,
+        "enabling Venue settings must keep VenuePhase::Off until Command::VenueStart"
+    );
+    assert_eq!(mic.opens.load(Ordering::Acquire), 0, "Setup must never auto-arm microphone");
+    assert_eq!(mic.active.load(Ordering::Acquire), 0);
+
+    app.send(Command::Start);
+    app.session(|s| s.is_some()).await;
+    mic.wait_active(1).await;
+    app.send(Command::VenueStart);
+    app.notice("recording.under_way").await;
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    mic.wait_active(0).await;
+
+    let mic_opens_before_venue = mic.opens.load(Ordering::Acquire);
+    app.send(Command::VenueStart);
+    let armed = app.until(|s| s.venue.phase == VenuePhase::Armed).await;
     assert_eq!(armed.venue.space_name, "Main Stage");
-    assert_eq!(mic.opens.load(Ordering::Acquire), 1);
+    assert_eq!(mic.opens.load(Ordering::Acquire), mic_opens_before_venue + 1);
     assert_eq!(mic.active.load(Ordering::Acquire), 1);
+
+    app.send(Command::Start);
+    app.notice("recording.under_way").await;
+    app.send(Command::HostArm {
+        event: Some(HostEvent {
+            city: server.uri(),
+            event: "zu://did:zu:organizer/ev/event/e1".into(),
+            title: "Talk".into(),
+            start: None,
+        }),
+        captions: true,
+    });
+    app.notice("recording.under_way").await;
 
     let mut block_idx = 0u32;
     for _ in 0..20 {
@@ -412,7 +516,6 @@ async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pa
 
     let capturing = app.until(|s| s.venue.phase == VenuePhase::Capturing).await;
     assert_eq!(capturing.venue.space_name, "Main Stage");
-    assert!(!tmp.path().join("tape").exists(), "Venue Mode must never write .tape2 files");
 
     let workshop_path = armed.venue.spaces[1].path.clone();
     let switch_started = Instant::now();
@@ -428,7 +531,7 @@ async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pa
     assert_eq!(switched.venue.space_name, "Workshop B");
     assert_eq!(
         mic.opens.load(Ordering::Acquire),
-        1,
+        mic_opens_before_venue + 1,
         "mid-stream space switch must keep existing microphone stream open"
     );
     assert_eq!(mic.active.load(Ordering::Acquire), 1);
@@ -477,11 +580,126 @@ async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pa
         for bytes in hold.files.values() {
             assert_eq!(&bytes[..4], b"OggS");
         }
+        for body in reels.bodies.values() {
+            let reel_json: serde_json::Value =
+                serde_json::from_str(&body.to_json().unwrap()).unwrap();
+            assert_eq!(reel_json["spoken"], json!(["zh", "en"]));
+            assert_eq!(reel_json["shown"], json!(["zh", "en", "th"]));
+            let terms: Vec<&str> = reel_json["terms"]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing terms in reel_json: {reel_json}"))
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            for expected in ["Zuzalu", "祖扎鲁", "Cordis", "科迪斯", "City Archive", "城邦档案馆"]
+            {
+                assert!(terms.contains(&expected), "missing term {expected} in {terms:?}");
+            }
+        }
     }
 
     app.send(Command::VenueResume);
     let resumed = app.until(|s| s.venue.phase == VenuePhase::Armed).await;
     assert_eq!(resumed.venue.paused_until_ms, None);
-    assert_eq!(mic.opens.load(Ordering::Acquire), 2);
+    assert_eq!(mic.opens.load(Ordering::Acquire), mic_opens_before_venue + 2);
     assert_eq!(mic.active.load(Ordering::Acquire), 1);
+
+    app.send(Command::VenueStop);
+    let stopped = app.until(|s| s.venue.phase == VenuePhase::Off).await;
+    assert_eq!(stopped.venue.phase, VenuePhase::Off);
+    assert_eq!(
+        mic.active.load(Ordering::Acquire),
+        0,
+        "Command::VenueStop must release microphone immediately"
+    );
+}
+
+#[tokio::test]
+async fn boot_with_venue_enabled_stays_off_and_uploads_recovered_spool_in_background() {
+    let _guard = STORE.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    signed_in();
+
+    let server = MockServer::start().await;
+    let city = VenueCity::default();
+    {
+        let mut hold = city.0.lock().unwrap();
+        hold.seed_space("main-stage", json!({ "name": "Main Stage", "order": 1 }), 100);
+    }
+    Mock::given(any()).respond_with(city.clone()).mount(&server).await;
+
+    let spool_dir = tmp.path().join(VENUE_SPOOL_DIR).join("1800000000000-crashboot");
+    fs::create_dir_all(&spool_dir).unwrap();
+    let format = named("meeting").unwrap();
+    let mut enc = Encoder::new(format).unwrap();
+    let delay = enc.delay().unwrap();
+    let part_path = spool_dir.join("0000.ogg.part");
+    {
+        let out_file = fs::File::create(&part_path).unwrap();
+        let mut ogg = OggOpus::new(out_file, format, delay).unwrap();
+        for b in 0..20u32 {
+            let floats: Vec<f32> =
+                speech_pcm(b).into_iter().map(|s| f32::from(s) / 32_768.0).collect();
+            let coded = enc.block(b, &floats).unwrap();
+            for pkt in opus_packets(&coded).unwrap() {
+                ogg.push(pkt).unwrap();
+            }
+        }
+    }
+    let crash_manifest = ReelManifest {
+        reel_key: "1800000000000-crashboot".into(),
+        city: server.uri(),
+        city_did: CITY.into(),
+        space: format!("{ORGANIZER}~main-stage"),
+        space_name: "Main Stage".into(),
+        start: 1_800_000_000_000,
+        end: 1_800_000_002_000,
+        state: ReelState::Recording,
+        spoken: vec!["zh".into()],
+        shown: vec!["zh".into(), "en".into()],
+        terms: vec!["RecoveredTerm".into()],
+        ..ReelManifest::default()
+    };
+    fs::write(spool_dir.join("reel.json"), serde_json::to_vec(&crash_manifest).unwrap()).unwrap();
+
+    let mut persisted = Setup::initial();
+    persisted.venue = VenueSetup {
+        enabled: true,
+        city: server.uri(),
+        space: format!("{ORGANIZER}~main-stage"),
+        space_name: "Main Stage".into(),
+        quiet_hours_on: false,
+        stage_view: true,
+        ..VenueSetup::default()
+    };
+    fs::write(tmp.path().join("settings.json"), serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+    let mic = FakeMic::default();
+    let mut cfg = config_on(tmp.path(), &server.uri());
+    cfg.hear = mic.hear();
+    let mut app = App::with(cfg);
+
+    let synced = app
+        .until(|s| {
+            s.me.as_deref() == Some(ME) && s.venue.spaces.len() == 1 && s.venue.synced_reels == 1
+        })
+        .await;
+    assert_eq!(synced.venue.phase, VenuePhase::Off, "boot must never auto-enter VenuePhase::Armed");
+    assert_eq!(mic.opens.load(Ordering::Acquire), 0, "boot must never open microphone");
+    assert_eq!(mic.active.load(Ordering::Acquire), 0);
+
+    let hold = city.0.lock().unwrap();
+    let reels = hold.current(&Query {
+        ty: Some(REEL_TYPE.into()),
+        to: Some(CITY.into()),
+        ..Query::default()
+    });
+    assert_eq!(reels.records.len(), 1);
+    let body_json: serde_json::Value =
+        serde_json::from_str(&reels.bodies.values().next().unwrap().to_json().unwrap()).unwrap();
+    assert_eq!(body_json["state"], "sealed");
+    assert_eq!(body_json["spoken"], json!(["zh"]));
+    assert_eq!(body_json["shown"], json!(["zh", "en"]));
+    assert_eq!(body_json["terms"], json!(["RecoveredTerm"]));
+    assert_eq!(hold.files.len(), 1);
 }

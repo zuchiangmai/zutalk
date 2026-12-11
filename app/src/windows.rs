@@ -1416,9 +1416,10 @@ impl PowerPolicy {
     /// Computes system-awake (`recording || venue_active_not_paused`) and display-awake
     /// (`state.captions || venue_stage_view`) flags.
     pub const fn from_state(state: &State, recording: bool) -> Self {
-        let venue_active_not_paused = state.setup.venue.enabled
-            && matches!(state.venue.phase, VenuePhase::Armed | VenuePhase::Capturing);
-        let venue_stage_view = state.setup.venue.enabled && state.setup.venue.stage_view;
+        let venue_active_not_paused =
+            matches!(state.venue.phase, VenuePhase::Armed | VenuePhase::Capturing);
+        let venue_stage_view =
+            !matches!(state.venue.phase, VenuePhase::Off) && state.setup.venue.stage_view;
         Self {
             system_awake: recording || venue_active_not_paused,
             display_awake: state.captions || venue_stage_view,
