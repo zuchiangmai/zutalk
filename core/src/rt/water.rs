@@ -416,13 +416,16 @@ pub fn sample(
             });
             // Resuming from a pause gives each stage a fresh clock so paused duration is never
             // counted as idle time.
-            let moved_ms = if (before.paused && !paused) || reopened_lane {
-                now_ms
-            } else {
-                match before.marks.iter().find(|m| m.stage == stage) {
-                    Some(prev) if prev.at == pos => prev.moved_ms,
-                    _ => now_ms,
+            let previous = before.marks.iter().find(|m| m.stage == stage && m.at == pos);
+            let (moved_ms, why) = match previous {
+                Some(prev) if (paused || !before.paused) && !reopened_lane => {
+                    match (stage, prev.why, why) {
+                        (Stage::Heard(_), "quiet", "") => (now_ms, "resuming"),
+                        (Stage::Heard(_), "resuming", "") => (prev.moved_ms, "resuming"),
+                        _ => (prev.moved_ms, why),
+                    }
                 }
+                _ => (now_ms, why),
             };
             Mark { stage, at: pos, moved_ms, why, ended }
         })
@@ -508,6 +511,13 @@ pub fn judge(water: &Water, budgets: &[Budget]) -> Vec<Verdict> {
 
             let behind = upstream_at(water, mark.stage, budget.upstream)
                 .map_or(0, |up| up.saturating_sub(mark.at));
+            let behind = match (mark.stage, mark.why) {
+                (Stage::Heard(_), "quiet") => 0,
+                (Stage::Heard(_), "resuming") => {
+                    behind.min(water.now_ms.saturating_sub(mark.moved_ms))
+                }
+                _ => behind,
+            };
             let idle = if behind > 0 { water.now_ms.saturating_sub(mark.moved_ms) } else { 0 };
 
             if let Some(stalled_ms) = budget.stalled_ms

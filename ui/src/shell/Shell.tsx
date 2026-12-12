@@ -3,6 +3,7 @@ import type { LibraryFilter } from '$proto/LibraryFilter';
 import {
   clock,
   diagnose,
+  elapsedSource,
   go,
   importFiles,
   isSettingsRoute,
@@ -84,6 +85,7 @@ function extractDroppedPaths(dt: DataTransfer | null | undefined): string[] {
 export function Shell() {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
+  const liveElapsedMs = useSource(elapsedSource);
   const progress = useSource(progressSource);
   const route = useSource(routeSource);
   const notices = useSource(noticesSource);
@@ -109,10 +111,10 @@ export function Shell() {
   const summaryQuery = useQuery({ view: 'LibrarySummary', tz_offset_min: tzOffsetMin });
 
   useEffect(() => {
-    if (!session && !venueCapturing) return;
+    if (!venueCapturing) return;
     const id = setInterval(() => setNowMs(Date.now()), SIDEBAR_CLOCK_TICK_MS);
     return () => clearInterval(id);
-  }, [session, venueCapturing]);
+  }, [venueCapturing]);
 
   useEffect(() => {
     if (state && !state.setup.venue.enabled && venueSelected) {
@@ -202,7 +204,6 @@ export function Shell() {
     };
   }, []);
 
-  const liveElapsedMs = session ? Math.max(0, nowMs - session.started) : 0;
   const captionsClickThrough = Boolean(
     state?.captions && activeStyle(state.setup.caption).click_through,
   );

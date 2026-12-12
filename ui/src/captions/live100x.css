@@ -232,10 +232,9 @@
 }
 
 .live-follow-btn {
-  position: absolute;
-  right: 24px;
-  bottom: 18px;
-  z-index: 15;
+  align-self: flex-end;
+  flex: none;
+  margin: 0 18px 8px;
   min-height: 44px;
   height: 44px;
   padding: 0 18px;

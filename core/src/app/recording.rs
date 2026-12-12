@@ -1289,7 +1289,10 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     let _ = stamped; // dropped: only the first block stamps the recording clock origin
                     sink_capture_gauge.set(u64::from(block.t_ms) + BLOCK_MS);
                     if *sink_mode.borrow() == Mode::Recording {
-                        sink_level.set(SoundLevel::of(&block.pcm));
+                        sink_level.set(SoundLevel {
+                            at_ms: Some(block.t_ms + BLOCK_MS as u32),
+                            ..SoundLevel::of(&block.pcm)
+                        });
                     }
                     if kept {
                         let ok = match &tape_wait {

@@ -8,6 +8,7 @@ import {
   go,
   langName,
   langSource,
+  overviewSource,
   pick,
   progressSource,
   send,
@@ -23,6 +24,8 @@ import { Button, Card, Pill, Tag } from '../ds/primitives';
 import { findWriting, refineStatusView } from '../ds/stateView';
 import { FileArchiveCard } from './FileArchiveCard';
 import { TranscriptList } from './TranscriptList';
+import { RecordingOverview } from './RecordingOverview';
+import type { Overview } from '../bus/monitor';
 import { exportExtension, exportLabel, exportersFor } from './exports';
 
 /** Ordered pipeline stages of post-recording refinement (`core/src/record/`). */
@@ -40,6 +43,7 @@ function isKeyError(code?: string): boolean {
 
 export type ResultViewProps = {
   recording: RecordingView;
+  overview?: Overview | null;
   progressRefine?: Writing | null;
   progressRefines?: readonly Writing[];
   progressImports?: readonly Writing[];
@@ -69,6 +73,7 @@ export type ResultViewProps = {
 /** Pure presentational post-recording Result & Refine page (Result.dc.html + Refine.dc.html). */
 export function ResultView({
   recording,
+  overview,
   progressRefine = null,
   progressRefines = [],
   progressImports = [],
@@ -248,6 +253,7 @@ export function ResultView({
           </div>
         </div>
 
+        {overview?.id === row.id && <RecordingOverview data={overview} />}
         <div className="result-status" role="status">
           {refineView.kind === 'refining' && (
             <>
@@ -350,6 +356,7 @@ export function ResultView({
 export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEvent }) {
   const state = useSource(stateSource);
   const progress = useSource(progressSource);
+  const overview = useSource(overviewSource);
   useSource(langSource);
   const recQuery = useQuery({ view: 'Recording', id });
 
@@ -393,6 +400,7 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
 
   return (
     <ResultView
+      overview={overview}
       key={recording.row.id}
       recording={recording}
       progressRefine={progress.refine}

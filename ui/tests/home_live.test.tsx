@@ -361,11 +361,13 @@ describe('levelBarHeights and resolveLiveAnchor', () => {
     expect(silent).toHaveLength(LEVEL_BARS_COUNT);
     expect(silent.every((v) => v === 0.2)).toBe(true);
 
-    const loud = levelBarHeights({ rms: 0.8, peak: 1.0 }, false);
-    expect(loud[2]).toBeGreaterThan(0.8);
+    const quiet = levelBarHeights({ rms: 4, peak: 12 }, false);
+    expect(quiet).toEqual(silent);
+    const loud = levelBarHeights({ rms: 16384, peak: 32000 }, false);
+    expect(loud.at(-1)).toBeGreaterThan(0.8);
     expect(loud.every((v) => v >= 0.2 && v <= 1.0)).toBe(true);
 
-    const paused = levelBarHeights({ rms: 0.9, peak: 1.0 }, true);
+    const paused = levelBarHeights({ rms: 16384, peak: 32000 }, true);
     expect(paused.every((v) => v === 0.2)).toBe(true);
   });
 
@@ -572,7 +574,8 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
       />,
     );
 
-    expect(screen.getByText('No key for live text')).toBeTruthy();
+    expect(screen.getByText('No key for live text', { selector: 'p' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /reconnect/i })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(onSignIn).toHaveBeenCalledTimes(1);
 

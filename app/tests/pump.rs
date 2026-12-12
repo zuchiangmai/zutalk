@@ -352,7 +352,7 @@ async fn a_window_that_joins_late_gets_the_state_and_every_signals_latest() {
         viewers: 0,
         event_title: None,
     }));
-    regs.level.set(SoundLevel { peak: 500, rms: 200 });
+    regs.level.set(SoundLevel { peak: 500, rms: 200, at_ms: Some(100) });
     let mut water = Water::default();
     water.now_ms = 1000;
     regs.water.set(water);
@@ -387,7 +387,7 @@ async fn a_window_that_joins_late_gets_the_state_and_every_signals_latest() {
 
     // Subsequent updates arrive one per set and report pushed frame seq.
     regs.frame.set(Frame { t_audio: 200, columns: Vec::new() });
-    regs.level.set(SoundLevel { peak: 900, rms: 300 });
+    regs.level.set(SoundLevel { peak: 900, rms: 300, at_ms: Some(200) });
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let all = sink.take();

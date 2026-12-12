@@ -15,7 +15,7 @@ import {
   go,
   isRtlLang,
   langName,
-  levelSource,
+  meterSource,
   openIdentitySheet,
   say,
   send,
@@ -36,12 +36,13 @@ import { TopBar } from '../shell/TopBar';
 import { lowQuotaMinutes } from './SettingsPage';
 import { shortenAudienceLink } from './HostPage';
 import { LiveCaptions } from './LiveCaptions';
+import { resolveAudioInputTrigger } from './AudioInputMenu';
+import { RecordingMonitor } from './RecordingMonitor';
+import { captionsDisabled, levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
+export { LEVEL_BARS_COUNT, levelBarHeights } from '../bus/monitor';
 
 /** Stopwatch display interval in ms so live clock seconds tick steadily without jitter (P3.md §3.4). */
 export const CLOCK_TICK_MS = 250;
-
-/** Number of vertical bars in the floating capsule audio level meter (P3.md §3.4, zt.css). */
-export const LEVEL_BARS_COUNT = 5;
 
 const LIVE_FONT_MIN_PX = 18;
 const LIVE_FONT_MAX_PX = 44;
@@ -51,22 +52,6 @@ export const LIVE_FONT_DEFAULT_PX = 26;
 export const LIVE_FONT_STORAGE_KEY = 'zutalk.live.fontPx';
 
 const LIVE_SCROLL_DETACH_PX = 60;
-
-const LEVEL_BAR_MIN_SCALE = 0.2;
-const LEVEL_BAR_WEIGHTS = [0.55, 0.82, 1.0, 0.85, 0.6] as const;
-
-/** Maps live audio Level (rms/peak) to 5 normalized bar scales in [0.2, 1.0]; pauses at rest. */
-export function levelBarHeights(level: Level, paused: boolean): number[] {
-  if (paused) {
-    return Array.from({ length: LEVEL_BARS_COUNT }, () => LEVEL_BAR_MIN_SCALE);
-  }
-  const energy = Math.max(0, Math.min(1, level.rms * 0.7 + level.peak * 0.3));
-  return LEVEL_BAR_WEIGHTS.map((weight) => {
-    const scaled =
-      LEVEL_BAR_MIN_SCALE + (1 - LEVEL_BAR_MIN_SCALE) * Math.min(1, energy * weight * 1.25);
-    return Number(scaled.toFixed(3));
-  });
-}
 
 export type LiveAnchor = {
   at_ms: number;
@@ -146,6 +131,9 @@ export type LiveViewProps = {
   session: Session;
   frame: Frame | null;
   level: Level;
+  reading?: MeterReading | null;
+  device?: string;
+  system?: boolean;
   notes: readonly Note[];
   elapsedMs: number;
   captionsOpen: boolean;
@@ -173,20 +161,14 @@ export type LiveViewProps = {
   onOpenSettings?: () => void;
 };
 
-const SETUP_AUDIO_ONLY_CODES = new Set([
-  'captions.no_key',
-  'keys.none',
-  'keys.quota',
-  'keys.quota.daily',
-  'keys.refused',
-  'id.refused',
-]);
-
 /** Pure props Live recording view with paired bilingual scrollback, A-/A+ zoom, M hotkey, and LiveNotes rail. */
 export function LiveView({
   session,
   frame,
   level,
+  reading,
+  device = t('device.default'),
+  system = false,
   notes,
   elapsedMs,
   captionsOpen,
@@ -230,7 +212,10 @@ export function LiveView({
   const statusText = statusDetail
     ? `${t(statusView.labelKey)} · ${statusDetail}`
     : t(statusView.labelKey);
-  const bars = levelBarHeights(level, paused);
+  const input = reading ?? {
+    bars: levelBarHeights(level, paused), quiet: paused || level.rms <= QUIET_RMS,
+    at: elapsedMs, review: false, rms: paused ? 0 : level.rms,
+  };
 
   const updateFontPx = (nextPx: number) => {
     const clamped = clampLiveFontPx(nextPx);
@@ -466,38 +451,40 @@ export function LiveView({
               {audioOnlyWhy !== null && (
                 <div className="live-audio-only">
                   <p className="live-audio-only-text">{word('code', audioOnlyWhy)}</p>
-                  <div className="live-audio-only-actions">
-                    {SETUP_AUDIO_ONLY_CODES.has(audioOnlyWhy) ? (
-                      <Button
-                        size="lg"
-                        className="live-audio-only-btn"
-                        onClick={() => {
-                          if (!signedIn && audioOnlyWhy === 'captions.no_key') {
-                            onSignIn?.();
-                          } else {
-                            onOpenSettings?.();
-                          }
-                        }}
-                      >
-                        {!signedIn && audioOnlyWhy === 'captions.no_key'
-                          ? t('signin')
-                          : t('nav.settings')}
-                      </Button>
-                    ) : (
-                      <>
+                  {audioOnlyWhy !== 'captions.off' && audioOnlyWhy !== 'file' && (
+                    <div className="live-audio-only-actions">
+                      {captionsDisabled(audioOnlyWhy) ? (
                         <Button
                           size="lg"
                           className="live-audio-only-btn"
-                          onClick={onReconnect}
+                          onClick={() => {
+                            if (!signedIn && audioOnlyWhy === 'captions.no_key') {
+                              onSignIn?.();
+                            } else {
+                              onOpenSettings?.();
+                            }
+                          }}
                         >
-                          {t('reconnect')}
+                          {!signedIn && audioOnlyWhy === 'captions.no_key'
+                            ? t('signin')
+                            : t('nav.settings')}
                         </Button>
-                        <Pill className="live-audio-only-btn" onClick={() => onOpenSettings?.()}>
-                          {t('nav.settings')}
-                        </Pill>
-                      </>
-                    )}
-                  </div>
+                      ) : (
+                        <>
+                          <Button
+                            size="lg"
+                            className="live-audio-only-btn"
+                            onClick={onReconnect}
+                          >
+                            {t('reconnect')}
+                          </Button>
+                          <Pill className="live-audio-only-btn" onClick={() => onOpenSettings?.()}>
+                            {t('nav.settings')}
+                          </Pill>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -617,7 +604,7 @@ export function LiveView({
                       layout="Reading"
                       keepLines={canPairPending ? 0 : 6}
                       variant="stacked"
-                      onReconnect={onReconnect}
+                      onReconnect={session.status.is === 'AudioOnly' ? undefined : onReconnect}
                     />
                   )}
                 </>
@@ -672,7 +659,7 @@ export function LiveView({
                       columns={columns}
                       layout="Reading"
                       variant="columns"
-                      onReconnect={onReconnect}
+                      onReconnect={session.status.is === 'AudioOnly' ? undefined : onReconnect}
                     />
                   )}
                 </>
@@ -687,33 +674,30 @@ export function LiveView({
           )}
 
           <div className="capsule">
-            <span className="dot live" />
-            <span className="clock">{clock(elapsedMs)}</span>
-            <span className="meter" aria-hidden="true">
-              {bars.map((scale, idx) => (
-                <i key={idx} style={{ transform: `scaleY(${scale})` }} />
-              ))}
-            </span>
-            <span className="status" role="status">
-              {statusText}
-            </span>
+            <div className="record-time">
+              <span className="dot live" />
+              <span className="clock">{clock(elapsedMs)}</span>
+              <span className="record-sr" role="status">{statusText}</span>
+            </div>
+            <RecordingMonitor status={session.status} input={input} device={device}
+              system={system} onReconnect={onReconnect} />
+            <div className="record-actions">
+              <Pill onClick={handleMark}>
+                <Icon name="flag" size="s" />
+                {t('mark')}
+              </Pill>
 
-            <Pill onClick={handleMark}>
-              <Icon name="flag" size="s" />
-              {t('mark')}
-              <span className="kbd">M</span>
-            </Pill>
+              {paused ? (
+                <Pill onClick={onResume}><Icon name="play" size="s" />{t('resume')}</Pill>
+              ) : (
+                <Pill onClick={onPause}><Icon name="pause" size="s" />{t('pause')}</Pill>
+              )}
 
-            {paused ? (
-              <Pill onClick={onResume}>{t('resume')}</Pill>
-            ) : (
-              <Pill onClick={onPause}>{t('pause')}</Pill>
-            )}
-
-            <Button onClick={() => onStop(session.id)}>
-              <Icon name="stop" size="s" filled />
-              {t('stop')}
-            </Button>
+              <Button onClick={() => onStop(session.id)}>
+                <Icon name="stop" size="s" filled />
+                {t('stop')}
+              </Button>
+            </div>
           </div>
         </div>
 
@@ -830,8 +814,7 @@ export function LivePage() {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const frame = useSource(frameSource);
-  const level = useSource(levelSource);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const reading = useSource(meterSource);
   const [extraBackChunks, setExtraBackChunks] = useState<{ id: string; count: number }>({
     id: '',
     count: 1,
@@ -890,13 +873,6 @@ export function LivePage() {
     return merged;
   }, [session, earliestLoadedChunk, chunk0, extraChunkStates]);
 
-  useEffect(() => {
-    if (!session) return;
-    setNowMs(Date.now());
-    const id = setInterval(() => setNowMs(Date.now()), CLOCK_TICK_MS);
-    return () => clearInterval(id);
-  }, [session]);
-
   if (!session) {
     return (
       <section className="stage">
@@ -906,13 +882,17 @@ export function LivePage() {
     );
   }
 
-  const elapsedMs = Math.max(0, nowMs - session.started);
+  const elapsedMs = reading?.at ?? 0;
+  const source = state && resolveAudioInputTrigger(state.setup, state.devices);
 
   return (
     <LiveView
       session={session}
       frame={frame}
-      level={level}
+      level={{ rms: reading?.rms ?? 0, peak: 0 }}
+      reading={reading}
+      device={source?.label}
+      system={source?.micMuted}
       notes={recQuery.data?.notes ?? []}
       elapsedMs={elapsedMs}
       captionsOpen={state?.captions ?? false}

@@ -12,6 +12,9 @@ import { EMPTY, mockBus } from '../dev/mock';
 import { importFiles, listenFileDrop, pickImportPaths, removeWithUndo, send } from '../src/bus/act';
 import {
   EMPTY_PROGRESS,
+  elapsedSource,
+  meterSource,
+  overviewSource,
   frameSource,
   levelSource,
   NOTICE_MAX_ITEMS,
@@ -107,6 +110,31 @@ describe('bus channel and state semantics', () => {
     };
     take({ kind: 'Signal', is: { seq: 4, signal: { of: 'Session', is: session } } });
     expect(sessionSource.getSnapshot()).toBe(session);
+  });
+
+  it('uses the capture clock and releases the previous overview at the next session', () => {
+    const session: Session = {
+      id: 'first', started: 100, status: { is: 'Recording' }, outbound: false,
+      viewers: 0, event_title: null,
+    };
+    const change = (seq: number, is: Session | null) =>
+      take({ kind: 'Signal', is: { seq, signal: { of: 'Session', is } } });
+    const block = (seq: number, at_ms: number) =>
+      take({ kind: 'Signal', is: { seq, signal: { of: 'Level', is: { rms: 900, peak: 4600, at_ms } } } });
+    change(1, session);
+    block(1, 2100);
+    change(2, { ...session, status: { is: 'Paused' } });
+    block(2, 900000);
+    expect(elapsedSource.getSnapshot()).toBe(2000);
+    expect(meterSource.getSnapshot()?.rms).toBe(0);
+    change(3, session);
+    block(3, 2200);
+    change(4, null);
+    expect(overviewSource.getSnapshot()).toMatchObject({ id: 'first', duration: 2200 });
+    expect(meterSource.getSnapshot()).toBeNull();
+    change(5, { ...session, id: 'second' });
+    expect(overviewSource.getSnapshot()).toBeNull();
+    expect(elapsedSource.getSnapshot()).toBe(0);
   });
 
   it('keeps Session, Progress, and Stats untouched by State replacement', () => {

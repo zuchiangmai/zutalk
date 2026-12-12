@@ -235,6 +235,13 @@ impl Speech {
         Self { duration_ms: spec.duration_ms, words, sentences, block_loud, block_word }
     }
 
+    /// Replace a span with quiet input and no service tokens, retaining capture timestamps.
+    pub fn silence(&mut self, start_ms: u32, end_ms: u32) {
+        let blocks = (start_ms / BLOCK_MS) as usize..(end_ms / BLOCK_MS) as usize;
+        self.block_loud[blocks.clone()].fill(false);
+        self.block_word[blocks].fill(u32::MAX);
+    }
+
     /// Whether the 100 ms block `block_idx` falls inside spoken audio.
     pub fn is_loud(&self, block_idx: usize) -> bool {
         self.block_loud.get(block_idx).copied().unwrap_or(false)

@@ -20,6 +20,9 @@ export type IconName =
   | 'maximize'
   | 'notes'
   | 'captions'
+  | 'captions-off'
+  | 'captions-wait'
+  | 'captions-alert'
   | 'more'
   | 'flag'
   | 'stop'
@@ -109,6 +112,9 @@ const PATHS: Record<IconName, ReactNode> = {
   ),
   maximize: <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />,
   notes: <path d="M4 20h4L19 9l-4-4L4 16v4M14 6l4 4" />,
+  'captions-off': <path d="m3 3 18 18M8 5h11a2 2 0 0 1 2 2v10M3 7v10a2 2 0 0 0 2 2h11M7 14h3M14 10h3" />,
+  'captions-wait': <path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-5 3V6a2 2 0 0 1 2-2ZM8 11h.1M12 11h.1M16 11h.1" />,
+  'captions-alert': <path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-5 3V6a2 2 0 0 1 2-2ZM12 7.5v4M12 14.5h.01" />,
   captions: (
     <>
       <rect x="3" y="6" width="18" height="12" rx="3" />

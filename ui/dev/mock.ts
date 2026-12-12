@@ -1561,7 +1561,7 @@ export function mockBus(recording = false, preview = false): Bus {
             emitFrame(talk(elapsed, langs.length ? langs : ['zh', 'en']));
           }
           const wave = 0.25 + 0.55 * Math.abs(Math.sin(tick * 0.45));
-          emitLevel({ rms: Number(wave.toFixed(3)), peak: Number(Math.min(1, wave * 1.25).toFixed(3)) });
+          emitLevel({ at_ms: elapsed, rms: Math.round(32768 * wave ** 4), peak: Math.round(32768 * wave ** 2) });
           if (tick % 10 === 0) {
             const nowMs = Date.now();
             emitWater({

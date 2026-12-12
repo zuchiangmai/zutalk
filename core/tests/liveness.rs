@@ -712,6 +712,7 @@ async fn the_level_follows_the_sound_and_falls_to_nothing_when_paused() {
     // First sentence begins at 500 ms (`LEAD_SILENCE_MS`); at ~1,000 ms blocks are loud (~8000).
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     let (seq_loud, loud) = bench.outlet().level.now();
+    assert!(matches!(loud.at_ms, Some(800..=1_100)));
     assert!(seq_loud > 0, "outlet.level must be written per block");
     assert!(loud.peak >= 7_000 && loud.rms >= 6_000, "expected loud level, got {loud:?}");
 
@@ -733,15 +734,15 @@ async fn the_level_follows_the_sound_and_falls_to_nothing_when_paused() {
     bench.send(Command::Pause);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let (seq_paused, paused_lvl) = bench.outlet().level.now();
-    assert_eq!(*paused_lvl, zutalk_core::app::proto::Level { peak: 0, rms: 0 });
+    assert_eq!(*paused_lvl, zutalk_core::app::proto::Level::default());
 
     tokio::time::sleep(Duration::from_millis(3_000)).await;
     let (seq_paused_after, paused_after) = bench.outlet().level.now();
     assert_eq!(seq_paused_after, seq_paused, "level seq must not advance while paused");
-    assert_eq!(*paused_after, zutalk_core::app::proto::Level { peak: 0, rms: 0 });
+    assert_eq!(*paused_after, zutalk_core::app::proto::Level::default());
 
     bench.stop_recording().await;
-    assert_eq!(*bench.outlet().level.now().1, zutalk_core::app::proto::Level { peak: 0, rms: 0 });
+    assert_eq!(*bench.outlet().level.now().1, zutalk_core::app::proto::Level::default());
     tokio::time::sleep(Duration::from_millis(200)).await;
     bench.finish();
 }
@@ -1894,6 +1895,35 @@ async fn paused_the_water_says_so_and_nothing_moves() {
     let cap_after = resumed.marks.iter().find(|m| m.stage == Stage::Capture).unwrap().at;
     assert!(cap_after > cap_before + 3_000, "Capture must advance again after resume");
 
+    bench.stop_recording().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.finish();
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_quiet_input_after_resume_keeps_captions_ready_for_the_next_speaker() {
+    let _store = STORE.lock().await;
+    let mut speech = Speech::build(SpeechSpec::standard(210_000));
+    speech.silence(5_000, 185_000);
+    let mut opts = BenchOptions::new(speech);
+    opts.tape = TapeMode::Counting;
+    let bench = Bench::start(opts).await;
+    bench.setup(&["en", "zh"], &["en", "zh"]).await;
+    bench.start_recording().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    bench.send(Command::Pause);
+    tokio::time::sleep(Duration::from_secs(900)).await;
+    bench.send(Command::Resume);
+    tokio::time::sleep(Duration::from_secs(179)).await;
+    let (_, quiet) = bench.outlet().water.now();
+    let at = |stage| quiet.marks.iter().find(|m| m.stage == stage).unwrap().at;
+    assert!(at(Stage::Capture) > 180_000 && at(Stage::Tape) > 180_000);
+    assert!(at(Stage::Heard(0)) < 10_000);
+    assert_eq!(bench.seen().count("lane.kick"), 0);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(bench.service.dials(), 1);
+    let seen = bench.word_seen();
+    assert!(bench.speech.words.iter().zip(seen).any(|(w, t)| w.start_ms >= 185_000 && t.is_some()));
     bench.stop_recording().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     bench.finish();

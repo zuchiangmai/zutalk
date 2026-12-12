@@ -12,6 +12,7 @@ import type { State } from '$proto/State';
 import type { Tally } from '$proto/Tally';
 import type { Water } from '$proto/Water';
 import { dispatchIdentityEvent, resetIdentitySheet } from './identity';
+import { InputMonitor, type MeterReading, type Overview } from './monitor';
 import { queryCache } from './query';
 import { navigate, resetRoute, setLeaveHostArmHook } from './route';
 import { createCell, type Source } from './source';
@@ -112,6 +113,10 @@ const stateCell = createCell<State | null>(null);
 const frameCell = createCell<Frame | null>(null);
 const sessionCell = createCell<Session | null>(null);
 const levelCell = createCell<Level>(EMPTY_LEVEL);
+let monitor: InputMonitor | null = null;
+const meterCell = createCell<MeterReading | null>(null);
+const elapsedCell = createCell(0);
+const overviewCell = createCell<Overview | null>(null);
 const progressCell = createCell<Progress>(EMPTY_PROGRESS);
 const waterCell = createCell<Water | null>(null);
 const statsCell = createCell<Tally | null>(null);
@@ -126,6 +131,9 @@ export const stateSource: Source<State | null> = stateCell;
 export const frameSource: Source<Frame | null> = frameCell;
 export const sessionSource: Source<Session | null> = sessionCell;
 export const levelSource: Source<Level> = levelCell;
+export const meterSource: Source<MeterReading | null> = meterCell;
+export const elapsedSource: Source<number> = elapsedCell;
+export const overviewSource: Source<Overview | null> = overviewCell;
 export const progressSource: Source<Progress> = progressCell;
 export const waterSource: Source<Water | null> = waterCell;
 export const statsSource: Source<Tally | null> = statsCell;
@@ -210,10 +218,20 @@ export function getBus(): Bus | null {
 function applySignal(signal: Signal): void {
   switch (signal.of) {
     case 'Frame':
+      if (signal.is && monitor) monitor.frame(signal.is);
       frameCell.set(signal.is);
       break;
     case 'Session': {
       const prev = sessionCell.getSnapshot();
+      if (signal.is?.id !== prev?.id) {
+        overviewCell.set(!signal.is && monitor ? monitor.finish() : null);
+        monitor = signal.is ? new InputMonitor(signal.is.id) : null;
+        meterCell.set(null);
+        elapsedCell.set(0);
+      } else if (signal.is?.status.is === 'Paused' && monitor) {
+        monitor.pause();
+        meterCell.set(monitor.read());
+      }
       sessionCell.set(signal.is);
       if (!prev && signal.is) {
         const host = stateCell.getSnapshot()?.host;
@@ -231,9 +249,17 @@ function applySignal(signal: Signal): void {
       }
       break;
     }
-    case 'Level':
+    case 'Level': {
+      const session = sessionCell.getSnapshot();
+      if (session && monitor && signal.is.at_ms && session.status.is !== 'Paused') {
+        monitor.level(signal.is, session.status);
+        const reading = monitor.read();
+        meterCell.set(reading);
+        elapsedCell.set(Math.floor(reading.at / 1000) * 1000);
+      }
       levelCell.set(signal.is);
       break;
+    }
     case 'Progress':
       progressCell.set(signal.is);
       break;
@@ -482,6 +508,10 @@ export function resetChannel(): void {
   frameCell.set(null);
   sessionCell.set(null);
   levelCell.set(EMPTY_LEVEL);
+  monitor = null;
+  meterCell.set(null);
+  elapsedCell.set(0);
+  overviewCell.set(null);
   progressCell.set(EMPTY_PROGRESS);
   waterCell.set(null);
   statsCell.set(null);

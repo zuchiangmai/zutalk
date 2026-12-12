@@ -462,11 +462,15 @@ pub struct Session {
 }
 
 /// Peak and RMS amplitude of the latest 100 ms audio block, or zero while paused or idle.
+/// Recording blocks include their end on the capture clock. Idle and venue meters omit it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct Level {
     pub peak: u16,
     pub rms: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub at_ms: Option<u32>,
 }
 
 impl Level {
@@ -483,7 +487,7 @@ impl Level {
             sum_sq += u64::from(amp) * u64::from(amp);
         }
         let rms = (sum_sq as f64 / pcm.len() as f64).sqrt().round() as u16;
-        Self { peak, rms }
+        Self { peak, rms, at_ms: None }
     }
 }
 

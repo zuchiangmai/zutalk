@@ -430,7 +430,7 @@ describe('I8 UI scale & fault visibility acceptance', () => {
               is: {
                 id: 'fault-rec',
                 started: Date.now(),
-                status: { is: 'AudioOnly', why: 'captions.no_key' },
+                status: { is: 'AudioOnly', why: 'offline' },
                 outbound: false,
                 viewers: 0,
                 event_title: null,
@@ -456,11 +456,11 @@ describe('I8 UI scale & fault visibility acceptance', () => {
         });
       });
 
-      expect(screen.getByText('Recording · audio only · No key for live text')).toBeTruthy();
+      expect(screen.getByText('Recording · audio only · Offline')).toBeTruthy();
       expect(screen.getByText(/Stalled · The service stopped answering/)).toBeTruthy();
       expect(screen.getByText(/Disconnected · Offline/)).toBeTruthy();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+      fireEvent.click(screen.getByRole('button', { name: /Click to reconnect captions/ }));
       expect(sent).toContainEqual({ do: 'Reconnect' });
 
       // 2. Stop session -> transitions to ResultPage -> Failed('keys.async_refused') visible + Try again + Open settings

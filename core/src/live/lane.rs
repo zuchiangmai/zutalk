@@ -690,6 +690,7 @@ struct Conn<K> {
 
 impl<K> Drop for Conn<K> {
     fn drop(&mut self) {
+        self.lane.gauges.heard.because("");
         // Text is accounted for as far as the service got, not as far as it was sent.
         if self.feed.sent > 0 {
             self.lane.edge = self.lane.edge.min(self.feed.capture(self.feed.heard));
@@ -877,6 +878,7 @@ impl<K: Keys> Conn<K> {
             if self.feed.gated {
                 let preroll: Vec<Arc<Block>> = self.feed.preroll.drain(..).collect();
                 self.feed.gated = false;
+                self.lane.gauges.heard.because("");
                 for prior in preroll {
                     self.send_audio_block(&prior).await?;
                 }
@@ -891,6 +893,7 @@ impl<K: Keys> Conn<K> {
                 return self.check_tail_and_cap(pause).await;
             }
             self.feed.gated = true;
+            self.lane.gauges.heard.because("quiet");
             self.feed.preroll.clear();
             self.feed.preroll.push_back(block);
             self.lane.gauges.sent.set(u64::from(self.lane.edge));

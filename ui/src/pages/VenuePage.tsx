@@ -22,12 +22,8 @@ import { Button, Pill, Tag } from '../ds/primitives';
 import { QrCode } from '../ds/QrCode';
 import { shortenAudienceLink } from './HostPage';
 import { LiveCaptions } from './LiveCaptions';
-import { CLOCK_TICK_MS, levelBarHeights } from './LivePage';
-
-function normalizeLevel(level: Level): Level {
-  const norm = (v: number) => (v > 1 ? Math.min(1, v / 16_384) : Math.max(0, v));
-  return { peak: norm(level.peak), rms: norm(level.rms) };
-}
+import { CLOCK_TICK_MS } from './LivePage';
+import { barScale } from '../bus/monitor';
 
 function formatMinuteOfDay(min: number): string {
   const clamped = ((Math.floor(min) % 1440) + 1440) % 1440;
@@ -123,7 +119,7 @@ export function VenueView({
   const venue = state.venue;
   const stageView = venueSetup.stage_view;
   const isMicOff = venue.phase === 'Paused' || venue.phase === 'Quiet' || venue.phase === 'Off';
-  const bars = levelBarHeights(normalizeLevel(level), isMicOff);
+  const bars = Array<number>(5).fill(barScale(isMicOff ? 0 : level.rms));
 
   const activeSpaceName =
     venue.space_name || venueSetup.space_name || venue.space || venueSetup.space || t('venue.space_none');

@@ -57,6 +57,38 @@ fn paused_nothing_is_behind() {
 }
 
 #[test]
+fn only_the_gated_lane_waits_and_its_timeout_restarts_with_speech() {
+    let tick = |prev: &Water, now, why| {
+        sample(
+            prev,
+            &[
+                (Stage::Sent(0), now, "", None),
+                (Stage::Heard(0), 500, why, None),
+                (Stage::Sent(1), now, "", None),
+                (Stage::Heard(1), 500, "", None),
+            ],
+            now,
+            now,
+            false,
+        )
+    };
+    let start = tick(&Water::default(), 500, "");
+    let quiet = tick(&start, 180_000, "quiet");
+    let checks = judge(&quiet, BUDGETS);
+    assert_eq!(health_of(&checks, Stage::Heard(0)), (&Health::Live, Action::None));
+    assert_eq!(health_of(&checks, Stage::Heard(1)).1, Action::Reopen(Stage::Heard(1)));
+    let resume = tick(&quiet, 181_000, "");
+    let check = |w: &Water| {
+        let checks = judge(w, BUDGETS);
+        let (health, action) = health_of(&checks, Stage::Heard(0));
+        (health.clone(), action)
+    };
+    assert_eq!(check(&resume), (Health::Live, Action::None));
+    assert_eq!(check(&tick(&resume, 184_000, "")).0, Health::Slow);
+    assert_eq!(check(&tick(&resume, 191_000, "")).1, Action::Reopen(Stage::Heard(0)));
+}
+
+#[test]
 fn before_the_first_block_the_capture_is_not_late() {
     let mut water = Water::default();
     for sec in 0..=60 {

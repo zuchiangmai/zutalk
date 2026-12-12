@@ -1878,7 +1878,7 @@ impl Work {
                     let _ = venue_results.offer(Msg::VenueStatus(Box::new(status))); // dropped: coalesced on next status tick if hub mail is full
                 }),
                 on_level: Arc::new(move |peak, rms| {
-                    venue_level.set(SoundLevel { peak, rms });
+                    venue_level.set(SoundLevel { peak, rms, at_ms: None });
                 }),
                 on_notice: Arc::new(move |c| {
                     venue_said.say(c);
