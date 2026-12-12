@@ -1,0 +1,195 @@
+//! Local sound and timed original text on one recording clock.
+
+use super::index::Reader;
+use super::query::{ViewEngine, ViewKind};
+use crate::capture::tape::{self, BLOCK_MS};
+use crate::record::levels::{self, Level};
+use crate::rt::supervise::Tree;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use ts_rs::TS;
+use zutalk_log::warn;
+
+/// A narrow reader still has room for about two pixels per column.
+const MAX_BINS: u32 = 180;
+/// Match the live monitor's sustained-sound window, ignoring isolated transients.
+const REVIEW_MS: u32 = 20_000;
+/// A pause between phrases ends the run instead of accumulating separate noises.
+const PAUSE_MS: u32 = 1_500;
+
+/// Zero-based transcript position and stable line identity in the selected take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct OverviewAnchor {
+    pub seq: u32,
+    pub key: String,
+}
+
+/// Presence of sound, original text, and explicit gaps are independent observations.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct OverviewBin {
+    pub rms: u16,
+    pub seen: bool,
+    pub words: bool,
+    pub lost: bool,
+    pub review: bool,
+    pub anchor: Option<OverviewAnchor>,
+}
+
+/// Bounded projection. Missing samples remain unknown even where there is text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct RecordingOverview {
+    pub id: String,
+    pub take: u32,
+    pub duration: u32,
+    pub width: u32,
+    pub pending: bool,
+    pub bins: Vec<OverviewBin>,
+}
+
+struct Job {
+    id: String,
+    duration: u32,
+    tree: Tree,
+    result: Option<Option<Arc<Vec<Level>>>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.tree.cancel();
+    }
+}
+
+/// One disposable decode per reader, shared across takes and cancelled on replacement.
+#[derive(Clone, Default)]
+pub(super) struct Envelope(Arc<Mutex<Option<Job>>>);
+
+impl Envelope {
+    pub(super) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn request(
+        &self,
+        engine: ViewEngine,
+        tree: &Tree,
+        dir: PathBuf,
+        id: &str,
+        duration: u32,
+    ) -> Option<Option<Arc<Vec<Level>>>> {
+        let kept = tape::kept(&dir);
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(job) = slot.as_ref()
+            && job.id == id
+            && job.duration == duration
+            && kept
+        {
+            return job.result.clone();
+        }
+        *slot = None;
+        if !kept {
+            return Some(None);
+        }
+        let worker = tree.child("overview");
+        *slot = Some(Job { id: id.to_owned(), duration, tree: worker.clone(), result: None });
+        let target = self.clone();
+        let id = id.to_owned();
+        let runner = worker.clone();
+        worker.spawn("overview", async move {
+            let read_id = id.clone();
+            let guard = runner.clone();
+            let result = runner
+                .blocking("overview.audio", move || levels::read(&dir, &read_id, duration, guard))
+                .await;
+            let mut slot = target.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if runner.is_cancelled() {
+                return;
+            }
+            let Some(job) = slot.as_mut() else { return };
+            job.result = Some(match result {
+                Ok(Ok(data)) => Some(Arc::new(data)),
+                Ok(Err(code)) => {
+                    warn!("overview.failed", code = code);
+                    None
+                }
+                Err(_) => {
+                    warn!("overview.failed", code = "panic");
+                    None
+                }
+            });
+            drop(slot);
+            engine.invalidate(ViewKind::Recording, Some(id));
+        });
+        None
+    }
+}
+
+/// Requests audio off the view path. Always rebuild text coverage from the selected take.
+pub(super) fn project(
+    engine: ViewEngine,
+    tree: &Tree,
+    envelope: &Envelope,
+    reader: &Reader,
+    dir: PathBuf,
+    request: (String, u32, u32),
+) -> Result<RecordingOverview, &'static str> {
+    let (id, take, duration) = request;
+    let step = levels::step(duration);
+    let cells = duration.div_ceil(step);
+    let stride = cells.div_ceil(MAX_BINS);
+    let width = step * stride;
+    let mut bins = vec![OverviewBin::default(); duration.div_ceil(width) as usize];
+    let mut cover = vec![0i32; cells as usize + 1];
+    reader.overview_lines(&id, take, |t0, t1, seq, key, gap| {
+        if t0 >= duration || t1 <= t0 {
+            return;
+        }
+        let end = t1.min(duration);
+        cover[(t0 / step) as usize] += 1;
+        cover[end.div_ceil(step) as usize] -= 1;
+        for bin in &mut bins[(t0 / width) as usize..end.div_ceil(width) as usize] {
+            if bin.anchor.is_none() || (gap && !bin.lost) {
+                bin.anchor = Some(OverviewAnchor { seq, key: key.to_owned() });
+            }
+            bin.lost |= gap;
+            bin.words |= !gap;
+        }
+    })?;
+    let sample = envelope.request(engine, tree, dir, &id, duration);
+    let pending = sample.is_none();
+    if let Some(Some(levels)) = sample {
+        let has_text = bins.iter().any(|b| b.words);
+        let mut depth = 0;
+        let mut start = None;
+        let mut active = 0u32;
+        let mut pause = 0u32;
+        for (i, level) in levels.iter().enumerate() {
+            depth += cover[i];
+            let col = i / stride as usize;
+            let bin = &mut bins[col];
+            bin.seen |= level.blocks > 0;
+            bin.rms = bin.rms.max(level.peak);
+            pause = if level.active == 0 { pause + step } else { 0 };
+            if !has_text || depth > 0 || level.blocks == 0 || pause >= PAUSE_MS {
+                start = None;
+                active = 0;
+                continue;
+            }
+            if level.active == 0 {
+                continue;
+            }
+            let from = *start.get_or_insert(col);
+            active += level.active * BLOCK_MS;
+            if active >= REVIEW_MS {
+                for b in &mut bins[from..=col] {
+                    b.review = true;
+                }
+                start = Some(col);
+            }
+        }
+    }
+    Ok(RecordingOverview { id, take, duration, width, pending, bins })
+}

@@ -1485,3 +1485,82 @@ async fn view_engine_scopes_active_recording_clear_and_tails_live_draft_incremen
     tree.cancel();
     tree.wait().await;
 }
+
+#[tokio::test]
+async fn overview_aligns_saved_audio_to_selected_take_and_forgets_removed_audio() {
+    let _guard = hub::STORE.lock().await;
+    hub::store(false);
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Arc::new(shelf_for(dir.path(), ME, 5));
+    let tapes = dir.path().join("tapes");
+    let db = dir.path().join("index.sqlite");
+    let id = "review1";
+    let mut gap = said(43_000, 45_000, "en", "…", &[]);
+    gap.line.incomplete = true;
+    write_recording(
+        &shelf,
+        id,
+        NOW,
+        "Test",
+        &["en"],
+        1,
+        &[
+            (0, vec![said(0, 60_000, "en", "First", &[])]),
+            (
+                1,
+                vec![
+                    said(12_000, 16_000, "en", "Second", &[]),
+                    gap,
+                    said(48_000, 60_000, "en", "End", &[]),
+                ],
+            ),
+        ],
+    );
+    let path = tapes.join(id);
+    let key = zutalk_core::id::keys::derive("tape", id).unwrap();
+    let mut writer = tape::Writer::create(&path, &key).unwrap();
+    for i in 0..600 {
+        let value = if i < 100 { 20 } else { 900 };
+        writer.append(&Block { t_ms: i * 100, pcm: vec![value; BLOCK], wide: None }).unwrap();
+    }
+    drop(writer);
+    let stats = Stats::new();
+    let _index = Index::open(&db, &shelf, &tapes, &stats).unwrap();
+    let tree = Tree::root("core", stats);
+    let (engine, changes) = ViewEngine::new(tree.clone(), tapes);
+    engine.set_source(Some(shelf), Some(db), true, true);
+    let request = Query::Overview { id: id.to_string(), take: 1 };
+    let QueryValue::Overview(Some(first)) = engine.query(request.clone()).await.unwrap().value
+    else {
+        panic!()
+    };
+    assert!(first.pending);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while changes.now().1.next == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let QueryValue::Overview(Some(result)) = engine.query(request.clone()).await.unwrap().value
+    else {
+        panic!()
+    };
+    assert!(!result.pending);
+    assert!(result.bins.len() <= 180);
+    let at = |t: u32| &result.bins[(t / result.width) as usize];
+    assert!(at(5000).seen && !at(5000).review && !at(5000).words);
+    assert_eq!(at(5000).rms, 20);
+    assert!(at(13000).words && !at(13000).review);
+    assert_eq!(at(13000).anchor.as_ref().unwrap().key, "review1.1.00000");
+    assert!(at(27000).review && !at(27000).words);
+    assert!(at(44000).lost && !at(44000).words);
+    assert_eq!(at(54000).anchor.as_ref().unwrap().seq, 2);
+    tape::destroy(&path).unwrap();
+    let QueryValue::Overview(Some(text)) = engine.query(request).await.unwrap().value else {
+        panic!()
+    };
+    assert!(!text.pending && text.bins.iter().any(|b| b.words));
+    assert!(text.bins.iter().all(|b| !b.seen && !b.review));
+    tree.cancel();
+}

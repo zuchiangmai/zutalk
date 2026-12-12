@@ -49,12 +49,23 @@ pub fn place(next_ms: u32, block_ms: u32) -> Place {
 
 /// Audio leaves this module only for a stated purpose. There is no other way to read it.
 pub enum Pass {
+    /// To measure local input levels for a finished recording until the reader moves on.
+    Review(crate::rt::supervise::Tree),
     /// To transcribe the recording after it has ended.
     Write,
     /// To export the audio because the person asked for it.
     Export,
     /// To file the recording with its audio in a city's archive, the one place audio may stay.
     City,
+}
+
+impl Pass {
+    fn check(&self) -> io::Result<()> {
+        if matches!(self, Self::Review(tree) if tree.is_cancelled()) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
 }
 
 fn file(dir: &Path, minute: u32) -> PathBuf {
@@ -279,6 +290,7 @@ fn verify_block_at(cipher: &Aes256Gcm, dir: &Path, minute: u32, index: u32) -> i
 
 fn scan_range(
     dir: &Path,
+    pass: &Pass,
     key: &[u8; 32],
     from_ms: u32,
     to_ms: u32,
@@ -303,6 +315,7 @@ fn scan_range(
             return Err(bad("a short block inside the recording"));
         }
         for (index, sealed) in bytes[..whole].chunks_exact(SEALED).enumerate() {
+            pass.check()?;
             let t_ms = min_start_ms + index as u32 * BLOCK_MS;
             blocks += 1;
             if t_ms < from_ms || t_ms >= to_ms {
@@ -350,7 +363,7 @@ pub fn recover(dir: &Path, key: &[u8; 32]) -> io::Result<u32> {
 
 /// Every block in order, and the length of the recording in ms. Needs a `Pass`.
 pub fn read(dir: &Path, key: &[u8; 32], _pass: &Pass, each: impl FnMut(Block)) -> io::Result<u32> {
-    if which(dir)? { coded::read(dir, key, each) } else { scan_range(dir, key, 0, u32::MAX, each) }
+    read_range(dir, key, _pass, 0, u32::MAX, each)
 }
 
 /// Every block covering `[from_ms, to_ms)` without reading or decrypting outside minute files.
@@ -363,9 +376,9 @@ pub fn read_range(
     each: impl FnMut(Block),
 ) -> io::Result<u32> {
     if which(dir)? {
-        coded::read_range(dir, key, from_ms, to_ms, each)
+        coded::read_range(dir, key, _pass, from_ms, to_ms, each)
     } else {
-        scan_range(dir, key, from_ms, to_ms, each)
+        scan_range(dir, _pass, key, from_ms, to_ms, each)
     }
 }
 
@@ -391,7 +404,7 @@ pub fn read_coded_range(
 ) -> io::Result<Option<(&'static Format, u32, u32)>> {
     let from_block = (from_ms / BLOCK_MS).saturating_sub(1);
     let to_block = if to_ms == u32::MAX { u32::MAX } else { to_ms.div_ceil(BLOCK_MS) };
-    coded::each_coded_range(dir, key, usize::MAX, from_block, to_block, each)
+    coded::each_coded_range(dir, key, usize::MAX, from_block, to_block, || Ok(()), each)
 }
 
 /// Every block of the second tape as it keeps it, with the samples it decodes to, for a stated

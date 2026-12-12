@@ -82,6 +82,7 @@ function makeRecording(overrides: Partial<RecordingView> = {}): RecordingView {
 function createTestBus(opts: {
   recording: RecordingView;
   totalLines: number;
+  withOverview?: boolean;
 }) {
   const sent: Command[] = [];
   const queried: Query[] = [];
@@ -95,6 +96,17 @@ function createTestBus(opts: {
       queried.push(q);
       if (q.view === 'Recording') {
         return { version: 1, value: { view: 'Recording', data: opts.recording } };
+      }
+      if (q.view === 'Overview') {
+        const base = { rms: 980, seen: true, lost: false, review: false, words: false, anchor: null };
+        return { version: 1, value: { view: 'Overview', data: opts.withOverview ? {
+          id: q.id, take: q.take, width: 20000, duration: 80000, pending: false,
+          bins: [
+            { ...base, words: true, anchor: { seq: 0, key: 'k0' } },
+            { ...base, review: true }, { ...base, rms: 20 },
+            { ...base, lost: true, anchor: { seq: 3, key: 'k3' } },
+          ],
+        } : null } };
       }
       if (q.view === 'Transcript') {
         const totalChunks = opts.totalLines === 0 ? 0 : Math.ceil(opts.totalLines / TRANSCRIPT_CHUNK_LINES);
@@ -272,6 +284,30 @@ describe('ResultView four refine states', () => {
 });
 
 describe('ReaderPage virtualization, inline edits, notes, and confirmable actions', () => {
+  it.each(['result', 'reader'])('navigates saved %s evidence by keyboard and locates the matching line', async page => {
+    const harness = createTestBus({ recording: makeRecording(), totalLines: 5, withOverview: true });
+    stopBus = startBus(harness.bus);
+    const { container } = render(page === 'result' ? <ResultPage id="rec-1" /> : <ReaderPage id="rec-1" take={0} />);
+    const axis = await screen.findByRole('slider', { name: 'Sound and transcript' });
+    expect(harness.queried).toContainEqual({ view: 'Overview', id: 'rec-1', take: page === 'result' ? 1 : 0 });
+    expect(axis.getAttribute('aria-valuenow')).toBe('1');
+    expect(container.querySelector('.meta + .audio-overview')).toBeTruthy();
+    expect(container.querySelector('.audio-overview')?.textContent).toBe('');
+    expect(container.querySelector('.result-card')).toBeNull();
+    expect(screen.getByRole('button', { name: 'File to an event' }).closest('.acts')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Copy' }).textContent).toBe('');
+    expect(screen.queryByText('Refined transcript ready')).toBeNull();
+    fireEvent.keyDown(axis, { key: 'ArrowRight' });
+    expect(axis.getAttribute('aria-valuetext')).toContain('Quiet input');
+    expect(screen.getByRole('tooltip').textContent).toContain('Quiet input');
+    fireEvent.keyDown(axis, { key: 'Escape' });
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Next interval to review' }));
+    expect(axis.getAttribute('aria-valuenow')).toBe('3');
+    fireEvent.keyDown(axis, { key: 'Enter' });
+    await waitFor(() => expect(container.querySelector('.tl-row.hit')?.textContent).toContain('Line number 3'));
+  });
+
   it('virtualizes a 4-hour 2,560-line recording and fetches only visible chunks (I8)', async () => {
     const rec = makeRecording({
       takes: [{ take: 1, lines: 2_560, is_live: false, is_current: true, written_at: 1_760_002_568_000 }],

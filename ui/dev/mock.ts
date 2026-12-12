@@ -1487,6 +1487,29 @@ export function mockBus(recording = false, preview = false): Bus {
         };
       }
 
+      if (q.view === 'Overview') {
+        const rec = recs.find(r => r.row.id === q.id);
+        const duration = rec?.row.length_ms ?? 0;
+        if (!rec || !duration || session?.id === q.id) {
+          return { version, value: { view: 'Overview', data: null } };
+        }
+        const lines = rec.takes.get(q.take)?.lines ?? [];
+        const width = Math.max(100, Math.ceil(duration / 180));
+        const bins = Array.from({ length: Math.ceil(duration / width) }, (_, i) => {
+          const seq = lines.findIndex(([, v]) => v.t0 < (i + 1) * width && v.t1 > i * width);
+          const anchor = seq < 0 ? null : { seq, key: lines[seq][0] };
+          const lost = !!anchor && lines[seq][1].incomplete && lines[seq][1].text === '…';
+          const wave = 0.25 + 0.55 * Math.abs(Math.sin(i * 0.45));
+          return {
+            rms: rec.row.audio && anchor ? Math.round(32768 * wave ** 4) : 0,
+            seen: rec.row.audio, words: !!anchor && !lost, lost, review: false, anchor,
+          };
+        });
+        return { version, value: { view: 'Overview', data: {
+          id: q.id, take: q.take, duration, width, pending: false, bins,
+        } } };
+      }
+
       if (q.view === 'Transcript') {
         const rec = recs.find((r) => r.row.id === q.id);
         const take = q.take ?? rec?.currentTake ?? 0;

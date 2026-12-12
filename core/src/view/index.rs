@@ -327,6 +327,38 @@ impl Reader {
         query_recording_row(&self.0, id)
     }
 
+    /// Stream only timing, navigation and explicit placeholders. Translations never count twice.
+    pub(super) fn overview_lines(
+        &self,
+        id: &str,
+        take: u32,
+        mut visit: impl FnMut(u32, u32, u32, &str, bool),
+    ) -> Result<(), &'static str> {
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT t0,t1,seq,line_key,text,incomplete FROM take_lines
+            WHERE recording_id=?1 AND take=?2 ORDER BY t0,t1,seq",
+            )
+            .map_err(|_| "index")?;
+        let mut rows = stmt.query(params![id, take]).map_err(|_| "index")?;
+        while let Some(row) = rows.next().map_err(|_| "index")? {
+            let text = row.get::<_, String>(4).map_err(|_| "index")?;
+            if text.trim().is_empty() {
+                continue;
+            }
+            let gap = text.trim() == "…" && row.get::<_, bool>(5).map_err(|_| "index")?;
+            visit(
+                row.get(0).map_err(|_| "index")?,
+                row.get(1).map_err(|_| "index")?,
+                row.get(2).map_err(|_| "index")?,
+                &row.get::<_, String>(3).map_err(|_| "index")?,
+                gap,
+            );
+        }
+        Ok(())
+    }
+
     /// Lists indexed takes and line counts for `id` without scanning or verifying `lines.jsonl`.
     pub fn take_infos(&self, id: &str, current_take: u32) -> Result<Vec<TakeInfo>, &'static str> {
         query_take_infos(&self.0, id, current_take)

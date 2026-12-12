@@ -6,6 +6,7 @@ import type { LibrarySummary } from '$proto/LibrarySummary';
 import type { OutboundRow } from '$proto/OutboundRow';
 import type { Query } from '$proto/Query';
 import type { QueryReply } from '$proto/QueryReply';
+import type { RecordingOverview } from '$proto/RecordingOverview';
 import type { RecordingView } from '$proto/RecordingView';
 import type { SearchResult } from '$proto/SearchResult';
 import type { Term } from '$proto/Term';
@@ -25,7 +26,7 @@ export const QUERY_CANCEL_RETRY_LIMIT = 1;
 export const STARTING_RETRY_MS = 80;
 
 /** Core cancellation slots matching core/src/view/query.rs::QuerySlot. */
-export type QuerySlot = 'Library' | 'Search' | 'Recording' | 'Transcript' | 'Knowledge' | 'Other';
+export type QuerySlot = 'Library' | 'Search' | 'Recording' | 'Overview' | 'Transcript' | 'Knowledge' | 'Other';
 
 export type QueryStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -42,6 +43,7 @@ export type QueryDataMap = {
   LibraryRecent: LibraryPage;
   Search: SearchResult;
   Recording: RecordingView | null;
+  Overview: RecordingOverview | null;
   Transcript: TranscriptChunk;
   Glossary: Term[];
   Topics: TopicSummary[];
@@ -84,6 +86,8 @@ export function queryViewKind(q: Query): ViewKind {
     case 'Topics':
     case 'Topic':
       return 'Knowledge';
+    case 'Overview':
+      return 'Recording';
     case 'Search':
     case 'Recording':
     case 'Transcript':
@@ -103,6 +107,8 @@ export function querySlot(q: Query): QuerySlot {
       return 'Library';
     case 'Search':
       return 'Search';
+    case 'Overview':
+      return 'Overview';
     case 'Recording':
       return 'Recording';
     case 'Transcript':
@@ -121,6 +127,7 @@ export function querySlot(q: Query): QuerySlot {
 export function queryRecordingId(q: Query): string | null {
   switch (q.view) {
     case 'Recording':
+    case 'Overview':
     case 'Transcript':
       return q.id;
     default:
@@ -258,7 +265,7 @@ export class QueryCache {
         bound.lastUsed = ++this.clock;
         const unsub = bound.cell.subscribe(listener);
         const snap = bound.cell.getSnapshot();
-        if (snap.status === 'idle' || bound.stale) {
+        if (snap.status === 'idle' || bound.stale || (bound.query.view === 'Overview' && bound.subscribers === 1)) {
           bound.cancelRetries = 0;
           this.enqueueFetch(bound);
         }
@@ -279,7 +286,7 @@ export class QueryCache {
   /** Marks matching entries stale; only actively subscribed entries refetch immediately. */
   invalidate(inv: Invalidate): void {
     for (const entry of this.entries.values()) {
-      const matchesView = entry.viewKind === inv.view;
+      const matchesView = entry.viewKind === inv.view || (entry.query.view === 'Overview' && inv.view === 'Transcript');
       const matchesKey = inv.key === null || entry.recId === null || entry.recId === inv.key;
       if (!matchesView || !matchesKey) continue;
       if (entry.version >= inv.version) continue;

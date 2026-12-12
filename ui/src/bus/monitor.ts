@@ -1,4 +1,5 @@
 import type { Frame } from '$proto/Frame';
+import type { OverviewAnchor } from '$proto/OverviewAnchor';
 import type { Level } from '$proto/Level';
 import type { Status } from '$proto/Status';
 
@@ -67,11 +68,12 @@ export type Interval = {
   words: boolean;
   lost: boolean;
   review: boolean;
-  off: boolean;
+  off?: boolean;
+  anchor?: OverviewAnchor | null;
 };
 
-/** A single recording's last live summary, held only until the next recording. */
-export type Overview = { id: string; width: number; duration: number; bins: Interval[] };
+/** A saved projection or the last live summary when the local index is unavailable. */
+export type Overview = { id: string; take?: number; pending?: boolean; width: number; duration: number; bins: Interval[] };
 
 function blank(): Interval {
   return { rms: 0, seen: false, words: false, lost: false, review: false, off: false };

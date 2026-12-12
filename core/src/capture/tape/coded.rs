@@ -381,7 +381,7 @@ pub(crate) fn each_coded(
     limit: usize,
     each: impl FnMut(Coded),
 ) -> io::Result<Option<(&'static Format, u32, u32)>> {
-    each_coded_range(dir, key, limit, 0, u32::MAX, each)
+    each_coded_range(dir, key, limit, 0, u32::MAX, || Ok(()), each)
 }
 
 pub(crate) fn each_coded_range(
@@ -390,6 +390,7 @@ pub(crate) fn each_coded_range(
     limit: usize,
     from_block: u32,
     to_block: u32,
+    check: impl Fn() -> io::Result<()>,
     mut each: impl FnMut(Coded),
 ) -> io::Result<Option<(&'static Format, u32, u32)>> {
     let spans = inspect(dir, false)?;
@@ -409,6 +410,7 @@ pub(crate) fn each_coded_range(
         let mut f = File::open(file(dir, span.minute))?;
         f.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
         while start < end && opened < limit && start < to_block {
+            check()?;
             let mut head = [0u8; HEAD_BYTES];
             f.read_exact(&mut head)?;
             let head = parse_head(&head)?;
@@ -611,15 +613,11 @@ impl Narrow {
     }
 }
 
-/// Every block in order as the live path's 16 kHz mono, and the length in ms.
-pub(crate) fn read(dir: &Path, key: &[u8; 32], each: impl FnMut(Block)) -> io::Result<u32> {
-    read_range(dir, key, 0, u32::MAX, each)
-}
-
 /// Decodes blocks covering `[from_ms, to_ms)` as 16 kHz mono PCM without decrypting outside minutes.
 pub(crate) fn read_range(
     dir: &Path,
     key: &[u8; 32],
+    pass: &super::Pass,
     from_ms: u32,
     to_ms: u32,
     mut each: impl FnMut(Block),
@@ -636,13 +634,21 @@ pub(crate) fn read_range(
         }
     };
     let mut failed = None;
-    let read = each_coded_range(dir, key, usize::MAX, from_block, to_block, |coded| {
-        if failed.is_none()
-            && let Err(e) = unpack.block(&coded, &mut |samples| narrow.push(samples, &mut emit))
-        {
-            failed = Some(e);
-        }
-    })?;
+    let read = each_coded_range(
+        dir,
+        key,
+        usize::MAX,
+        from_block,
+        to_block,
+        || pass.check(),
+        |coded| {
+            if failed.is_none()
+                && let Err(e) = unpack.block(&coded, &mut |samples| narrow.push(samples, &mut emit))
+            {
+                failed = Some(e);
+            }
+        },
+    )?;
     if let Some(e) = failed {
         return Err(e);
     }

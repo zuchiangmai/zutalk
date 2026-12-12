@@ -185,6 +185,7 @@ export type TranscriptListProps = {
   activeLangs: readonly string[];
   highlightLineKey?: string | null;
   scrollToIndex?: number | null;
+  scrollRevision?: number;
   onEditLine?: (key: string, language: string, text: string) => void;
   onEditSpeaker?: (label: string, name: string) => void;
   onAddNote?: (
@@ -208,6 +209,7 @@ export function TranscriptList({
   activeLangs,
   highlightLineKey = null,
   scrollToIndex = null,
+  scrollRevision = 0,
   onEditLine,
   onEditSpeaker,
   onAddNote,
@@ -353,7 +355,7 @@ export function TranscriptList({
             ? prev.totalChunks
             : 1,
     }));
-  }, [scrollToIndex, totalLines, scopeKey, actualTotalChunks]);
+  }, [scrollToIndex, scrollRevision, totalLines, scopeKey, actualTotalChunks]);
 
   const notesByLine = useMemo(() => {
     const map = new Map<string, Note[]>();

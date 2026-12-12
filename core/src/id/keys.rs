@@ -254,8 +254,18 @@ pub fn derive(purpose: &str, id: &str) -> Result<[u8; 32], End> {
             }
         }
     };
+    draw(&secret, id)
+}
+
+/// Read-only access to an existing tape. Opening a view must never create a key.
+pub(crate) fn existing_tape(id: &str) -> Result<[u8; 32], End> {
+    let secret = get("tape")?.ok_or(End::Fatal("tape.none"))?;
+    draw(&secret, id)
+}
+
+fn draw(secret: &[u8], id: &str) -> Result<[u8; 32], End> {
     let mut key = [0; 32];
-    let drawn = hkdf::Hkdf::<Sha256>::new(None, &secret).expand(id.as_bytes(), &mut key);
+    let drawn = hkdf::Hkdf::<Sha256>::new(None, secret).expand(id.as_bytes(), &mut key);
     drawn.map_err(|_| End::Fatal("keys.derive"))?;
     Ok(key)
 }

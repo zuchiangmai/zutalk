@@ -24,15 +24,19 @@ export function RecordingMonitor({ status, input, device, system, onReconnect }:
   const state = captionState(status, input);
   const lost = state === 'lost';
   const level = Math.round(dbfs(input.rms));
-  const captionTip = state === 'off' && status.is === 'AudioOnly' && status.why !== 'captions.off'
+  const captionTip = state === 'live' ? null : state === 'off' && status.is === 'AudioOnly' && status.why !== 'captions.off'
     ? word('code', status.why)
     : state === 'review' && system ? t('meter.system') : t(`meter.${state}`);
   const soundTip = state === 'paused' ? t('meter.paused')
     : state === 'review' ? captionTip
-    : input.quiet ? (system ? t('overview.quiet') : t('meter.low')) : t('meter.sound');
+    : input.quiet ? (system ? t('overview.quiet') : t('meter.low')) : null;
+  const open = detail === 'caption' && (!captionTip || lost) ? null : detail;
 
   useEffect(() => {
-    if (!detail) return;
+    if (!open) {
+      if (detail) setDetail(null);
+      return;
+    }
     const outside = (e: PointerEvent) => {
       if (!root.current?.contains(e.target as Node)) setDetail(null);
     };
@@ -45,13 +49,13 @@ export function RecordingMonitor({ status, input, device, system, onReconnect }:
       document.removeEventListener('pointerdown', outside);
       document.removeEventListener('keydown', close);
     };
-  }, [detail]);
+  }, [detail, open]);
 
   return (
     <div className="record-monitor" ref={root} data-state={state}
-      data-low={input.quiet || state === 'paused'} data-detail={detail}
+      data-low={input.quiet || state === 'paused'} data-detail={open}
       onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setDetail(null); }}>
-      <button type="button" className="monitor-input" aria-label={device + ' · ' + soundTip}
+      <button type="button" className="monitor-input" aria-label={soundTip ? device + ' · ' + soundTip : device}
         aria-expanded={detail === 'input'} onClick={() => setDetail(detail === 'input' ? null : 'input')}>
         <Icon name={system ? 'waveform' : 'mic'} />
         <span className="meter" aria-hidden="true">
@@ -59,21 +63,27 @@ export function RecordingMonitor({ status, input, device, system, onReconnect }:
         </span>
         <Icon name="chevron-down" size="s" />
       </button>
-      <span className="monitor-tip input-tip" role="tooltip">{soundTip}</span>
-      <button type="button" className="monitor-captions" aria-label={captionTip}
-        aria-expanded={lost ? undefined : detail === 'caption'}
-        onClick={() => {
-          if (lost) {
-            setDetail(null);
-            onReconnect();
-          } else setDetail(detail === 'caption' ? null : 'caption');
-        }}>
-        <Icon name={icons[state]} />
-        {lost && <Icon name="refresh" className="retry-icon" />}
-      </button>
-      <span className="monitor-tip caption-tip" role="tooltip">{captionTip}</span>
+      {soundTip && <span className="monitor-tip input-tip" role="tooltip">{soundTip}</span>}
+      {!captionTip ? (
+        <span className="monitor-captions" role="img" aria-label={t('viewer.live')}>
+          <Icon name="captions" />
+        </span>
+      ) : (<>
+        <button type="button" className="monitor-captions" aria-label={captionTip}
+          aria-expanded={lost ? undefined : detail === 'caption'}
+          onClick={() => {
+            if (lost) {
+              setDetail(null);
+              onReconnect();
+            } else setDetail(detail === 'caption' ? null : 'caption');
+          }}>
+          <Icon name={icons[state]} />
+          {lost && <Icon name="refresh" className="retry-icon" />}
+        </button>
+        <span className="monitor-tip caption-tip" role="tooltip">{captionTip}</span>
+      </>)}
       <span className="record-sr" aria-live="polite">{state === 'review' ? captionTip : ''}</span>
-      {detail && (
+      {open && (
         <div className="monitor-detail" role="group" aria-label={t('device')}>
           {detail === 'input' && (
             <>
@@ -87,7 +97,7 @@ export function RecordingMonitor({ status, input, device, system, onReconnect }:
               </div>
             </>
           )}
-          <span>{detail === 'input' ? soundTip : captionTip}</span>
+          {detail === 'input' ? soundTip && <span>{soundTip}</span> : <span>{captionTip}</span>}
         </div>
       )}
     </div>

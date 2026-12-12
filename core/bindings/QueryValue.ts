@@ -3,6 +3,7 @@ import type { Calendar } from "./Calendar";
 import type { LibraryPage } from "./LibraryPage";
 import type { LibrarySummary } from "./LibrarySummary";
 import type { OutboundRow } from "./OutboundRow";
+import type { RecordingOverview } from "./RecordingOverview";
 import type { RecordingView } from "./RecordingView";
 import type { SearchResult } from "./SearchResult";
 import type { Term } from "./Term";
@@ -13,4 +14,4 @@ import type { TranscriptChunk } from "./TranscriptChunk";
 /**
  * Typed payload inside [`QueryReply`].
  */
-export type QueryValue = { "view": "LibrarySummary", "data": LibrarySummary } | { "view": "LibraryPage", "data": LibraryPage } | { "view": "Search", "data": SearchResult } | { "view": "Recording", "data": RecordingView | null } | { "view": "Transcript", "data": TranscriptChunk } | { "view": "Glossary", "data": Array<Term> } | { "view": "Topics", "data": Array<TopicSummary> } | { "view": "Topic", "data": Topic | null } | { "view": "Calendar", "data": Calendar | null } | { "view": "Outbound", "data": Array<OutboundRow> };
+export type QueryValue = { "view": "LibrarySummary", "data": LibrarySummary } | { "view": "LibraryPage", "data": LibraryPage } | { "view": "Search", "data": SearchResult } | { "view": "Recording", "data": RecordingView | null } | { "view": "Overview", "data": RecordingOverview | null } | { "view": "Transcript", "data": TranscriptChunk } | { "view": "Glossary", "data": Array<Term> } | { "view": "Topics", "data": Array<TopicSummary> } | { "view": "Topic", "data": Topic | null } | { "view": "Calendar", "data": Calendar | null } | { "view": "Outbound", "data": Array<OutboundRow> };

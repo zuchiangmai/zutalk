@@ -19,6 +19,7 @@ use crate::rt::supervise::Tree;
 use crate::view::index::{
     LibraryFilter, LibraryPage, LibraryRow, LibrarySummary, Reader, SearchResult,
 };
+use crate::view::overview::{self, Envelope, RecordingOverview};
 use crate::view::transcript::{self, TRANSCRIPT_CHUNK_LINES, TranscriptChunk, slice_chunk};
 use rusqlite::InterruptHandle;
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,7 @@ pub enum QuerySlot {
     Search,
     Library,
     Recording,
+    Overview,
     Transcript(Option<u32>, u32),
     Knowledge,
     Other,
@@ -195,6 +197,10 @@ pub enum Query {
     Recording {
         id: String,
     },
+    Overview {
+        id: String,
+        take: u32,
+    },
     Transcript {
         id: String,
         take: Option<u32>,
@@ -218,6 +224,7 @@ impl Query {
             Query::LibraryRecent { .. } => "library.recent",
             Query::Search { .. } => "search",
             Query::Recording { .. } => "recording",
+            Query::Overview { .. } => "overview",
             Query::Transcript { .. } => "transcript",
             Query::Glossary => "glossary",
             Query::Topics => "topics",
@@ -235,6 +242,7 @@ impl Query {
             | Query::LibraryRecent { .. } => QuerySlot::Library,
             Query::Search { .. } => QuerySlot::Search,
             Query::Recording { .. } => QuerySlot::Recording,
+            Query::Overview { .. } => QuerySlot::Overview,
             Query::Transcript { take, chunk, .. } => QuerySlot::Transcript(*take, *chunk),
             Query::Topic { .. } => QuerySlot::Knowledge,
             Query::Glossary | Query::Topics | Query::Calendar | Query::Outbound => QuerySlot::Other,
@@ -251,6 +259,7 @@ pub enum QueryValue {
     LibraryPage(LibraryPage),
     Search(SearchResult),
     Recording(Option<Box<RecordingView>>),
+    Overview(Option<RecordingOverview>),
     Transcript(TranscriptChunk),
     Glossary(Vec<Term>),
     Topics(Vec<TopicSummary>),
@@ -305,6 +314,7 @@ struct ViewSource {
     calendar: Option<Calendar>,
     ready: bool,
     hook: Option<QueryHook>,
+    envelope: Envelope,
     live_draft: Arc<Mutex<LiveDraftCache>>,
 }
 
@@ -346,6 +356,7 @@ impl ViewEngine {
             calendar: None,
             ready: false,
             hook: None,
+            envelope: Envelope::default(),
             live_draft: Arc::new(Mutex::new(LiveDraftCache::default())),
         };
         let inner = EngineInner {
@@ -372,6 +383,10 @@ impl ViewEngine {
         ready: bool,
     ) {
         let mut src = self.0.source.lock().unwrap_or_else(PoisonError::into_inner);
+        if !ready || !matches!((&src.shelf,&shelf),(Some(a),Some(b)) if Arc::ptr_eq(a,b)) {
+            src.envelope.clear();
+            src.envelope = Envelope::default();
+        }
         src.shelf = shelf;
         src.index_path = index_path;
         src.has_soniox_key = has_soniox_key;
@@ -516,12 +531,15 @@ impl ViewEngine {
             warn!("query.done", view = view_code, code = "starting", ms = ms, rows = 0usize);
             return Err("starting");
         }
+        let engine = self.clone();
         let run_cancel = cancel.clone();
         let run_interrupt = interrupt.clone();
         let outcome = self
             .0
             .tree
-            .blocking("view.query", move || execute_blocking(query, src, run_cancel, run_interrupt))
+            .blocking("view.query", move || {
+                execute_blocking(query, src, run_cancel, run_interrupt, engine)
+            })
             .await;
 
         let ms = started.elapsed().as_millis() as u64;
@@ -638,6 +656,7 @@ fn execute_blocking(
     src: ViewSource,
     cancel: CancellationToken,
     interrupt: Arc<Mutex<Option<InterruptHandle>>>,
+    engine: ViewEngine,
 ) -> Result<(QueryValue, usize), &'static str> {
     let view_code = query.code();
     if cancel.is_cancelled() {
@@ -650,6 +669,7 @@ fn execute_blocking(
             | Query::LibraryMonth { .. }
             | Query::LibraryRecent { .. }
             | Query::Search { .. }
+            | Query::Overview { .. }
             | Query::Recording { .. }
             | Query::Transcript { .. }
             | Query::Outbound
@@ -772,6 +792,37 @@ fn execute_blocking(
                 audio_ext: audio::extension(&tape_dir).ok().map(String::from),
             };
             Ok((QueryValue::Recording(Some(Box::new(view))), 1))
+        }
+        Query::Overview { id, take } => {
+            let none = (QueryValue::Overview(None), 0);
+            if src.active_recording.as_deref() == Some(&id)
+                || std::path::Path::new(&id).file_name().and_then(|s| s.to_str())
+                    != Some(id.as_str())
+            {
+                return Ok(none);
+            }
+            let Some(shelf) = src.shelf else { return Ok(none) };
+            let Some(rec) = shelf.about(&id).map_err(|_| "shelf")? else { return Ok(none) };
+            let duration = rec.about.length_ms;
+            if duration == 0 {
+                return Ok(none);
+            }
+            let reader = reader.as_ref().ok_or("index")?;
+            if take != rec.about.take
+                && !reader.take_infos(&id, rec.about.take)?.iter().any(|item| item.take == take)
+            {
+                return Ok(none);
+            }
+            let data = overview::project(
+                engine.clone(),
+                &engine.0.tree,
+                &src.envelope,
+                reader,
+                src.tapes.join(&id),
+                (id, take, duration),
+            )?;
+            let n = data.bins.len();
+            Ok((QueryValue::Overview(Some(data)), n))
         }
         Query::Transcript { id, take, chunk } => {
             let target_take = match take {

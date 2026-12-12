@@ -13,6 +13,7 @@ import { EMPTY_PROGRESS, resetChannel, startBus, type Bus } from '../src/bus/cha
 import { ui } from '../src/bus/words';
 import { HomeView } from '../src/pages/HomePage';
 import { LiveCaptions } from '../src/pages/LiveCaptions';
+import { RecordingMonitor } from '../src/pages/RecordingMonitor';
 import {
   LEVEL_BARS_COUNT,
   levelBarHeights,
@@ -390,6 +391,22 @@ describe('levelBarHeights and resolveLiveAnchor', () => {
 });
 
 describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () => {
+  it('leaves healthy input and captions quiet while keeping device details and retry', () => {
+    const onReconnect = vi.fn();
+    const input = { quiet: false, at: 25000, review: false, rms: 1000, bars: [0.55] };
+    const props = { input, onReconnect, device: 'Microphone', system: false };
+    const { container, rerender } = render(<RecordingMonitor {...props} status={{ is: 'Recording' }} />);
+    expect(container.querySelector('[role=tooltip]')).toBeNull();
+    expect(container.querySelector('button.monitor-captions')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Microphone' }));
+    expect(screen.getByText(/dBFS/)).toBeTruthy();
+    expect(screen.queryByText(/sound is coming in/i)).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    rerender(<RecordingMonitor {...props} status={{ is: 'AudioOnly', why: 'silent' }} />);
+    fireEvent.click(screen.getByRole('button', { name: /Click to reconnect captions/ }));
+    expect(onReconnect).toHaveBeenCalledOnce();
+  });
+
   const makeSession = (status: Status): Session => ({
     id: 'live-rec-1',
     started: 1_760_000_000_000,

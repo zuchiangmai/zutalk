@@ -2,6 +2,7 @@
 //! record path (L2, seconds), which must never hold the live path back.
 
 pub mod adopt;
+pub(crate) mod levels;
 pub mod migrate;
 pub mod notes;
 pub mod retain;

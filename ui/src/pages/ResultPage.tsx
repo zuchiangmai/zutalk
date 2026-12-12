@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { HostEvent } from '$proto/HostEvent';
+import type { OverviewAnchor } from '$proto/OverviewAnchor';
 import type { RecordingView } from '$proto/RecordingView';
 import type { Said } from '$proto/Said';
 import type { Writing } from '$proto/Writing';
@@ -20,7 +21,7 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
-import { Button, Card, Pill, Tag } from '../ds/primitives';
+import { Button, Pill, Tag } from '../ds/primitives';
 import { findWriting, refineStatusView } from '../ds/stateView';
 import { FileArchiveCard } from './FileArchiveCard';
 import { TranscriptList } from './TranscriptList';
@@ -93,6 +94,8 @@ export function ResultView({
   onLoadedLinesChange,
   archiveSlot,
 }: ResultViewProps) {
+  const [jump, setJump] = useState<{ target: OverviewAnchor; revision: number; take: number } | null>(null);
+  const target = jump?.take === recording.take ? jump.target : null;
   const { row } = recording;
   const [titleDraft, setTitleDraft] = useState(row.title);
   const [exportOpen, setExportOpen] = useState(false);
@@ -191,12 +194,22 @@ export function ResultView({
       </div>
 
       <div className="meta">
+        <span className="result-saved" role="status" aria-label={t('result.done')} title={t('result.done')}>
+          <Icon name="check" size="s" />
+        </span>
         <span>{when(row.started)}</span>
-        <span className="num">{clock(row.length_ms)}</span>
+        <span className="num recording-duration" title={row.audio ? t('audio.tip') : undefined}>
+          {row.audio && <Icon name="waveform" size="s" label={t('audio')} />}
+          {clock(row.length_ms)}
+        </span>
         {langsLabel && <span>{langsLabel}</span>}
         {row.draft && <Tag title={t('draft.tip')}>{t('draft')}</Tag>}
-        {row.audio && <Tag title={t('audio.tip')}>{t('audio')}</Tag>}
       </div>
+
+      {overview?.id === row.id && (
+        <RecordingOverview key={recording.take} data={overview}
+          onJump={line => setJump(prev => ({ target: line, revision: (prev?.revision ?? 0) + 1, take: recording.take }))} />
+      )}
 
       {row.tags.length > 0 && (
         <div className="topics" aria-label={t('tags.label')}>
@@ -209,51 +222,43 @@ export function ResultView({
         </div>
       )}
 
-      <Card className="result-card">
-        <div className="result-head">
-          <span className="result-badge" aria-hidden="true">
-            <Icon name="check" />
-          </span>
-          <strong style={{ fontSize: 15 }}>{t('result.done')}</strong>
-          <span className="num" style={{ fontSize: 15, color: 'var(--ink2)' }}>
-            {clock(row.length_ms)}
-          </span>
-          <span className="spacer" />
-          <Button onClick={onCopy}>
-            <Icon name="copy" size="s" />
-            {t('act.copy')}
-          </Button>
-          <div ref={exportMenuRef} style={{ position: 'relative' }}>
-            <Pill
-              active={exportOpen}
-              aria-expanded={exportOpen}
-              onClick={() => setExportOpen((v) => !v)}
-            >
-              {t('act.export')}
-              <Icon name="chevron-down" size="s" />
-            </Pill>
-            {exportOpen && (
-              <div className="pop pop-right menu" role="menu">
-                {exportersFor(exporters, recording.audio_ext).map((exp) => (
-                  <button
-                    key={exp}
-                    type="button"
-                    role="menuitem"
-                    className="menu-i"
-                    onClick={() => {
-                      setExportOpen(false);
-                      onExport(exp, recording.shown);
-                    }}
-                  >
-                    {exportLabel(exp, recording.audio_ext)}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+      <div className="acts result-actions">
+        {refineView.kind === 'refined' && (
+          <Button onClick={onOpenReader}><Icon name="book" size="s" />{t('result.open_reader')}</Button>
+        )}
+        <span className="spacer" />
+        {refineView.kind === 'refined' && row.audio && (
+          <button type="button" className="icon-btn" aria-label={t('refine.regenerate')}
+            title={t('refine.regenerate')} onClick={onRefine}><Icon name="sparkles" /></button>
+        )}
+        <button type="button" className="icon-btn" aria-label={t('act.copy')} title={t('act.copy')} onClick={onCopy}>
+          <Icon name="copy" />
+        </button>
+        <div ref={exportMenuRef} style={{ position: 'relative' }}>
+          <button type="button" className="icon-btn" aria-label={t('act.export')} title={t('act.export')}
+            aria-expanded={exportOpen} onClick={() => setExportOpen(v => !v)}>
+            <Icon name="download" />
+          </button>
+          {exportOpen && (
+            <div className="pop pop-right menu" role="menu">
+              {exportersFor(exporters, recording.audio_ext).map((exp) => (
+                <button
+                  key={exp}
+                  type="button"
+                  role="menuitem"
+                  className="menu-i"
+                  onClick={() => {
+                    setExportOpen(false);
+                    onExport(exp, recording.shown);
+                  }}
+                >
+                  {exportLabel(exp, recording.audio_ext)}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
-
-        {overview?.id === row.id && <RecordingOverview data={overview} />}
+        {archiveSlot}
         <div className="result-status" role="status">
           {refineView.kind === 'refining' && (
             <>
@@ -320,24 +325,15 @@ export function ResultView({
               )}
             </>
           )}
-
-          {refineView.kind === 'refined' && (
-            <>
-              <Tag tone="ok">{t('result.refined_ready')}</Tag>
-              {row.audio && <Pill onClick={onRefine}>{t('refine.regenerate')}</Pill>}
-              <Pill active onClick={() => onOpenReader()}>
-                {t('result.open_reader')}
-              </Pill>
-            </>
-          )}
         </div>
-      </Card>
-
-      {archiveSlot}
+      </div>
 
       <TranscriptList
         id={row.id}
         take={recording.take}
+        scrollToIndex={target?.seq}
+        highlightLineKey={target?.key}
+        scrollRevision={jump?.revision}
         speakers={recording.speakers}
         notes={recording.notes}
         activeLangs={recording.shown}
@@ -361,6 +357,7 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
   const recQuery = useQuery({ view: 'Recording', id });
 
   const recording = recQuery.data;
+  const saved = useQuery(recording?.row?.length_ms ? { view: 'Overview', id, take: recording.take } : null);
   if (!recording || !recording.row) {
     if (recQuery.status === 'error') {
       return (
@@ -400,7 +397,7 @@ export function ResultPage({ id, hostEvent }: { id: string; hostEvent?: HostEven
 
   return (
     <ResultView
-      overview={overview}
+      overview={saved.status === 'error' && recording.take === 0 ? overview : saved.data}
       key={recording.row.id}
       recording={recording}
       progressRefine={progress.refine}

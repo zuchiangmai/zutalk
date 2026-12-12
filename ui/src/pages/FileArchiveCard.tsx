@@ -300,22 +300,11 @@ export function FileArchiveView({
 
   if (phase === 'kept') {
     return (
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 10,
-          marginTop: 14,
-          color: 'var(--ink3)',
-          fontSize: 12.5,
-        }}
-      >
-        <Icon name="lock" size="s" />
-        <span>{t('file.kept')}</span>
-        <Pill quiet onClick={() => setPhase((p) => filePhaseStep(p, { is: 'Reopen' }))}>
-          {t('file.reopen')}
-        </Pill>
-      </div>
+      <button type="button" className="icon-btn" aria-label={t('file.reopen')}
+        title={t('file.reopen')} onClick={() => setPhase(p => filePhaseStep(p, { is: 'Reopen' }))}>
+        <Icon name="archive" />
+        <span className="record-sr">{t('file.kept')}</span>
+      </button>
     );
   }
 

@@ -32,10 +32,12 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
-import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
+import { InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { findWriting, refineStatusView } from '../ds/stateView';
 import { FileArchiveCard } from './FileArchiveCard';
 import { REFINE_STEPS, refineStepIndex } from './ResultPage';
+import { RecordingOverview } from './RecordingOverview';
+import type { Overview } from '../bus/monitor';
 import { TranscriptList } from './TranscriptList';
 import { exportExtension, exportLabel, exportersFor } from './exports';
 
@@ -97,6 +99,7 @@ export function findLineIndexForTime(lines: readonly [string, Said][], atMs: num
 
 export type ReaderViewProps = {
   recording: RecordingView;
+  overview?: Overview | null;
   progressRefine?: Writing | null;
   progressRefines?: readonly Writing[];
   progressImports?: readonly Writing[];
@@ -133,6 +136,7 @@ export type ReaderViewProps = {
 /** Pure presentational Reader page with virtualized chunked transcript, titles/tags, and Notes (Reader.dc.html + Titles.dc.html + Refine.dc.html). */
 export function ReaderView({
   recording,
+  overview,
   progressRefine = null,
   progressRefines = [],
   progressImports = [],
@@ -172,6 +176,7 @@ export function ReaderView({
   const pendingTagAtMsRef = useRef<number | null>(null);
   const [activeLangs, setActiveLangs] = useState<string[]>(recording.shown);
   const [focusLineKey, setFocusLineKey] = useState<string | null>(highlightLineKey);
+  const [scrollRevision, setScrollRevision] = useState(0);
   const [scrollToIndex, setScrollToIndex] = useState<number | null>(() =>
     parseLineIndex(highlightLineKey),
   );
@@ -546,12 +551,25 @@ export function ReaderView({
 
       <div className="meta">
         <span>{when(row.started)}</span>
-        <span className="num">{clock(row.length_ms)}</span>
+        <span className="num recording-duration" title={row.audio ? t('audio.tip') : undefined}>
+          {row.audio && <Icon name="waveform" size="s" label={t('audio')} />}
+          {clock(row.length_ms)}
+        </span>
         {langsLabel && <span>{langsLabel}</span>}
         {row.draft && <Tag title={t('draft.tip')}>{t('draft')}</Tag>}
-        {row.audio && <Tag title={t('audio.tip')}>{t('audio')}</Tag>}
         {row.filed && <Tag tone="out">{t('code.city.filed')}</Tag>}
       </div>
+
+      {!isRecordingThis && overview?.id === row.id && overview.take === activeTake && (
+        <RecordingOverview key={activeTake} data={overview} onJump={line => {
+          setTab('transcript');
+          pendingTagAtMsRef.current = null;
+          setActiveTag(null);
+          setFocusLineKey(line.key);
+          setScrollToIndex(line.seq);
+          setScrollRevision(prev => prev + 1);
+        }} />
+      )}
 
       {row.tags.length > 0 && (
         <div className="topics" aria-label={t('tags.label')}>
@@ -572,8 +590,6 @@ export function ReaderView({
           })}
         </div>
       )}
-
-      {!isRecordingThis && archiveSlot}
 
       {refineView.kind === 'refining' && (
         <div className="acts" role="status">
@@ -607,7 +623,7 @@ export function ReaderView({
         </div>
       )}
 
-      {refineView.kind === 'draft' && (
+      {refineView.kind === 'draft' && (!row.audio || !!refineView.detailCode) && (
         <div className="acts" role="status">
           {row.audio ? (
             <>
@@ -644,22 +660,20 @@ export function ReaderView({
         </div>
       )}
 
-      {refineView.kind === 'refined' && !isRecordingThis && row.audio && (
-        <div className="acts">
-          <Tag tone="ok">{t('refine.refined')}</Tag>
-          <Pill onClick={onRefine}>{t('refine.regenerate')}</Pill>
-        </div>
-      )}
+      <div className="acts reader-actions">
+        {tab === 'transcript' && (
+          <>
+            {!isRecordingThis && row.audio && refineView.kind === 'draft' && !refineView.detailCode && (
+              <Pill active onClick={onRefine}><Icon name="sparkles" size="s" />{t('refine.action')}</Pill>
+            )}
+            {!isRecordingThis && row.audio && refineView.kind === 'refined' && (
+              <button type="button" className="icon-btn" title={t('refine.regenerate')}
+                aria-label={t('refine.regenerate')} onClick={onRefine}><Icon name="sparkles" /></button>
+            )}
+            <button type="button" className="icon-btn" title={t('act.copy')} aria-label={t('act.copy')}
+              onClick={() => onCopy(activeLangs, activeTake)}><Icon name="copy" /></button>
 
-      {tab === 'transcript' ? (
-        <>
-          <div className="acts">
-            <Button onClick={() => onCopy(activeLangs, activeTake)}>
-              <Icon name="copy" size="s" />
-              {t('act.copy')}
-            </Button>
-
-            {recording.shown.map((lang) => {
+            {recording.shown.length > 1 && recording.shown.map((lang) => {
               const on = activeLangs.includes(lang);
               const isLastActive = on && activeLangs.length <= 1;
               return (
@@ -702,14 +716,12 @@ export function ReaderView({
             </div>
 
             <div ref={exportMenuRef} style={{ position: 'relative' }}>
-              <Pill
-                active={openMenu === 'export'}
+              <button type="button" className="icon-btn" aria-label={t('act.export')} title={t('act.export')}
                 aria-expanded={openMenu === 'export'}
                 onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
               >
-                {t('act.export')}
-                <Icon name="chevron-down" size="s" />
-              </Pill>
+                <Icon name="download" />
+              </button>
               {openMenu === 'export' && (
                 <div className="pop pop-right menu" role="menu">
                   {exportersFor(exporters, recording.audio_ext).map((exp) => (
@@ -729,8 +741,13 @@ export function ReaderView({
                 </div>
               )}
             </div>
-          </div>
+          </>
+        )}
+        {!isRecordingThis && archiveSlot}
+      </div>
 
+      {tab === 'transcript' ? (
+        <>
           <TranscriptList
             id={row.id}
             take={activeTake}
@@ -739,6 +756,7 @@ export function ReaderView({
             activeLangs={activeLangs}
             highlightLineKey={focusLineKey}
             scrollToIndex={scrollToIndex}
+            scrollRevision={scrollRevision}
             onEditLine={onEditLine}
             onEditSpeaker={onEditSpeaker}
             onAddNote={onAddNote}
@@ -896,6 +914,8 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
   const recQuery = useQuery({ view: 'Recording', id });
 
   const recording = recQuery.data;
+  const overview = useQuery(recording?.row?.length_ms && session?.id !== id
+    ? { view: 'Overview', id, take: take ?? recording.take } : null);
   if (!recording || !recording.row) {
     if (recQuery.status === 'error') {
       return (
@@ -937,6 +957,7 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
     <ReaderView
       key={recording.row.id}
       recording={recording}
+      overview={overview.data}
       progressRefine={progress.refine}
       progressRefines={progress.refines}
       progressImports={progress.imports}
