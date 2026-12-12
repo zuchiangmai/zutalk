@@ -14,7 +14,6 @@ import { type Bus, resetChannel, startBus } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
 import { LibraryView } from '../src/pages/LibraryPage';
 import { findLineIndexForTime, ReaderView } from '../src/pages/ReaderPage';
-import { ResultView } from '../src/pages/ResultPage';
 import { installDomMocks } from './dom';
 
 let restoreDom: () => void = () => {};
@@ -397,11 +396,11 @@ describe('ReaderView titles, tag jump, and remember term', () => {
   });
 });
 
-describe('ResultView tags and titling progress', () => {
+describe('Saved reader tags and titling progress', () => {
   it('renders tag chips and non-blocking titling status', () => {
     mountTranscriptBus();
     render(
-      <ResultView
+      <ReaderView justSaved isRecordingThis={false}
         recording={makeRecording('Ai')}
         progressRefine={null}
         progressTitle={{ id: 'rec-titles', step: 'titling', done: 0, of: 1 }}
@@ -409,7 +408,10 @@ describe('ResultView tags and titling progress', () => {
         onChangeTitle={vi.fn()}
         onRefine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onOpenReader={vi.fn()}
+        onRemoveNote={vi.fn()}
+        onEditNote={vi.fn()}
+        onRemove={vi.fn()}
+        onDestroyAudio={vi.fn()}
         onCopy={vi.fn()}
         onExport={vi.fn()}
         onEditLine={vi.fn()}

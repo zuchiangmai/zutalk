@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -93,6 +93,9 @@ pub fn wav(file: &Path, ms: u32) {
     std::fs::write(file, [wav_header(samples), pcm.collect()].concat()).expect("it is written");
 }
 
+/// One 320-sample microphone callback at 16 kHz, scheduled without accumulating sleep drift.
+const HUM_PERIOD_MS: u64 = 20;
+
 /// A microphone that hums, in real time, until it is closed. A file is read as it is.
 fn hum(
     source: Source,
@@ -108,9 +111,11 @@ fn hum(
     let open: Open = Box::new(|_, lost| {
         let (mut ring, feed) = Feed::new(16_000, 1, lost.clone())?;
         thread::spawn(move || {
+            let mut next = Instant::now();
             while !ring.is_abandoned() {
                 offer(&mut ring, (0..320).map(|i| (i as f32 * 0.17).sin() * 0.3));
-                thread::sleep(Duration::from_millis(20));
+                next += Duration::from_millis(HUM_PERIOD_MS);
+                thread::sleep(next.saturating_duration_since(Instant::now()));
             }
         });
         Ok((feed, Box::new(|| None) as Keep))

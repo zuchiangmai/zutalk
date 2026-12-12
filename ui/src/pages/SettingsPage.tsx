@@ -28,37 +28,12 @@ import {
 import { Icon } from '../ds/icons';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { keyFromView } from '../ds/stateView';
+import { captionLanesFor, captionLimit, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
 
 /** All four audio retention policies exposed by Settings (null = forever, 30d, 7d, 0 = delete after refined). */
 export const KEEP_OPTIONS: readonly (number | null)[] = [null, 30, 7, 0];
 
 const QUALITY_OPTIONS: readonly Quality[] = ['Meeting', 'Podcast', 'Master'];
-
-const LIVE_MICROS_PER_LANE_SECOND = 50;
-const LOW_QUOTA_WARN_MS = 30 * 60_000;
-
-/** Maps selected caption languages to concurrent Soniox stream lanes (1 for 1–2 langs, 3 for 3–4 langs). */
-export function captionLanesFor(shown: readonly string[]): 1 | 3 {
-  return Math.min(4, shown.length) >= 3 ? 3 : 1;
-}
-
-/** Converts remaining micro-dollar balance into remaining live-caption milliseconds at current lane count. */
-export function quotaRemainingMs(leftMicros: number, shown: readonly string[]): number {
-  const rate = LIVE_MICROS_PER_LANE_SECOND * captionLanesFor(shown);
-  return Math.floor(Math.max(0, leftMicros) / rate) * 1000;
-}
-
-/** Returns rounded remaining minutes when signed-in community quota falls below 30 minutes (and > 0), else null. */
-export function lowQuotaMinutes(
-  state: Pick<State, 'me' | 'left' | 'keys' | 'setup'> | null | undefined,
-): number | null {
-  if (!state?.me || state.left === null || state.left <= 0) return null;
-  const usesGranted = state.keys.some(([svc, from]) => svc === 'soniox' && from === 'Granted');
-  if (!usesGranted) return null;
-  const remMs = quotaRemainingMs(state.left, state.setup.shown);
-  if (remMs <= 0 || remMs >= LOW_QUOTA_WARN_MS) return null;
-  return Math.max(1, Math.ceil(remMs / 60_000));
-}
 
 function avatarInitial(handle: string | null, did: string): string {
   if (handle) {
@@ -111,6 +86,7 @@ function sectionTitle(section: SettingsSection | 'all'): string {
 
 export type SettingsViewProps = {
   state: State;
+  nowMs?: number;
   topicsCount: number;
   theme: ThemePref;
   overlayOpen: boolean;
@@ -140,6 +116,7 @@ export type SettingsViewProps = {
 /** Pure presentational Settings page supporting focused category sections or full standalone view. */
 export function SettingsView({
   state,
+  nowMs,
   topicsCount,
   theme,
   overlayOpen,
@@ -199,6 +176,10 @@ export function SettingsView({
   const updateBlocked = recording || importing;
 
   const showAll = section === 'all';
+  const limit = captionLimit(state, nowMs);
+  const lowMinutes = lowQuotaMinutes(state, nowMs);
+  const streams = captionLanesFor(state.setup.shown);
+  const granted = usesCaptionQuota(state);
   const readyVersion =
     state.update ??
     (state.update_status.is === 'Ready' ? state.update_status.version : null);
@@ -282,25 +263,18 @@ export function SettingsView({
                   <span style={{ fontSize: 14, fontWeight: 600 }}>
                     {t('settings.quota_community')}
                   </span>
-                  <Tag>{t('settings.quota_resets_monthly')}</Tag>
-                  {state.left !== null && (
-                    <Tag>{t('settings.quota_lanes', captionLanesFor(state.setup.shown))}</Tag>
+                  {limit !== 'daily' && <Tag>{t('settings.quota_resets_monthly')}</Tag>}
+                  {state.left != null && state.left > 0 && !limit && (
+                    <Tag>{streams === 1 ? t('settings.quota_single') : t('settings.quota_lanes', streams)}</Tag>
                   )}
                   <span className="spacer" />
-                  {state.left !== null &&
-                    (state.left > 0 && quotaRemainingMs(state.left, state.setup.shown) < LOW_QUOTA_WARN_MS ? (
-                      <Tag tone="warn" className="num">
-                        {t(
-                          'quota.low_minutes',
-                          Math.max(1, Math.ceil(quotaRemainingMs(state.left, state.setup.shown) / 60_000)),
-                        )}
-                      </Tag>
-                    ) : (
-                      <span className="k num">
-                        {t('left', clock(quotaRemainingMs(state.left, state.setup.shown)))}
-                      </span>
-                    ))}
-                  {state.left === 0 && <Tag tone="warn">{t('code.quota')}</Tag>}
+                  {limit || state.left === 0 ? (
+                    <Tag tone="warn">{t(limit === 'daily' ? 'code.captions.quota.daily' : 'code.captions.quota')}</Tag>
+                  ) : lowMinutes ? (
+                    <Tag tone="warn" className="num">{t('quota.low_minutes', lowMinutes)}</Tag>
+                  ) : state.left !== null && (
+                    <span className="k num">{t('left', clock(quotaRemainingMs(state.left, state.setup.shown)))}</span>
+                  )}
                   <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
                 </div>
 
@@ -318,69 +292,66 @@ export function SettingsView({
             )}
           </div>
 
-          <div className="line" style={{ marginTop: 16 }}>
-            <span className="k">{t('settings.own_keys')}</span>
-            <Tag>{t('settings.own_keys_precedence')}</Tag>
-          </div>
-
-          {state.keys.map(([service, from]) => {
-            const badge = keyFromView(from);
-            const grantedExhausted = from === 'Granted' && state.me !== null && state.left === 0;
-            const inputVal = keyInputs[service] ?? '';
-            const label =
-              service === 'soniox'
-                ? t('key.soniox')
-                : service === 'openrouter'
-                  ? t('key.openrouter')
-                  : service;
-            const displayName =
-              service === 'soniox'
-                ? 'Soniox'
-                : service === 'openrouter'
-                  ? 'OpenRouter'
-                  : service;
-            return (
-              <form
-                key={service}
-                className="line"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const trimmed = inputVal.trim();
-                  if (!trimmed) return;
-                  onOwnKey(service, trimmed);
-                  setKeyInputs((prev) => ({ ...prev, [service]: '' }));
-                }}
-              >
-                <span style={{ width: 96, fontWeight: 500 }}>{displayName}</span>
-                {grantedExhausted ? (
-                  <Tag tone="warn">{t('code.quota')}</Tag>
-                ) : (
-                  <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(badge.labelKey)}</Tag>
-                )}
-                <span className="spacer" />
-                <input
-                  className="field"
-                  type="password"
-                  autoComplete="off"
-                  aria-label={label}
-                  placeholder={t('settings.key_placeholder')}
-                  value={inputVal}
-                  onChange={(e) =>
-                    setKeyInputs((prev) => ({ ...prev, [service]: e.target.value }))
-                  }
-                  style={{ width: 176 }}
-                />
-                <Pill type="submit" disabled={!inputVal.trim()}>
-                  {t('save')}
-                </Pill>
-                {from === 'Own' && (
-                  <Pill quiet onClick={() => onOwnKey(service, null)}>
-                    {t('remove')}
+          <details className="quota-keys" open={!granted}>
+            <summary>
+              <Icon name="chevron-down" size="s" />
+              {t('settings.own_keys')}
+            </summary>
+            <div className="k">{t('settings.own_keys_precedence')}</div>
+            {state.keys.map(([service, from]) => {
+              const badge = keyFromView(from);
+              const inputVal = keyInputs[service] ?? '';
+              const label =
+                service === 'soniox'
+                  ? t('key.soniox')
+                  : service === 'openrouter'
+                    ? t('key.openrouter')
+                    : service;
+              const displayName =
+                service === 'soniox'
+                  ? 'Soniox'
+                  : service === 'openrouter'
+                    ? 'OpenRouter'
+                    : service;
+              return (
+                <form
+                  key={service}
+                  className="line"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = inputVal.trim();
+                    if (!trimmed) return;
+                    onOwnKey(service, trimmed);
+                    setKeyInputs((prev) => ({ ...prev, [service]: '' }));
+                  }}
+                >
+                  <span style={{ width: 96, fontWeight: 500 }}>{displayName}</span>
+                  <Tag tone={badge.tone === 'ok' && !limit ? 'ok' : 'neutral'}>{t(badge.labelKey)}</Tag>
+                  <span className="spacer" />
+                  <input
+                    className="field"
+                    type="password"
+                    autoComplete="off"
+                    aria-label={label}
+                    placeholder={t('settings.key_placeholder')}
+                    value={inputVal}
+                    onChange={(e) =>
+                      setKeyInputs((prev) => ({ ...prev, [service]: e.target.value }))
+                    }
+                    style={{ width: 176 }}
+                  />
+                  <Pill type="submit" disabled={!inputVal.trim()}>
+                    {t('save')}
                   </Pill>
-                )}
-              </form>
-            );
-          })}
+                  {from === 'Own' && (
+                    <Pill quiet onClick={() => onOwnKey(service, null)}>
+                      {t('remove')}
+                    </Pill>
+                  )}
+                </form>
+              );
+            })}
+          </details>
         </section>
       )}
 
@@ -748,7 +719,7 @@ export function SettingsView({
 }
 
 /** Bus-connected Settings page. */
-export function SettingsPage({ section = 'all' }: { section?: SettingsSection | 'all' }) {
+export function SettingsPage({ section = 'all', nowMs }: { section?: SettingsSection | 'all'; nowMs?: number }) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const progress = useSource(progressSource);
@@ -769,6 +740,7 @@ export function SettingsPage({ section = 'all' }: { section?: SettingsSection | 
   return (
     <SettingsView
       state={state}
+      nowMs={nowMs}
       topicsCount={topicsCount}
       theme={theme}
       overlayOpen={overlayOpen}

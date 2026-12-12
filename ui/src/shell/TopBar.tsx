@@ -63,7 +63,7 @@ export function TopBar({
   const lowQuotaTag =
     typeof lowQuotaMinutes === 'number' && lowQuotaMinutes > 0 ? (
       <Tag tone="warn" className="num">
-        {t('quota.low_minutes', lowQuotaMinutes)}
+        {t('quota.low_captions', lowQuotaMinutes)}
       </Tag>
     ) : null;
 

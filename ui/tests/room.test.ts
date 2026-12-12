@@ -289,8 +289,14 @@ describe('a room frame', () => {
 
       const stop = read('https://talk.example/rooms/r-live/events', fragment);
       const es1 = instances[instances.length - 1];
+      const firstStatus = new Promise<void>((resolve) => {
+        const unsubscribe = roomStatusSource.subscribe(() => {
+          unsubscribe();
+          resolve();
+        });
+      });
       es1.emit('slot', sealedFrame);
-      await flushMicro();
+      await firstStatus;
       expect(roomStatusSource.getSnapshot()).toBe('live');
       expect(roomLiveSource.getSnapshot()).toHaveLength(1);
 

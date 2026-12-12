@@ -515,12 +515,7 @@ impl Hub {
         {
             return;
         }
-        if let Ok(streams) = lane::captions_for(
-            false,
-            &self.state.setup.spoken,
-            &self.state.setup.shown,
-            self.has_key(Service::Soniox),
-        ) {
+        if let Ok(streams) = self.caption_streams(false) {
             self.work.warm_live_keys(streams.len());
         }
     }
@@ -1312,23 +1307,25 @@ impl Hub {
         ids.into_iter().collect()
     }
 
-    fn has_key(&self, service: Service) -> bool {
+    fn caption_streams(&self, file: bool) -> Result<Vec<lane::Stream>, &'static str> {
+        let setup = &self.state.setup;
+        let service = Service::Soniox;
         let from = self
             .state
             .keys
             .iter()
             .find(|(name, _)| name == service.name())
             .map_or(From::Nowhere, |(_, from)| *from);
-        match from {
-            From::Nowhere => false,
-            From::Own => true,
-            From::Granted => {
-                if service == Service::Soniox && self.state.left == Some(0) {
-                    return false;
-                }
-                !self.state.quota.as_ref().is_some_and(|q| quota::is_exhausted(q, service, now()))
+        let streams = lane::captions_for(file, &setup.spoken, &setup.shown, from != From::Nowhere)?;
+        if from == From::Granted {
+            if self.state.left == Some(0) {
+                return Err("captions.quota");
+            }
+            if self.state.quota.as_ref().is_some_and(|q| quota::is_exhausted(q, service, now())) {
+                return Err("captions.quota.daily");
             }
         }
+        Ok(streams)
     }
 
     fn import(&mut self, paths: Vec<String>) -> Result<(), &'static str> {
@@ -1414,8 +1411,8 @@ impl Hub {
         } else {
             Vec::new()
         };
+        let captions = self.caption_streams(file);
         let (spoken, shown, topics) = (setup.spoken, setup.shown, setup.topics);
-        let captions = lane::captions_for(file, &spoken, &shown, self.has_key(Service::Soniox));
         let initial = match &captions {
             Ok(_) => Status::Connecting,
             Err(why) => Status::AudioOnly { why: (*why).into() },

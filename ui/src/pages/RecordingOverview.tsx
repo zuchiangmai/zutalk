@@ -21,59 +21,53 @@ function nearest(bins: Interval[], index: number) {
   return null;
 }
 
-type Props = { data: Overview; onJump: (line: OverviewAnchor) => void };
+type Props = {
+  data: Overview;
+  selectedMs: number | null;
+  onJump: (at: number, line: OverviewAnchor | null) => void;
+};
 
-/** Inspect one shared clock. Only explicit activation scrolls the transcript. */
-export function RecordingOverview({ data, onJump }: Props) {
+/** A hover previews a point. Only an explicit selection moves the transcript. */
+export function RecordingOverview({ data, selectedMs, onJump }: Props) {
   const { bins, width, duration, pending } = data;
-  const [chosen, setChosen] = useState<number | null>(null);
-  const [inspecting, setInspecting] = useState(false);
+  const [preview, setPreview] = useState<number | null>(null);
   const sound = bins.some(b => b.seen);
   const text = bins.some(b => b.words || b.lost);
-  if (!bins.length || (!pending && !text && !sound)) return null;
+  if (!duration || !bins.length || (!pending && !text && !sound)) return null;
   const issues = bins.flatMap((b, i) =>
     (b.review || b.lost) && (i === 0 || evidence(bins[i - 1]) !== evidence(b)) ? [i] : []);
-  const index = Math.min(bins.length - 1, chosen ?? issues[0] ?? 0);
+  const clamp = (i: number) => Math.max(0, Math.min(bins.length - 1, i));
+  const selected = selectedMs === null ? null : clamp(Math.floor(selectedMs / width));
+  const index = clamp(preview ?? selected ?? issues[0] ?? 0);
   const current = bins[index];
-  let start = index;
-  let end = index + 1;
-  if (current.lost || current.review) {
-    while (start > 0 && evidence(bins[start - 1]) === evidence(current)) start--;
-    while (end < bins.length && evidence(bins[end]) === evidence(current)) end++;
-  }
-  const time = clock(start * width) + ' – ' + clock(Math.min(duration, end * width));
+  const instant = selected === index && selectedMs !== null
+    ? selectedMs : index * width + Math.min(width, duration - index * width) / 2;
+  const time = clock(instant);
   const summary = t(`overview.${evidence(current)}`);
   const title = t(sound || pending ? 'overview.title' : 'overview.textOnly');
-  const position = (x: number, rect: DOMRect) => {
-    if (!rect.width) return index;
-    const pos = Math.floor((x - rect.left) * duration / rect.width / width);
-    return Math.max(0, Math.min(bins.length - 1, pos));
-  };
+  const position = (x: number, rect: DOMRect) =>
+    rect.width ? clamp(Math.floor((x - rect.left) * duration / rect.width / width)) : index;
   const canJump = bins.some(b => b.anchor);
   const activate = (pos: number) => {
-    setChosen(pos);
-    const target = nearest(bins, pos);
-    if (target) onJump(target);
+    setPreview(pos);
+    const end = Math.min(duration, (pos + 1) * width);
+    onJump((pos * width + end) / 2, nearest(bins, pos));
   };
-  const point = 100 * Math.min(duration, (index + 0.5) * width) / duration;
-  const select = (pos: number) => {
-    setChosen(pos);
-    setInspecting(true);
-  };
-  const next = () => select(chosen === null && !inspecting ? issues[0] : issues.find(i => i > index) ?? issues[0]);
+  const point = 100 * (index * width + Math.min(width, duration - index * width) / 2) / duration;
+  const next = () => activate(issues.find(i => i > (selected ?? -1)) ?? issues[0]);
+  const hide = () => setPreview(null);
   return (
     <section className="audio-overview" aria-label={title} aria-busy={pending}
-      data-audio={sound || !!pending} onPointerLeave={() => setInspecting(false)}
-      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setInspecting(false); }}
-      onKeyDown={e => { if (e.key === 'Escape') setInspecting(false); }}>
+      data-audio={sound || !!pending} onPointerLeave={hide}
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) hide(); }}
+      onKeyDown={e => { if (e.key === 'Escape') hide(); }}>
       <div className="overview-axis" role="slider" tabIndex={0}
         aria-label={title} aria-valuemin={0} aria-valuemax={bins.length - 1}
         aria-valuenow={index} aria-valuetext={time + ' · ' + summary}
         aria-description={canJump ? t('overview.jump') : undefined}
-        data-jump={canJump} onFocus={() => setInspecting(true)}
-        onPointerMove={e => select(position(e.clientX, e.currentTarget.getBoundingClientRect()))}
+        data-jump={canJump} onFocus={() => setPreview(index)} onPointerLeave={hide}
+        onPointerMove={e => setPreview(position(e.clientX, e.currentTarget.getBoundingClientRect()))}
         onClick={e => {
-          setInspecting(true);
           activate(e.detail === 0 ? index : position(e.clientX, e.currentTarget.getBoundingClientRect()));
         }}
         onKeyDown={e => {
@@ -83,7 +77,7 @@ export function RecordingOverview({ data, onJump }: Props) {
           };
           if (Object.hasOwn(steps, e.key)) {
             e.preventDefault();
-            select(Math.max(0, Math.min(bins.length - 1, steps[e.key])));
+            setPreview(clamp(steps[e.key]));
           } else if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             activate(index);
@@ -91,7 +85,7 @@ export function RecordingOverview({ data, onJump }: Props) {
         }}>
         {bins.map((b, i) => {
           const quiet = !b.seen || b.rms <= QUIET_RMS;
-          const height = b.seen && !quiet ? 3 + 34 * barScale(b.rms) ** 2 : 3;
+          const height = b.seen && !quiet ? 2 + 32 * barScale(b.rms) ** 2 : 2;
           return (
             <span key={i} className="overview-bin" aria-hidden="true"
               style={{ flexGrow: Math.min(width, duration - i * width) / width }}
@@ -100,9 +94,13 @@ export function RecordingOverview({ data, onJump }: Props) {
             </span>
           );
         })}
-        {inspecting && (
+        {selectedMs !== null && (
+          <i className="overview-pin" aria-hidden="true"
+            style={{ left: Math.min(100, Math.max(0, selectedMs / duration * 100)) + '%' }} />
+        )}
+        {preview !== null && (
           <>
-            <i className="overview-cursor" aria-hidden="true" style={{ left: point + '%' }} />
+            {selected !== index && <i className="overview-cursor" aria-hidden="true" style={{ left: point + '%' }} />}
             <span className="overview-tip" role="tooltip" data-evidence={evidence(current)}
               style={{ left: point + '%', transform: 'translateX(-' + point + '%)' }}>
               <span className="num">{time}</span>

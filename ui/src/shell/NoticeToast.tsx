@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import type { Status } from '$proto/Status';
 import {
   NOTICE_AUTO_DISMISS_MS,
   NOTICE_UNDO_DISMISS_MS,
@@ -10,21 +11,30 @@ import { Icon } from '../ds/icons';
 export type NoticeToastProps = {
   notices: readonly NoticeItem[];
   onDismiss: (n: number) => void;
+  liveStatus?: Status;
   onUndo: (item: NoticeItem) => void;
 };
 
 /** Displays the newest notice as a floating pill; ordinary notices dismiss in 5 s, undo in 8 s. */
-export function NoticeToast({ notices, onDismiss, onUndo }: NoticeToastProps) {
+export function NoticeToast({ notices, onDismiss, onUndo, liveStatus }: NoticeToastProps) {
   const current = notices.length > 0 ? notices[notices.length - 1] : null;
+  const alreadyVisible = !current?.undo && liveStatus?.is === 'AudioOnly' && current?.code === liveStatus.why;
 
   useEffect(() => {
     if (!current) return;
+    if (alreadyVisible) {
+      onDismiss(current.n);
+      return;
+    }
     const timeoutMs = current.undo ? NOTICE_UNDO_DISMISS_MS : NOTICE_AUTO_DISMISS_MS;
     const id = setTimeout(() => onDismiss(current.n), timeoutMs);
     return () => clearTimeout(id);
-  }, [current, onDismiss]);
+  }, [current, onDismiss, alreadyVisible]);
 
-  if (!current) return null;
+  if (!current || alreadyVisible) return null;
+  if (liveStatus && current.code === 'quota.refreshed' && !current.undo) {
+    return <span className="record-sr" role="status">{t('code.quota.refreshed')}</span>;
+  }
 
   return (
     <div className="toast" role="status" aria-live="polite">

@@ -33,8 +33,7 @@ export function levelBarHeights(level: Level, paused: boolean, previous: number[
   return paused ? rest : [...rest, ...previous, barScale(level.rms)].slice(-LEVEL_BARS_COUNT);
 }
 
-const DISABLED = new Set(['file', 'captions.off', 'captions.no_key', 'keys.none', 'keys.quota',
-  'keys.quota.daily', 'keys.refused', 'id.refused', 'key']);
+const DISABLED = new Set(['file', 'captions.off', 'captions.no_key', 'captions.quota', 'captions.quota.daily']);
 
 /** These sources never start a live caption connection. */
 export function captionsDisabled(why: string) {
@@ -55,6 +54,7 @@ export function captionState(status: Status, input: MeterReading) {
 /** A bounded view of the audio meter, independent of the transcript length. */
 export type MeterReading = {
   bars: number[];
+  sampled?: boolean;
   quiet: boolean;
   review: boolean;
   at: number;
@@ -73,7 +73,16 @@ export type Interval = {
 };
 
 /** A saved projection or the last live summary when the local index is unavailable. */
-export type Overview = { id: string; take?: number; pending?: boolean; width: number; duration: number; bins: Interval[] };
+export type Overview = {
+  id: string;
+  take?: number;
+  pending?: boolean;
+  last_text_ms?: number | null;
+  tail_needs_review?: boolean;
+  width: number;
+  duration: number;
+  bins: Interval[];
+};
 
 function blank(): Interval {
   return { rms: 0, seen: false, words: false, lost: false, review: false, off: false };
@@ -94,6 +103,8 @@ export class InputMonitor {
   private lastSound = -QUIET_MS;
   private lastActive = -QUIET_MS;
   private activeSince: number | null = null;
+  private activeMs = 0;
+  private sampled = false;
   private review = false;
   private lastText = '';
   private textAt = 0;
@@ -123,13 +134,18 @@ export class InputMonitor {
     this.lastText = text;
     this.textAt = frame.t_audio;
     if (this.textAt > 0) this.bin(this.textAt).words = true;
+    this.resetActivity();
+  }
+
+  private resetActivity() {
     this.activeSince = null;
+    this.activeMs = 0;
     this.review = false;
   }
 
   pause() {
-    this.activeSince = null;
-    this.review = false;
+    this.resetActivity();
+    this.sampled = false;
     this.lastSound = -QUIET_MS;
     this.lastActive = -QUIET_MS;
     this.bars = levelBarHeights({ rms: 0, peak: 0 }, true);
@@ -140,7 +156,10 @@ export class InputMonitor {
     const at = level.at_ms;
     if (!at || at <= this.at || status.is === 'Paused') return;
     if (at - this.at > SAMPLE_GAP_MS) this.pause();
+    const elapsed = at - this.at;
+    const continuing = this.lastActive === this.at;
     this.at = at;
+    this.sampled = true;
     this.rms = level.rms;
     this.bars = levelBarHeights(level, false, this.bars);
     const bin = this.bin(at);
@@ -151,13 +170,12 @@ export class InputMonitor {
       if (captionsDisabled(status.why)) bin.off = true;
       else bin.lost = true;
     }
-    if (level.rms >= REVIEW_RMS) this.lastActive = at;
-    if (status.is !== 'Recording' || at - this.lastActive >= QUIET_MS) {
-      this.activeSince = null;
-      this.review = false;
-    } else if (level.rms >= REVIEW_RMS) {
+    if (status.is !== 'Recording' || at - this.lastActive >= QUIET_MS) this.resetActivity();
+    if (status.is === 'Recording' && level.rms >= REVIEW_RMS) {
+      if (continuing && this.activeSince !== null) this.activeMs += elapsed;
+      this.lastActive = at;
       this.activeSince ??= at;
-      if (!this.review && at - this.activeSince >= REVIEW_MS) {
+      if (!this.review && this.activeMs >= REVIEW_MS) {
         for (let t = this.activeSince; t < at; t += this.width) this.bin(t).review = true;
         this.review = true;
       }
@@ -166,8 +184,8 @@ export class InputMonitor {
   }
 
   read(): MeterReading {
-    return { bars: this.bars, at: this.at, rms: this.rms,
-      quiet: this.at - this.lastSound >= QUIET_MS, review: this.review };
+    return { bars: this.bars, at: this.at, rms: this.rms, sampled: this.sampled,
+      quiet: this.sampled && this.at - this.lastSound >= QUIET_MS, review: this.review };
   }
 
   finish(): Overview {

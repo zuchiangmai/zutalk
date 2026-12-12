@@ -67,6 +67,21 @@ describe('HomeView', () => {
     move_old: { id: 'old-1', step: 'moving', done: 41, of: 175 },
   };
 
+  it('respects daily resets and own keys without blocking audio recording', () => {
+    const props = { session: null, progress, onStart: vi.fn(), onSetup: vi.fn(), onImport: vi.fn(),
+      onGoLive: vi.fn(), onOpenSettings: vi.fn(), onOpenQuota: vi.fn() };
+    const account: State = { ...baseState, me: 'did:zu:demo', keys: [['soniox', 'Granted']],
+      left: 9000, quota: { resets_at: 10_000, services: [{ service: 'soniox', used: 2, limit: 2, remaining: 0 }] } };
+    const { rerender } = render(<HomeView {...props} state={account} nowMs={9999} />);
+    expect(screen.getByText('Daily caption limit reached')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Start recording' }));
+    expect(props.onStart).toHaveBeenCalledOnce();
+    rerender(<HomeView {...props} state={account} nowMs={10_000} />);
+    expect(screen.queryByRole('button', { name: 'Check Quota' })).toBeNull();
+    rerender(<HomeView {...props} state={{ ...account, keys: [['soniox', 'Own']], left: 0 }} nowMs={9999} />);
+    expect(screen.queryByRole('button', { name: 'Check Quota' })).toBeNull();
+  });
+
   it('starts recording, updates unified languages/sound/device setup, imports, and shows 0.8 migration status', () => {
     const onStart = vi.fn();
     const onSetup = vi.fn<(setup: Setup) => void>();
@@ -93,6 +108,12 @@ describe('HomeView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start recording' }));
     expect(onStart).toHaveBeenCalledTimes(1);
 
+    const languages = screen.getByRole('button', { name: 'Languages' });
+    expect(languages.textContent).toBe('中文 · English');
+    expect(languages.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('button', { name: 'Add to Captions' })).toBeNull();
+    expect(screen.getByText('30 days')).toBeTruthy();
+    fireEvent.click(languages);
     fireEvent.click(screen.getByRole('button', { name: 'Add to Captions' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'ไทย' }));
     expect(onSetup).toHaveBeenCalledWith(
@@ -111,6 +132,9 @@ describe('HomeView', () => {
       expect.objectContaining({ spoken: ['zh', 'en', 'ja'], shown: ['zh', 'en'] }),
     );
 
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Add to Spoken languages' }), { key: 'Escape' });
+    expect(document.activeElement).toBe(languages);
+    expect(languages.getAttribute('aria-expanded')).toBe('false');
     onSetup.mockClear();
     const audioTrigger = screen.getByRole('button', { name: 'Audio input' });
     expect(screen.getByText('System default (Built-in Mic)')).toBeTruthy();
@@ -175,13 +199,16 @@ describe('HomeView', () => {
       />,
     );
 
+    const summary = screen.getByRole('button', { name: 'Languages' });
+    expect(summary.textContent).toBe('Auto-detect → 中文');
+    fireEvent.click(summary);
     expect(screen.getByText('Auto')).toBeTruthy();
     const lastShown = screen.getByRole('button', { name: '中文' }) as HTMLButtonElement;
     expect(lastShown.disabled).toBe(true);
     fireEvent.click(lastShown);
     expect(onSetup).not.toHaveBeenCalled();
 
-    expect(screen.getByText('No key for live text')).toBeTruthy();
+    expect(screen.getByText('Live captions unavailable')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(onSignIn).toHaveBeenCalledTimes(1);
 
@@ -207,8 +234,10 @@ describe('HomeView', () => {
         onSignIn={onSignIn}
       />,
     );
-    expect(screen.getByText('No key for live text')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(screen.getByText('No caption quota available')).toBeTruthy();
+    expect(screen.queryByText('Live captions unavailable')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Start recording' }).hasAttribute('disabled')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Check Quota' }));
     expect(onOpenQuota).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -232,7 +261,7 @@ describe('HomeView', () => {
         onSignIn={onSignIn}
       />,
     );
-    expect(screen.queryByText('No key for live text')).toBeNull();
+    expect(screen.queryByText('Live captions unavailable')).toBeNull();
   });
 
   it('keeps the unified audio input menu visible with muted warning in System mode and preserves pinned mic in Both mode', () => {
@@ -391,10 +420,9 @@ describe('levelBarHeights and resolveLiveAnchor', () => {
 });
 
 describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () => {
-  it('leaves healthy input and captions quiet while keeping device details and retry', () => {
-    const onReconnect = vi.fn();
+  it('leaves healthy input quiet and keeps the retry action outside the meter', () => {
     const input = { quiet: false, at: 25000, review: false, rms: 1000, bars: [0.55] };
-    const props = { input, onReconnect, device: 'Microphone', system: false };
+    const props = { input, device: 'Microphone', system: false };
     const { container, rerender } = render(<RecordingMonitor {...props} status={{ is: 'Recording' }} />);
     expect(container.querySelector('[role=tooltip]')).toBeNull();
     expect(container.querySelector('button.monitor-captions')).toBeNull();
@@ -403,8 +431,22 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     expect(screen.queryByText(/sound is coming in/i)).toBeNull();
     fireEvent.keyDown(document, { key: 'Escape' });
     rerender(<RecordingMonitor {...props} status={{ is: 'AudioOnly', why: 'silent' }} />);
-    fireEvent.click(screen.getByRole('button', { name: /Click to reconnect captions/ }));
-    expect(onReconnect).toHaveBeenCalledOnce();
+    expect(container.querySelector('button.monitor-captions')).toBeNull();
+    expect(container.querySelector('[role=tooltip]')).toBeNull();
+  });
+
+  it('reserves the meter for captured input and gives one explanation per warning', () => {
+    const input = { quiet: true, at: 0, review: false, rms: 0, bars: [0.2] };
+    const props = { input, onReconnect: vi.fn(), device: 'Microphone', system: false };
+    const { container, rerender } = render(<RecordingMonitor {...props} status={{ is: 'Recording' }} />);
+    expect(container.querySelector('[role=tooltip]')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Microphone' }));
+    expect(screen.queryByText(/dBFS/)).toBeNull();
+    rerender(<RecordingMonitor {...props} input={{...input, at: 9000}} status={{ is: 'Paused' }} />);
+    expect(screen.queryByText(/dBFS/)).toBeNull();
+    fireEvent.keyDown(document, {key: 'Escape'});
+    rerender(<RecordingMonitor {...props} input={{...input, at: 22000, rms: 500, quiet: false, review: true}} status={{ is: 'Recording' }} />);
+    expect(container.querySelectorAll('[role=tooltip]')).toHaveLength(1);
   });
 
   const makeSession = (status: Status): Session => ({
@@ -429,11 +471,258 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     ],
   });
 
+  const liveProps = () => ({
+    level: { rms: 550, peak: 3100, at_ms: 4_380_000 },
+    notes: [], elapsedMs: 4_380_000, captionsOpen: false, host: { is: 'Idle' } as const,
+    update: null, signedIn: true, onPause: vi.fn(), onResume: vi.fn(), onStop: vi.fn(),
+    onReconnect: vi.fn(), onToggleCaptions: vi.fn(), onAddNote: vi.fn(), onRemoveNote: vi.fn(),
+    onUpdate: vi.fn(), onOpenSettings: vi.fn(), onRefreshQuota: vi.fn(),
+  });
+
+  const cut = (why: string, health: 'Dead' | 'Stalled' = 'Dead'): Frame => ({
+    t_audio: 4_379_000,
+    columns: ['en', 'zh'].map(language => ({
+      language, rate: 0, lines: [{ speaker: '', text: language === 'en' ? 'Last words' : '上一句', units: [] }],
+      tail: null, health: { is: health, why },
+    })),
+  });
+
+  it.each(['keys.quota', 'quota', 'keys.quota.daily', 'quota.daily'])(
+    'keeps one visible recovery next to the clock after a bilingual %s interruption', why => {
+      const props = liveProps();
+      const { container, rerender } = render(
+        <LiveView {...props} session={makeSession({ is: 'AudioOnly', why })} frame={cut(why)}
+          quotaMs={0} lowQuotaMins={5} />,
+      );
+      expect(screen.getByText('Last words')).toBeTruthy();
+      expect(screen.getByText('上一句')).toBeTruthy();
+      const message = screen.getByText(why.endsWith('daily') ? 'Daily caption limit reached' : 'Caption quota reached');
+      expect(message.closest('.live-scroll, .record-sr, [role=tooltip]')).toBeNull();
+      expect(screen.getByText('Recording continues.')).toBeTruthy();
+      expect(screen.queryByText(/Disconnected|API key/)).toBeNull();
+      expect(container.querySelector('.cap-head button, .cap-tail .caret')).toBeNull();
+      expect(screen.getByText('1:13:00')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Check Quota' }));
+      expect(props.onRefreshQuota).toHaveBeenCalledOnce();
+      expect(props.onReconnect).not.toHaveBeenCalled();
+      rerender(<LiveView {...props} session={makeSession({ is: 'AudioOnly', why })} frame={cut(why)}
+        quotaMs={3_600_000} />);
+      expect(screen.getByText(/1:00:00/)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Resume Captions' }));
+      expect(props.onReconnect).toHaveBeenCalledOnce();
+      expect(props.onStop).not.toHaveBeenCalled();
+      rerender(<LiveView {...props} session={makeSession({ is: 'Recording' })}
+        frame={makeFrame(4_390_000, 'New sentence')} quotaMs={0} />);
+      expect(screen.queryByText(/quota reached|Recording continues/)).toBeNull();
+      expect(screen.getByText('New sentence')).toBeTruthy();
+    },
+  );
+
+  it('distinguishes a temporary interruption, a stopped connection and a single affected column', () => {
+    const props = liveProps();
+    const session = makeSession({ is: 'AudioOnly', why: 'connect' });
+    const { rerender } = render(<LiveView {...props} session={session} frame={cut('connect', 'Stalled')} />);
+    expect(screen.getByText('Reconnecting captions…')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+    rerender(<LiveView {...props} session={session} frame={cut('connect')} />);
+    expect(screen.getByText('Captions disconnected')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(props.onReconnect).toHaveBeenCalledOnce();
+    const partial = cut('connect');
+    partial.columns[0].health = { is: 'Live' };
+    rerender(<LiveView {...props} session={makeSession({ is: 'Recording' })} frame={partial} />);
+    expect(screen.queryByText('Captions disconnected')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Reconnect' }).closest('.cap-col')?.getAttribute('lang')).toBe('zh');
+  });
+
+  it('keeps the actionable failure when another language is reconnecting', () => {
+    const props = liveProps();
+    const mixed = cut('connect', 'Stalled');
+    mixed.columns[1].health = { is: 'Dead', why: 'keys.quota' };
+    const { rerender } = render(<LiveView {...props} session={makeSession({ is: 'AudioOnly', why: 'connect' })}
+      frame={mixed} quotaMs={0} />);
+    expect(screen.getByRole('button', { name: 'Check Quota' })).toBeTruthy();
+    expect(screen.queryByText('Captions disconnected')).toBeNull();
+    rerender(<LiveView {...props} session={makeSession({ is: 'AudioOnly', why: 'keys.refused' })}
+      frame={cut('keys.refused')} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(props.onOpenSettings).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(props.onReconnect).toHaveBeenCalledOnce();
+  });
+
+  it('marks and locks notes to current audio when the last caption is stale', () => {
+    const props = liveProps();
+    const session = makeSession({ is: 'AudioOnly', why: 'keys.quota' });
+    const frame = { ...cut('keys.quota'), t_audio: 3_739_000 };
+    const { container, rerender } = render(<LiveView {...props} session={session} frame={frame} initialNotesOpen />);
+    fireEvent.keyDown(window, { key: 'm' });
+    fireEvent.click(screen.getByRole('button', { name: 'Mark' }));
+    expect(props.onAddNote.mock.calls).toEqual([[props.elapsedMs, ''], [props.elapsedMs, '']]);
+    const input = screen.getByRole('textbox', { name: 'Jot a note' });
+    fireEvent.change(input, { target: { value: 'Discussion' } });
+    expect(container.querySelector('.anchor')?.textContent).not.toContain('Last words');
+    rerender(<LiveView {...props} session={makeSession({ is: 'Recording' })}
+      elapsedMs={4_400_000} frame={makeFrame(4_397_000, 'After')} initialNotesOpen />);
+    fireEvent.submit(input.closest('form')!);
+    expect(props.onAddNote).toHaveBeenLastCalledWith(props.elapsedMs, 'Discussion');
+  });
+
+  it('never offers a dead reconnect when recording started with no caption channel', () => {
+    const props = liveProps();
+    const { rerender } = render(<LiveView {...props} session={makeSession({ is: 'AudioOnly', why: 'captions.quota' })}
+      frame={null} quotaMs={0} />);
+    expect(screen.getByText('No caption quota available')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Check Quota' }));
+    expect(screen.queryByRole('button', { name: /Reconnect|Resume Captions/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+    rerender(<LiveView {...props} session={makeSession({ is: 'AudioOnly', why: 'captions.quota' })}
+      frame={null} quotaMs={3_600_000} />);
+    expect(screen.getByText('Captions are off for this recording')).toBeTruthy();
+    expect(screen.queryByText('No caption quota available')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Reconnect|Resume Captions/ })).toBeNull();
+  });
+
+  it('keeps normal activity distinct from a silent caption service and a stopped one', () => {
+    const props = liveProps();
+    const session = makeSession({ is: 'Recording' });
+    const reading = { quiet: false, review: true, at: 25_000, rms: 1500, bars: [0.5] };
+    const { rerender } = render(<LiveView {...props} session={session} frame={makeFrame(1000, 'Earlier')}
+      reading={reading} />);
+    expect(screen.getByRole('status').textContent).toContain('20s of sound without new captions');
+    expect(screen.queryByText(/quota|disconnected/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+    rerender(<LiveView {...props} session={session} frame={makeFrame(26_000, 'Later')}
+      reading={{ ...reading, review: false }} />);
+    expect(screen.getByRole('status').textContent).toBe('Recording');
+    const stopped = makeSession({ is: 'AudioOnly', why: 'keys.quota' });
+    rerender(<LiveView {...props} session={stopped} frame={cut('keys.quota', 'Stalled')} />);
+    expect(screen.getByText('Reconnecting captions…')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Check Quota' })).toBeNull();
+    rerender(<LiveView {...props} session={stopped} frame={cut('keys.quota')} quotaMs={500_000} />);
+    expect(screen.getByRole('button', { name: 'Check Quota' })).toBeTruthy();
+    expect(props.onReconnect).not.toHaveBeenCalled();
+  });
+
+  it('keeps captions paused after a daily reset until explicitly resumed', () => {
+    const props = liveProps();
+    const why = 'keys.quota.daily';
+    const view = { ...props, session: makeSession({ is: 'AudioOnly', why }), frame: cut(why), quotaMs: 3_600_000 };
+    const { rerender } = render(<LiveView {...view} dailyBlocked />);
+    fireEvent.click(screen.getByRole('button', { name: 'Check Quota' }));
+    expect(screen.getByText('Daily caption limit reached')).toBeTruthy();
+    expect(screen.queryByText(/1:00:00/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Resume Captions' })).toBeNull();
+    rerender(<LiveView {...view} dailyBlocked={false} quotaRefreshed />);
+    expect(screen.queryByText('Daily caption limit reached')).toBeNull();
+    expect(screen.getByText('Captions paused')).toBeTruthy();
+    expect(screen.getByText(/1:00:00/)).toBeTruthy();
+    expect(props.onReconnect).not.toHaveBeenCalled();
+    rerender(<LiveView {...view} dailyBlocked={false} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Resume Captions' }));
+    expect(props.onReconnect).toHaveBeenCalledOnce();
+  });
+
+  it('does not show unused balance as immediately available time while a daily limit applies', () => {
+    const props = liveProps();
+    const session = makeSession({ is: 'AudioOnly', why: 'captions.quota.daily' });
+    const { rerender } = render(<LiveView {...props} session={session} frame={null} quotaMs={3_600_000} dailyBlocked />);
+    fireEvent.click(screen.getByRole('button', { name: 'Check Quota' }));
+    expect(screen.queryByText(/1:00:00/)).toBeNull();
+    expect(screen.getByText('Daily caption limit reached')).toBeTruthy();
+    rerender(<LiveView {...props} session={session} frame={null} quotaMs={3_600_000} dailyBlocked={false} />);
+    expect(screen.getByText('Captions are off for this recording')).toBeTruthy();
+    expect(screen.queryByText('Daily caption limit reached')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Reconnect|Resume Captions/ })).toBeNull();
+  });
+
+  it.each([
+    ['Capture', 'Stalled', 'Sound stopped arriving'],
+    ['Tape', 'Stalled', 'Saving audio fell behind'],
+    ['Tape', 'Dead', 'The audio could not be saved'],
+  ] as const)('puts a %s %s audio fault ahead of a caption interruption', (stage, is, message) => {
+    const props = liveProps();
+    const water = { now_ms: 10_000, clock_ms: 9_000, marks: [], paused: false };
+    const session = makeSession({ is: 'AudioOnly', why: 'keys.quota' });
+    const { rerender, container } = render(<LiveView {...props} session={session} frame={cut('keys.quota')}
+      water={{ ...water, health: [[stage, { is, why: 'error' }]] }} />);
+    expect(screen.getByRole('alert').textContent).toBe(message);
+    const lastBar = () => container.querySelector<HTMLElement>('.meter i:last-child')?.style.transform;
+    if (stage === 'Capture') {
+      expect(lastBar()).toBe('scaleY(0.2)');
+      fireEvent.click(container.querySelector('.monitor-input')!);
+      expect(container.querySelector('.monitor-scale .num')?.textContent).toBe('—');
+    } else {
+      expect(lastBar()).not.toBe('scaleY(0.2)');
+    }
+    expect(screen.queryByText('Recording continues.')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Check Quota' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+    rerender(<LiveView {...props} session={session} frame={cut('keys.quota')}
+      water={{ ...water, health: [[stage, { is: 'Live' }]] }} />);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(lastBar()).not.toBe('scaleY(0.2)');
+    expect(screen.getByText('Caption quota reached')).toBeTruthy();
+  });
+
+  it.each([
+    ['Capture', 'Audio input delayed'],
+    ['Tape', 'Saving audio fell behind'],
+  ] as const)('withdraws recording reassurance while %s is slow without declaring a failure', (stage, message) => {
+    const props = liveProps();
+    const session = makeSession({ is: 'AudioOnly', why: 'keys.quota' });
+    const water = { now_ms: 4_383_000, clock_ms: 4_383_000, marks: [], paused: false };
+    const { rerender, container } = render(<LiveView {...props} session={session} frame={cut('keys.quota')}
+      water={{ ...water, health: [[stage, { is: 'Slow' }]] }} />);
+    expect(screen.getByRole('status').textContent).toBe(message);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Recording continues.')).toBeNull();
+    expect(!!container.querySelector('.record-time .dot.live')).toBe(false);
+    const lastBar = () => container.querySelector<HTMLElement>('.meter i:last-child')?.style.transform;
+    expect(lastBar() === 'scaleY(0.2)').toBe(stage === 'Capture');
+    rerender(<LiveView {...props} session={session} frame={cut('keys.quota')}
+      water={{ ...water, health: [[stage, { is: 'Live' }]] }} />);
+    expect(screen.getByText('Recording continues.')).toBeTruthy();
+    expect(screen.getByText('Caption quota reached')).toBeTruthy();
+  });
+
+  it('keeps a failed save visible when input is also slow', () => {
+    const props = liveProps();
+    render(<LiveView {...props} session={makeSession({ is: 'Behind' })} frame={null}
+      water={{ now_ms: 6_000, clock_ms: 6_000, marks: [], paused: false,
+        health: [['Capture', { is: 'Slow' }], ['Tape', { is: 'Dead', why: 'tape' }]] }} />);
+    expect(screen.getByRole('alert').textContent).toBe('The audio could not be saved');
+    expect(screen.queryByText(/Recording continues/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'System default microphone' }));
+    expect(screen.getByText('—')).toBeTruthy();
+  });
+
+  it('does not promise recording in caption tooltips before receiving audio', () => {
+    const props = liveProps();
+    render(<LiveView {...props} session={makeSession({ is: 'Connecting' })} frame={null}
+      level={{ rms: 0, peak: 0 }} />);
+    expect(screen.getByRole('button', { name: 'Connecting live captions.' })).toBeTruthy();
+    expect(screen.queryByText(/Recording continues/)).toBeNull();
+  });
+
+  it('does not promise audio before a sample arrives or while paused', () => {
+    const props = liveProps();
+    const session = makeSession({ is: 'AudioOnly', why: 'keys.quota' });
+    const { rerender } = render(<LiveView {...props} session={session} frame={null}
+      level={{ rms: 0, peak: 0 }} />);
+    expect(screen.queryByText('Recording continues.')).toBeNull();
+    rerender(<LiveView {...props} session={session} frame={cut('keys.quota')} />);
+    expect(screen.getByText('Recording continues.')).toBeTruthy();
+    rerender(<LiveView {...props} session={makeSession({ is: 'Paused' })} frame={cut('keys.quota')} />);
+    expect(screen.queryByText('Recording continues.')).toBeNull();
+    expect(screen.queryByText('Caption quota reached')).toBeNull();
+  });
+
   it('displays all 5 session statuses and switches between Pause and Resume', () => {
     const statuses: [Status, string, 'Pause' | 'Resume'][] = [
       [{ is: 'Recording' }, 'Recording', 'Pause'],
       [{ is: 'Paused' }, 'Paused', 'Resume'],
-      [{ is: 'AudioOnly', why: 'captions.no_key' }, 'Recording · audio only · No key for live text', 'Pause'],
+      [{ is: 'AudioOnly', why: 'captions.no_key' }, 'Live captions unavailable', 'Pause'],
       [{ is: 'Connecting' }, 'Recording · connecting text', 'Pause'],
       [{ is: 'Behind' }, 'Recording · text is a little behind', 'Pause'],
     ];
@@ -591,7 +880,7 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
       />,
     );
 
-    expect(screen.getByText('No key for live text', { selector: 'p' })).toBeTruthy();
+    expect(screen.getByText('Live captions unavailable', { selector: 'p' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /reconnect/i })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(onSignIn).toHaveBeenCalledTimes(1);
@@ -627,6 +916,8 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     const stage = container.querySelector('.live-stage')!;
     expect(stage.getAttribute('style')).toContain(`${LIVE_FONT_DEFAULT_PX}px`);
 
+    expect(screen.queryByRole('button', { name: 'Larger caption text' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Caption Display' }));
     fireEvent.click(screen.getByRole('button', { name: 'Larger caption text' }));
     expect(stage.getAttribute('style')).toContain('29px');
     expect(localStorage.getItem(LIVE_FONT_STORAGE_KEY)).toBe('29');
@@ -659,6 +950,28 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     expect(layoutButtons[0]?.getAttribute('aria-pressed')).toBe('true');
     expect(container.querySelector('.caps.Reading')).toBeTruthy();
     localStorage.removeItem(LIVE_FONT_STORAGE_KEY);
+  });
+
+  it('estimates caption time for the active three-language session even if the next setup is bilingual', async () => {
+    const frame = cut('connect');
+    frame.columns.push({ ...frame.columns[0], language: 'th', lines: [] });
+    for (const c of frame.columns) c.health = { is: 'Live' };
+    const stop = startBus({
+      async send() {},
+      listen(on) {
+        on({ kind: 'State', is: { ...EMPTY, me: 'did:zu:demo', keys: [['soniox', 'Granted']],
+          left: 135_000, setup: { ...EMPTY.setup, shown: ['zh', 'en'] } } });
+        on({ kind: 'Signal', is: { seq: 1, signal: { of: 'Session', is: makeSession({ is: 'Recording' }) } } });
+        on({ kind: 'Signal', is: { seq: 1, signal: { of: 'Frame', is: frame } } });
+        return () => {};
+      },
+    });
+    try {
+      render(<LivePage />);
+      expect(await screen.findByText('≈ 15 min of captions')).toBeTruthy();
+    } finally {
+      stop();
+    }
   });
 
   it('LivePage queries Transcript take 0 so live scrollback persists across chunks', async () => {

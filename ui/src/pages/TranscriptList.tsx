@@ -186,6 +186,7 @@ export type TranscriptListProps = {
   highlightLineKey?: string | null;
   scrollToIndex?: number | null;
   scrollRevision?: number;
+  onLocate?: (time: number, key: string) => void;
   onEditLine?: (key: string, language: string, text: string) => void;
   onEditSpeaker?: (label: string, name: string) => void;
   onAddNote?: (
@@ -210,6 +211,7 @@ export function TranscriptList({
   highlightLineKey = null,
   scrollToIndex = null,
   scrollRevision = 0,
+  onLocate,
   onEditLine,
   onEditSpeaker,
   onAddNote,
@@ -831,7 +833,10 @@ export function TranscriptList({
                         {speakerLabel(said.speaker)}
                       </button>
                     ))}
-                  <span className="num">{clock(said.t0)}</span>
+                  {onLocate ? (
+                    <button type="button" className="num line-time" title={t('overview.locate')}
+                      onClick={() => onLocate(said.t0, lineKey)}>{clock(said.t0)}</button>
+                  ) : <span className="num">{clock(said.t0)}</span>}
                 </div>
 
                 {onAddNote && (

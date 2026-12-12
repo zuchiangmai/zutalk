@@ -456,11 +456,15 @@ describe('I8 UI scale & fault visibility acceptance', () => {
         });
       });
 
-      expect(screen.getByText('Recording · audio only · Offline')).toBeTruthy();
+      expect(screen.getByText('Captions disconnected · Offline')).toBeTruthy();
+      expect(screen.queryByText(/Stalled · The service stopped answering/)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Caption Details' }));
       expect(screen.getByText(/Stalled · The service stopped answering/)).toBeTruthy();
       expect(screen.getByText(/Disconnected · Offline/)).toBeTruthy();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(screen.queryByText(/Disconnected · Offline/)).toBeNull();
 
-      fireEvent.click(screen.getByRole('button', { name: /Click to reconnect captions/ }));
+      fireEvent.click(screen.getByRole('button', { name: /reconnect/i }));
       expect(sent).toContainEqual({ do: 'Reconnect' });
 
       // 2. Stop session -> transitions to ResultPage -> Failed('keys.async_refused') visible + Try again + Open settings

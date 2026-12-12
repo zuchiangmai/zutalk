@@ -434,6 +434,176 @@ async fn pol_host_live_recording_settles_draft_and_titles_then_manual_refine_wri
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn caption_quota_on_renewal_keeps_recording_until_explicit_reconnect() {
+    use tokio::time::timeout;
+    use zutalk_core::app::proto::Status;
+
+    /// A local handshake and the first captured block must fit in the hub test deadline.
+    const WAIT_MS: u64 = 20_000;
+    let wait = Duration::from_millis(WAIT_MS);
+    let _store = STORE.lock().await;
+    store(true);
+    let calls = Arc::new(Mutex::new(PolCalls::default()));
+    let pol = mock_pol_host(calls.clone()).await;
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("local caption service");
+    let realtime = format!("ws://{}", source.local_addr().expect("local address"));
+    let say = async |text: &str| {
+        let (stream, _) = source.accept().await.expect("caption connection");
+        let mut ws = accept_async(stream).await.expect("handshake");
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+        let reply = json!({
+            "tokens": [
+                {"text":text, "start_ms":0, "end_ms":100, "language":"en", "is_final":true},
+                {"text":"<end>", "is_final":true}
+            ],
+            "total_audio_proc_ms":100
+        });
+        ws.send(Message::text(reply.to_string())).await.expect("caption");
+        ws
+    };
+    let dir = tempfile::tempdir().expect("recording directory");
+    let mut app = App::with(Config { realtime, ..config_on(dir.path(), &pol.uri()) });
+    app.until(|s| s.left == Some(720_000)).await;
+    app.send(Command::Setup {
+        setup: Setup {
+            spoken: vec!["en".into()],
+            shown: vec!["en".into(), "zh".into()],
+            ..Setup::default()
+        },
+    });
+    app.send(Command::Start);
+    let id = app.session(|s| s.is_some()).await.expect("recording").id;
+    let mut first = timeout(wait, say("Before.")).await.expect("initial captions");
+    let before = |c: &zutalk_core::live::frame::Column| c.lines.iter().any(|l| l.text == "Before.");
+    app.frame(|f| f.columns.iter().any(before)).await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/live"))
+        .respond_with(
+            ResponseTemplate::new(402).insert_header("content-type", DRISL_CT).set_body_bytes(
+                Value::Map(BTreeMap::from([("err".into(), Value::Str("quota".into()))])).encode(),
+            ),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .with_priority(1)
+        .mount(&pol)
+        .await;
+    first.close(None).await.expect("renew the caption connection");
+    app.session(|s| s.is_some_and(|s| s.status.why() == "keys.quota")).await;
+    let (_, interrupted) = app.outlet.frame.now();
+    assert!(interrupted.columns.iter().any(before));
+    let at = app.outlet.level.now().1.at_ms.expect("audio at interruption");
+    let during = timeout(wait, async {
+        loop {
+            let (_, level) = app.outlet.level.next().await.expect("capture continues");
+            if let Some(ms) = level.at_ms
+                && ms > at
+            {
+                break ms;
+            }
+        }
+    })
+    .await
+    .expect("audio advances while captions are unavailable");
+
+    app.send(Command::RefreshQuota);
+    app.notice("quota.refreshed").await;
+    let (_, still) = app.outlet.session.now();
+    assert_eq!(still.as_ref().as_ref().expect("still recording").status.why(), "keys.quota");
+    assert_eq!(app.seen.count("lane.reconnect"), 0);
+    app.send(Command::Reconnect);
+    let mut second = timeout(wait, say("After.")).await.expect("resumed captions");
+    app.frame(|f| f.columns.iter().any(|c| c.lines.iter().any(|l| l.text == "After."))).await;
+    let resumed = app.session(|s| s.is_some_and(|s| s.status == Status::Recording)).await;
+    assert_eq!(resumed.expect("resumed").id, id);
+    assert_eq!(app.seen.count("lane.reconnect"), 1);
+    assert!(app.seen.of("lane.gap").iter().any(|l| l.text("why") == Some("keys.quota")));
+    assert!(calls.lock().expect("calls").uploads.is_empty());
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    second
+        .send(Message::text(json!({"tokens": [], "finished": true}).to_string()))
+        .await
+        .expect("finish the resumed stream");
+    let rows = app.wait_library(|rows| rows.iter().any(|r| r.id == id && r.length_ms > 0)).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].audio);
+    assert!(rows[0].length_ms >= during);
+    let draft = app.transcript(&id, Some(0), 0).await;
+    assert!(draft.lines.iter().any(|(_, said)| said.line.text == "Before."));
+    assert!(draft.lines.iter().any(|(_, said)| said.line.incomplete && said.line.text == "…"));
+    assert!(draft.lines.iter().any(|(_, said)| said.line.text == "After."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caption_recovery_leaves_the_other_two_languages_connected() {
+    use tokio::time::timeout;
+    use zutalk_core::rt::water::Health;
+
+    /// Same limit as the test hub's wait for a frame.
+    const WAIT_MS: u64 = 20_000;
+    let wait = Duration::from_millis(WAIT_MS);
+    let _store = STORE.lock().await;
+    store(true);
+    let pol = mock_pol_host(Arc::new(Mutex::new(PolCalls::default()))).await;
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("local caption service");
+    let realtime = format!("ws://{}", source.local_addr().expect("local address"));
+    let open = async || {
+        let (stream, _) = source.accept().await.expect("caption connection");
+        let mut ws = accept_async(stream).await.expect("handshake");
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+        ws.send(Message::text(json!({"tokens": [], "total_audio_proc_ms":100}).to_string()))
+            .await
+            .expect("audio received");
+        ws
+    };
+    let dir = tempfile::tempdir().expect("recording directory");
+    let mut app = App::with(Config { realtime, ..config_on(dir.path(), &pol.uri()) });
+    app.until(|s| s.left == Some(720_000)).await;
+    app.send(Command::Setup {
+        setup: Setup {
+            spoken: vec!["th".into(), "zh".into(), "en".into()],
+            shown: vec!["en".into(), "zh".into(), "th".into()],
+            ..Setup::default()
+        },
+    });
+    app.send(Command::Start);
+    app.session(|s| s.is_some()).await;
+    let first = timeout(wait, open()).await.expect("first caption stream");
+    let mut second = timeout(wait, open()).await.expect("second caption stream");
+    let third = timeout(wait, open()).await.expect("third caption stream");
+    second
+        .send(Message::text(json!({"error_code":402,"error_type":"quota"}).to_string()))
+        .await
+        .expect("one language reaches the limit");
+    app.frame(|f| {
+        f.columns.len() == 3
+            && f.columns.iter().filter(|c| matches!(c.health, Health::Dead { .. })).count() == 1
+    })
+    .await;
+    app.send(Command::Reconnect);
+    let recovered = timeout(wait, open()).await.expect("replacement stream");
+    assert_eq!(app.seen.count("lane.reconnect"), 1);
+    /// Allow the two untouched streams longer than the first retry backoff to reconnect.
+    const CONTINUITY_MS: u64 = 1_000;
+    assert!(
+        timeout(Duration::from_millis(CONTINUITY_MS), source.accept()).await.is_err(),
+        "reconnecting one language also disconnected a working caption stream"
+    );
+    assert!(!app.seen.of("lane.link").iter().any(|l| l.text("why") == Some("silent")));
+    app.frame(|f| f.columns.len() == 3 && f.columns.iter().all(|c| c.health == Health::Live)).await;
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    for mut ws in [first, recovered, third] {
+        ws.send(Message::text(json!({"tokens": [], "finished": true}).to_string()))
+            .await
+            .expect("finish a connected caption stream");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pol_host_imported_audio_file_transcribes_and_translates_automatically() {
     let _store = STORE.lock().await;
     store(true);

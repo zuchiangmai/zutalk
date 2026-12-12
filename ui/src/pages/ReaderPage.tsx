@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { ContentTag } from '$proto/ContentTag';
+import type { HostEvent } from '$proto/HostEvent';
 import type { Note } from '$proto/Note';
 import type { RecordingView } from '$proto/RecordingView';
 import type { Said } from '$proto/Said';
@@ -16,9 +17,11 @@ import type { TitleBy } from '$proto/TitleBy';
 import type { Writing } from '$proto/Writing';
 import {
   clock,
+  checkQuota,
   go,
   langName,
   langSource,
+  overviewSource,
   pick,
   progressSource,
   removeWithUndo,
@@ -34,12 +37,20 @@ import {
 import { Icon } from '../ds/icons';
 import { InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { findWriting, refineStatusView } from '../ds/stateView';
+import { quotaLimit } from '../bus/quota';
 import { FileArchiveCard } from './FileArchiveCard';
-import { REFINE_STEPS, refineStepIndex } from './ResultPage';
 import { RecordingOverview } from './RecordingOverview';
 import type { Overview } from '../bus/monitor';
 import { TranscriptList } from './TranscriptList';
 import { exportExtension, exportLabel, exportersFor } from './exports';
+
+/** Ordered pipeline stages of post-recording refinement (`core/src/record/`). */
+export const REFINE_STEPS = ['closing', 'uploading', 'transcribing', 'translating', 'signing'] as const;
+
+/** Maps a refine step code to 0..4, or -1 for transient retry codes like `offline`. */
+export function refineStepIndex(step: string): number {
+  return (REFINE_STEPS as readonly string[]).indexOf(step);
+}
 
 /** Max timestamp distance (ms) to accept an already-loaded line for a tag jump before fetching the target chunk. */
 const TAG_JUMP_TOLERANCE_MS = 30_000;
@@ -100,6 +111,7 @@ export function findLineIndexForTime(lines: readonly [string, Said][], atMs: num
 export type ReaderViewProps = {
   recording: RecordingView;
   overview?: Overview | null;
+  justSaved?: boolean;
   progressRefine?: Writing | null;
   progressRefines?: readonly Writing[];
   progressImports?: readonly Writing[];
@@ -124,6 +136,7 @@ export type ReaderViewProps = {
   onEditNote: (key: string, text: string) => void;
   onRemoveNote: (key: string) => void;
   onRefine: () => void;
+  onCheckQuota?: () => void;
   onOpenSettings: () => void;
   onCopy: (langs: string[], take: number) => void;
   onExport: (exporter: string, languages: string[]) => void;
@@ -137,6 +150,7 @@ export type ReaderViewProps = {
 export function ReaderView({
   recording,
   overview,
+  justSaved = false,
   progressRefine = null,
   progressRefines = [],
   progressImports = [],
@@ -155,6 +169,7 @@ export function ReaderView({
   onEditNote,
   onRemoveNote,
   onRefine,
+  onCheckQuota,
   onOpenSettings,
   onCopy,
   onExport,
@@ -166,16 +181,23 @@ export function ReaderView({
   const { row } = recording;
   const [tab, setTab] = useState<'transcript' | 'notes'>(initialTab);
   const activeTake = initialTake ?? recording.take;
+  const timeline = !isRecordingThis && overview?.id === row.id && (overview.take ?? 0) === activeTake
+    && overview.duration > 0 && overview.width > 0 && overview.bins.length > 0
+    && (overview.pending || overview.bins.some(bin => bin.seen || bin.words || bin.lost)) ? overview : null;
   const [titleDraft, setTitleDraft] = useState(row.title);
-  const [openMenu, setOpenMenu] = useState<'more' | 'title' | 'export' | null>(null);
+  const lastText = timeline?.last_text_ms;
+  const showLastCaption = activeTake === 0 && lastText != null && timeline?.tail_needs_review;
+  const [openMenu, setOpenMenu] = useState<'more' | 'title' | 'export' | 'options' | null>(null);
   const [fontPx, setFontPx] = useState<number>(() => readStoredReaderFontPx());
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const titleMenuRef = useRef<HTMLDivElement>(null);
+  const optionsRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const pendingTagAtMsRef = useRef<number | null>(null);
   const [activeLangs, setActiveLangs] = useState<string[]>(recording.shown);
   const [focusLineKey, setFocusLineKey] = useState<string | null>(highlightLineKey);
+  const [selectedMs, setSelectedMs] = useState<number | null>(null);
   const [scrollRevision, setScrollRevision] = useState(0);
   const [scrollToIndex, setScrollToIndex] = useState<number | null>(() =>
     parseLineIndex(highlightLineKey),
@@ -202,6 +224,7 @@ export function ReaderView({
     const activeContainer = () => {
       if (openMenu === 'more') return moreMenuRef.current;
       if (openMenu === 'title') return titleMenuRef.current;
+      if (openMenu === 'options') return optionsRef.current;
       return exportMenuRef.current;
     };
     const onPointerDown = (e: Event) => {
@@ -215,6 +238,7 @@ export function ReaderView({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        activeContainer()?.querySelector<HTMLButtonElement>('button[aria-expanded=true]')?.focus();
         setOpenMenu(null);
       }
     };
@@ -229,7 +253,10 @@ export function ReaderView({
   }, [openMenu]);
 
   useEffect(() => {
-    setActiveLangs(recording.shown);
+    setActiveLangs(previous => {
+      const retained = previous.filter(lang => recording.shown.includes(lang));
+      return retained.length ? retained : recording.shown;
+    });
   }, [row.id, recording.shown]);
 
   useEffect(() => {
@@ -237,9 +264,10 @@ export function ReaderView({
   }, [row.id, initialTab]);
 
   useEffect(() => {
+    setSelectedMs(null);
     setFocusLineKey(highlightLineKey);
     setScrollToIndex(parseLineIndex(highlightLineKey));
-  }, [row.id, highlightLineKey]);
+  }, [row.id, activeTake, highlightLineKey]);
 
   const activeImport = findWriting(progressImports, null, row.id);
   const activeRefine = findWriting(progressRefines, progressRefine, row.id);
@@ -254,6 +282,9 @@ export function ReaderView({
         canRefine: false,
       }
     : refineStatusView(recording.refine, row.audio);
+  const limit = quotaLimit(refineView.detailCode);
+  const pendingDuration = justSaved && !isRecordingThis && row.length_ms === 0 && refineView.kind === 'draft';
+  const canManage = !isRecordingThis && !pendingDuration;
 
   const lastStepRef = useRef<{ id: string; idx: number }>({ id: row.id, idx: 0 });
   if (lastStepRef.current.id !== row.id) {
@@ -355,9 +386,11 @@ export function ReaderView({
       setActiveTag(null);
       pendingTagAtMsRef.current = null;
       setFocusLineKey(null);
+      setSelectedMs(null);
       setScrollToIndex(null);
       return;
     }
+    setSelectedMs(tag.at_ms);
     setActiveTag(tag.label);
     setTab('transcript');
     const loaded = loadedLinesRef.current;
@@ -389,6 +422,7 @@ export function ReaderView({
   };
 
   const jumpToNote = (note: Note) => {
+    setSelectedMs(note.at_ms);
     setTab('transcript');
     setActiveTag(null);
     pendingTagAtMsRef.current = null;
@@ -411,16 +445,38 @@ export function ReaderView({
   };
 
   return (
-    <article className="doc" style={{ '--reader-font-px': `${fontPx}px` } as CSSProperties}>
-      <div className="doc-head-bar">
-        <span className="spacer" />
-        <Seg options={tabOptions} value={tab} onChange={setTab} ariaLabel={t('notes')} />
-        {!isRecordingThis && (
+    <article className="doc recording-reader" style={{ '--reader-font-px': `${fontPx}px` } as CSSProperties}>
+      <div className="title-row" ref={titleMenuRef}>
+        <input
+          className={row.title_by === 'Hand' ? 'title' : 'title auto'}
+          type="text"
+          aria-label={t('title')}
+          placeholder={row.preview || t('untitled')}
+          value={titleDraft}
+          onChange={(e) => setTitleDraft(e.target.value)}
+          onBlur={commitTitle}
+          onKeyDown={onTitleKeyDown}
+        />
+        {isTitling && <Tag>{t('step.titling')}</Tag>}
+        {canManage && (onPickTitle || onGenerateTitle) && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('titles.pick')}
+            title={t('titles.pick')}
+            aria-expanded={openMenu === 'title'}
+            onClick={() => setOpenMenu((prev) => (prev === 'title' ? null : 'title'))}
+          >
+            <Icon name="refresh" />
+          </button>
+        )}
+        {canManage && (
           <div ref={moreMenuRef} style={{ position: 'relative' }}>
             <button
               type="button"
               className="icon-btn"
               aria-label={t('reader.more')}
+              title={t('reader.more')}
               aria-expanded={openMenu === 'more'}
               onClick={() => setOpenMenu((prev) => (prev === 'more' ? null : 'more'))}
             >
@@ -428,21 +484,15 @@ export function ReaderView({
             </button>
             {openMenu === 'more' && (
               <div className="pop pop-right menu" role="menu">
-                {exportersFor(exporters, recording.audio_ext).map((exp) => (
-                  <button
-                    key={exp}
-                    type="button"
-                    role="menuitem"
-                    className="menu-i"
-                    onClick={() => {
-                      setOpenMenu(null);
-                      onExport(exp, activeLangs);
-                    }}
-                  >
-                    {exportLabel(exp, recording.audio_ext)}
+                {row.audio && refineView.kind === 'refined' && (
+                  <button type="button" role="menuitem" className="menu-i" onClick={() => {
+                    setOpenMenu(null);
+                    onRefine();
+                  }}>
+                    <Icon name="sparkles" size="s" />
+                    {t('refine.regenerate')}
                   </button>
-                ))}
-                {exportersFor(exporters, recording.audio_ext).length > 0 && <hr />}
+                )}
                 {row.audio && (
                   <div style={{ padding: '6px 8px', display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <InlineConfirm
@@ -473,31 +523,6 @@ export function ReaderView({
               </div>
             )}
           </div>
-        )}
-      </div>
-
-      <div className="title-row" ref={titleMenuRef}>
-        <input
-          className={row.title_by === 'Hand' ? 'title' : 'title auto'}
-          type="text"
-          aria-label={t('title')}
-          placeholder={row.preview || t('untitled')}
-          value={titleDraft}
-          onChange={(e) => setTitleDraft(e.target.value)}
-          onBlur={commitTitle}
-          onKeyDown={onTitleKeyDown}
-        />
-        {isTitling && <Tag>{t('step.titling')}</Tag>}
-        {!isRecordingThis && (onPickTitle || onGenerateTitle) && (
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={t('titles.pick')}
-            aria-expanded={openMenu === 'title'}
-            onClick={() => setOpenMenu((prev) => (prev === 'title' ? null : 'title'))}
-          >
-            <Icon name="refresh" />
-          </button>
         )}
         {openMenu === 'title' && (
           <div className="pop pop-right title-pop" role="menu">
@@ -550,18 +575,31 @@ export function ReaderView({
       </div>
 
       <div className="meta">
+        {justSaved && !isRecordingThis && row.audio && row.length_ms > 0 && (
+          <span className="result-saved" role="status" aria-label={t('result.done')}>
+            <Icon name="check" size="s" />{t('result.done')}
+          </span>
+        )}
         <span>{when(row.started)}</span>
-        <span className="num recording-duration" title={row.audio ? t('audio.tip') : undefined}>
-          {row.audio && <Icon name="waveform" size="s" label={t('audio')} />}
-          {clock(row.length_ms)}
-        </span>
+        {pendingDuration ? (
+          <span role="status">{t('result.duration_pending')}</span>
+        ) : row.length_ms > 0 && (
+          <span className="num recording-duration" title={row.audio ? t('audio.tip') : undefined}>
+            {row.audio && <Icon name="waveform" size="s" label={t('audio')} />}
+            {clock(row.length_ms)}
+          </span>
+        )}
         {langsLabel && <span>{langsLabel}</span>}
-        {row.draft && <Tag title={t('draft.tip')}>{t('draft')}</Tag>}
+        {showLastCaption ? (
+          <span className="last-caption num">{t('overview.last_caption', clock(lastText))}</span>
+        ) : row.draft && <Tag title={t('draft.tip')}>{t('draft')}</Tag>}
         {row.filed && <Tag tone="out">{t('code.city.filed')}</Tag>}
       </div>
 
-      {!isRecordingThis && overview?.id === row.id && overview.take === activeTake && (
-        <RecordingOverview key={activeTake} data={overview} onJump={line => {
+      {timeline && (
+        <RecordingOverview key={activeTake} data={timeline} selectedMs={selectedMs} onJump={(at, line) => {
+          setSelectedMs(at);
+          if (!line) return;
           setTab('transcript');
           pendingTagAtMsRef.current = null;
           setActiveTag(null);
@@ -580,11 +618,12 @@ export function ReaderView({
                 key={`${tag.label}:${tag.at_ms}:${idx}`}
                 type="button"
                 className={`topic${on ? ' on' : ''}`}
+                title={clock(tag.at_ms)}
                 aria-pressed={on}
                 onClick={() => handleTagClick(tag)}
               >
                 <span>{tag.label}</span>
-                <span className="num">{clock(tag.at_ms)}</span>
+                <span className="num record-sr">{clock(tag.at_ms)}</span>
               </button>
             );
           })}
@@ -623,7 +662,17 @@ export function ReaderView({
         </div>
       )}
 
-      {refineView.kind === 'draft' && (!row.audio || !!refineView.detailCode) && (
+      {!pendingDuration && limit && row.audio && (
+        <div className="acts refine-limit">
+          <span role="status">{t(limit === 'daily' ? 'refine.daily' : 'refine.quota')}</span>
+          <div className="refine-actions">
+            <Pill active onClick={onCheckQuota ?? onOpenSettings}>{t('quota.check')}</Pill>
+            <Pill quiet onClick={onRefine}>{t('refine.retry')}</Pill>
+          </div>
+        </div>
+      )}
+
+      {!pendingDuration && refineView.kind === 'draft' && (!row.audio || (!!refineView.detailCode && !limit)) && (
         <div className="acts" role="status">
           {row.audio ? (
             <>
@@ -645,7 +694,7 @@ export function ReaderView({
         </div>
       )}
 
-      {refineView.kind === 'failed' && (
+      {refineView.kind === 'failed' && (!limit || !row.audio) && (
         <div className="acts" role="status">
           <Tag tone="warn">{t('refine.failed')}</Tag>
           {refineView.detailCode && (
@@ -661,89 +710,93 @@ export function ReaderView({
       )}
 
       <div className="acts reader-actions">
+        <Seg options={tabOptions} value={tab} onChange={setTab} ariaLabel={t('notes')} />
+        <span className="spacer" />
         {tab === 'transcript' && (
           <>
-            {!isRecordingThis && row.audio && refineView.kind === 'draft' && !refineView.detailCode && (
-              <Pill active onClick={onRefine}><Icon name="sparkles" size="s" />{t('refine.action')}</Pill>
-            )}
-            {!isRecordingThis && row.audio && refineView.kind === 'refined' && (
-              <button type="button" className="icon-btn" title={t('refine.regenerate')}
-                aria-label={t('refine.regenerate')} onClick={onRefine}><Icon name="sparkles" /></button>
-            )}
-            <button type="button" className="icon-btn" title={t('act.copy')} aria-label={t('act.copy')}
-              onClick={() => onCopy(activeLangs, activeTake)}><Icon name="copy" /></button>
-
-            {recording.shown.length > 1 && recording.shown.map((lang) => {
-              const on = activeLangs.includes(lang);
-              const isLastActive = on && activeLangs.length <= 1;
-              return (
-                <Pill
-                  key={lang}
-                  active={on}
-                  aria-pressed={on}
-                  disabled={isLastActive}
-                  onClick={() => toggleLang(lang)}
-                >
-                  {langName(lang, lang)}
-                </Pill>
-              );
-            })}
-
-            <span className="spacer" />
-
-            <div className="reader-font-ctrl" role="group" aria-label={t('captions.size')}>
-              <Pill
-                quiet
-                aria-label={t('captions.font_smaller')}
-                title={t('captions.font_smaller')}
-                disabled={fontPx <= READER_FONT_MIN_PX}
-                onClick={() => updateFontPx(fontPx - READER_FONT_STEP_PX)}
-              >
-                A-
+            {canManage && row.audio && refineView.kind === 'draft' && !refineView.detailCode && (
+              <Pill active className="reader-refine" title={t('refine.action')} aria-label={t('refine.action')} onClick={onRefine}>
+                <Icon name="sparkles" size="s" /><span>{t('refine.action')}</span>
               </Pill>
-              <span className="num k" aria-hidden="true">
-                {fontPx}
-              </span>
-              <Pill
-                quiet
-                aria-label={t('captions.font_larger')}
-                title={t('captions.font_larger')}
-                disabled={fontPx >= READER_FONT_MAX_PX}
-                onClick={() => updateFontPx(fontPx + READER_FONT_STEP_PX)}
-              >
-                A+
-              </Pill>
-            </div>
-
-            <div ref={exportMenuRef} style={{ position: 'relative' }}>
-              <button type="button" className="icon-btn" aria-label={t('act.export')} title={t('act.export')}
-                aria-expanded={openMenu === 'export'}
-                onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
-              >
-                <Icon name="download" />
-              </button>
-              {openMenu === 'export' && (
-                <div className="pop pop-right menu" role="menu">
-                  {exportersFor(exporters, recording.audio_ext).map((exp) => (
-                    <button
-                      key={exp}
-                      type="button"
-                      role="menuitem"
-                      className="menu-i"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        onExport(exp, activeLangs);
-                      }}
+            )}
+            <div className="reader-options" ref={optionsRef}>
+              <button type="button" className="icon-btn" aria-label={t('reader.options')}
+                title={t('reader.options')} aria-expanded={openMenu === 'options'}
+                onClick={() => setOpenMenu(prev => prev === 'options' ? null : 'options')}>Aa</button>
+              {openMenu === 'options' && (
+                <div className="pop pop-right reader-format" role="group" aria-label={t('reader.options')}>
+                  <div className="reader-font-ctrl" role="group" aria-label={t('captions.size')}>
+                    <Pill
+                      quiet
+                      aria-label={t('captions.font_smaller')}
+                      title={t('captions.font_smaller')}
+                      disabled={fontPx <= READER_FONT_MIN_PX}
+                      onClick={() => updateFontPx(fontPx - READER_FONT_STEP_PX)}
                     >
-                      {exportLabel(exp, recording.audio_ext)}
-                    </button>
-                  ))}
+                      A-
+                    </Pill>
+                    <span className="num k" aria-hidden="true">
+                      {fontPx}
+                    </span>
+                    <Pill
+                      quiet
+                      aria-label={t('captions.font_larger')}
+                      title={t('captions.font_larger')}
+                      disabled={fontPx >= READER_FONT_MAX_PX}
+                      onClick={() => updateFontPx(fontPx + READER_FONT_STEP_PX)}
+                    >
+                      A+
+                    </Pill>
+                  </div>
+                  {recording.shown.length > 1 && recording.shown.map((lang) => {
+                    const on = activeLangs.includes(lang);
+                    const isLastActive = on && activeLangs.length <= 1;
+                    return (
+                      <Pill
+                        key={lang}
+                        active={on}
+                        aria-pressed={on}
+                        disabled={isLastActive}
+                        onClick={() => toggleLang(lang)}
+                      >
+                        {langName(lang, lang)}
+                      </Pill>
+                    );
+                  })}
                 </div>
               )}
             </div>
+            <button type="button" className="icon-btn" title={t('act.copy')} aria-label={t('act.copy')}
+              onClick={() => onCopy(activeLangs, activeTake)}><Icon name="copy" /></button>
           </>
         )}
-        {!isRecordingThis && archiveSlot}
+        <div ref={exportMenuRef} style={{ position: 'relative' }}>
+          <button type="button" className="icon-btn" aria-label={t('act.export')} title={t('act.export')}
+            aria-expanded={openMenu === 'export'}
+            onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
+          >
+            <Icon name="download" />
+          </button>
+          {openMenu === 'export' && (
+            <div className="pop pop-right menu" role="menu">
+              {exportersFor(exporters, pendingDuration ? null : recording.audio_ext).map((exp) => (
+                <button
+                  key={exp}
+                  type="button"
+                  role="menuitem"
+                  className="menu-i"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onExport(exp, activeLangs);
+                  }}
+                >
+                  {exportLabel(exp, recording.audio_ext)}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {canManage && archiveSlot}
       </div>
 
       {tab === 'transcript' ? (
@@ -755,6 +808,12 @@ export function ReaderView({
             notes={recording.notes}
             activeLangs={activeLangs}
             highlightLineKey={focusLineKey}
+            onLocate={timeline ? (time, lineKey) => {
+              setActiveTag(null);
+              pendingTagAtMsRef.current = null;
+              setSelectedMs(time);
+              setFocusLineKey(lineKey);
+            } : undefined}
             scrollToIndex={scrollToIndex}
             scrollRevision={scrollRevision}
             onEditLine={onEditLine}
@@ -903,14 +962,17 @@ export type ReaderPageProps = {
   tab?: 'transcript' | 'notes';
   take?: number;
   lineKey?: string;
+  justSaved?: boolean;
+  hostEvent?: HostEvent;
 };
 
 /** Bus-connected Reader page. */
-export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
+export function ReaderPage({ id, tab, take, lineKey, justSaved, hostEvent }: ReaderPageProps) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const progress = useSource(progressSource);
   useSource(langSource);
+  const recent = useSource(overviewSource);
   const recQuery = useQuery({ view: 'Recording', id });
 
   const recording = recQuery.data;
@@ -957,7 +1019,9 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
     <ReaderView
       key={recording.row.id}
       recording={recording}
-      overview={overview.data}
+      justSaved={justSaved || (recording.row.length_ms === 0 && recent?.id === id)}
+      overview={overview.status === 'error' && recording.row.audio && (take ?? recording.take) === 0 && recent?.id === id
+        ? recent : overview.data}
       progressRefine={progress.refine}
       progressRefines={progress.refines}
       progressImports={progress.imports}
@@ -986,12 +1050,13 @@ export function ReaderPage({ id, tab, take, lineKey }: ReaderPageProps) {
         void send({ do: 'Note', id, op: { op: 'Remove', key } })
       }
       onRefine={() => void send({ do: 'Refine', id })}
+      onCheckQuota={checkQuota}
       onOpenSettings={() => go({ page: 'settings', section: 'quota' })}
       onCopy={handleCopy}
       onExport={handleExport}
       onDestroyAudio={() => void send({ do: 'DestroyAudio', id })}
       onRemove={() => void removeWithUndo(id)}
-      archiveSlot={<FileArchiveCard key={recording.row.id} recording={recording} defaultOpen={false} />}
+      archiveSlot={<FileArchiveCard key={recording.row.id} recording={recording} hostEvent={hostEvent} defaultOpen={!!hostEvent} />}
     />
   );
 }

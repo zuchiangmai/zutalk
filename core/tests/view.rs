@@ -1497,6 +1497,8 @@ async fn overview_aligns_saved_audio_to_selected_take_and_forgets_removed_audio(
     let id = "review1";
     let mut gap = said(43_000, 45_000, "en", "…", &[]);
     gap.line.incomplete = true;
+    let mut tail = said(59_850, 60_000, "en", "…", &[]);
+    tail.line.incomplete = true;
     write_recording(
         &shelf,
         id,
@@ -1505,7 +1507,9 @@ async fn overview_aligns_saved_audio_to_selected_take_and_forgets_removed_audio(
         &["en"],
         1,
         &[
-            (0, vec![said(0, 60_000, "en", "First", &[])]),
+            (0, vec![said(0, 38_300, "en", "First", &[]), gap.clone()]),
+            (2, vec![said(0, 59_820, "en", "Third", &[]), tail]),
+            (3, vec![said(0, 20_000, "en", "Fourth", &[])]),
             (
                 1,
                 vec![
@@ -1556,6 +1560,27 @@ async fn overview_aligns_saved_audio_to_selected_take_and_forgets_removed_audio(
     assert!(at(27000).review && !at(27000).words);
     assert!(at(44000).lost && !at(44000).words);
     assert_eq!(at(54000).anchor.as_ref().unwrap().seq, 2);
+    assert_eq!(result.last_text_ms, Some(60_000));
+    assert!(!result.tail_needs_review);
+    let draft = Query::Overview { id: id.to_string(), take: 0 };
+    let QueryValue::Overview(Some(draft)) = engine.query(draft).await.unwrap().value else {
+        panic!()
+    };
+    assert_eq!(draft.last_text_ms, Some(38_300));
+    assert!(draft.tail_needs_review);
+    let same_bin = Query::Overview { id: id.to_string(), take: 2 };
+    let QueryValue::Overview(Some(short)) = engine.query(same_bin).await.unwrap().value else {
+        panic!()
+    };
+    assert!(short.bins.last().is_some_and(|b| b.words && b.lost));
+    assert_eq!(short.last_text_ms, Some(59_820));
+    assert!(short.tail_needs_review);
+    let sound = Query::Overview { id: id.to_string(), take: 3 };
+    let QueryValue::Overview(Some(no_gap)) = engine.query(sound).await.unwrap().value else {
+        panic!()
+    };
+    assert!(!no_gap.bins.iter().any(|b| b.lost));
+    assert!(no_gap.tail_needs_review);
     tape::destroy(&path).unwrap();
     let QueryValue::Overview(Some(text)) = engine.query(request).await.unwrap().value else {
         panic!()

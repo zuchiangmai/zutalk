@@ -3641,6 +3641,7 @@ async fn three_language_draft_merges_secondary_translations_and_fails_over_on_la
             && chunk.lines[0].1.line.translations.get("zh").map(String::as_str) == Some("你好")
             && chunk.lines[0].1.line.translations.get("th").map(String::as_str) == Some("สวัสดี")
             && chunk.lines[1].1.line.translations.get("th").map(String::as_str) == Some("ถัดไป")
+            && chunk.lines[1].1.line.translations.contains_key("zh")
         {
             assert_eq!(chunk.lines[0].1.line.text, "Hello");
             assert!(chunk.lines[0].1.via.contains_key("zh"));

@@ -12,11 +12,11 @@ import type { RecordingView } from '$proto/RecordingView';
 import type { Said } from '$proto/Said';
 import type { Writing } from '$proto/Writing';
 import { EMPTY } from '../dev/mock';
-import { type Bus, noticesSource, resetChannel, startBus } from '../src/bus/channel';
+import { type Bus, flushPendingSignals, noticesSource, overviewSource, resetChannel, startBus } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
-import { parseLineIndex, READER_FONT_STORAGE_KEY, ReaderPage, ReaderView } from '../src/pages/ReaderPage';
+import { parseLineIndex, READER_FONT_STORAGE_KEY, ReaderPage, ReaderView, REFINE_STEPS, refineStepIndex } from '../src/pages/ReaderPage';
 import { FileArchiveView } from '../src/pages/FileArchiveCard';
-import { REFINE_STEPS, ResultPage, ResultView, refineStepIndex } from '../src/pages/ResultPage';
+import { ResultPage } from '../src/pages/ResultPage';
 import {
   chunksForRange,
   splitHighlightedText,
@@ -100,7 +100,7 @@ function createTestBus(opts: {
       if (q.view === 'Overview') {
         const base = { rms: 980, seen: true, lost: false, review: false, words: false, anchor: null };
         return { version: 1, value: { view: 'Overview', data: opts.withOverview ? {
-          id: q.id, take: q.take, width: 20000, duration: 80000, pending: false,
+          id: q.id, take: q.take, width: 20000, duration: 80000, pending: false, last_text_ms: 18500, tail_needs_review: true,
           bins: [
             { ...base, words: true, anchor: { seq: 0, key: 'k0' } },
             { ...base, review: true }, { ...base, rms: 20 },
@@ -194,12 +194,15 @@ describe('pure helpers: chunksForRange and refineStepIndex', () => {
   });
 });
 
-describe('ResultView four refine states', () => {
+describe('Just-saved reader refine states', () => {
   const baseHandlers = () => ({
     onChangeTitle: vi.fn(),
     onRefine: vi.fn(),
     onOpenSettings: vi.fn(),
-    onOpenReader: vi.fn(),
+    onEditNote: vi.fn(),
+    onRemoveNote: vi.fn(),
+    onDestroyAudio: vi.fn(),
+    onRemove: vi.fn(),
     onCopy: vi.fn(),
     onExport: vi.fn(),
     onEditLine: vi.fn(),
@@ -213,7 +216,7 @@ describe('ResultView four refine states', () => {
     const handlers = baseHandlers();
 
     const { container, rerender } = render(
-      <ResultView recording={rec} progressRefine={work} exporters={EMPTY.exporters} {...handlers} />,
+      <ReaderView justSaved isRecordingThis={false} recording={rec} progressRefine={work} exporters={EMPTY.exporters} {...handlers} />,
     );
 
     // 1. Refining: 5 step bars, translating step label, and 3 / 5 progress
@@ -226,7 +229,7 @@ describe('ResultView four refine states', () => {
       row: { ...rec.row, draft: true, audio: true },
       refine: { is: 'Draft', why: 'keys.none' },
     });
-    rerender(<ResultView recording={draftAudio} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
+    rerender(<ReaderView justSaved isRecordingThis={false} recording={draftAudio} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
     fireEvent.click(screen.getByRole('button', { name: 'Refine' }));
     expect(handlers.onRefine).toHaveBeenCalledTimes(1);
 
@@ -235,7 +238,7 @@ describe('ResultView four refine states', () => {
       row: { ...rec.row, draft: true, audio: false },
       refine: { is: 'Draft', why: null },
     });
-    rerender(<ResultView recording={draftNoAudio} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
+    rerender(<ReaderView justSaved isRecordingThis={false} recording={draftNoAudio} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
     expect(screen.getByText('Audio destroyed · cannot refine')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Refine' })).toBeNull();
 
@@ -245,7 +248,7 @@ describe('ResultView four refine states', () => {
       row: { ...rec.row, draft: true, audio: true, refine_failed: 'keys.async_refused' },
       refine: { is: 'Failed', code: 'keys.async_refused', at: 1_760_002_600_000 },
     });
-    rerender(<ResultView recording={failedRec} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
+    rerender(<ReaderView justSaved isRecordingThis={false} recording={failedRec} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
     expect(screen.getByText('Refine failed')).toBeTruthy();
     expect(screen.getByText('Not refined · needs a key that can transcribe the whole recording')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
@@ -255,11 +258,11 @@ describe('ResultView four refine states', () => {
 
     const translatingWork: Writing = { id: rec.row.id, step: 'translating', done: 120, of: 340 };
     rerender(
-      <ResultView recording={rec} progressRefine={translatingWork} exporters={EMPTY.exporters} {...handlers} />,
+      <ReaderView justSaved isRecordingThis={false} recording={rec} progressRefine={translatingWork} exporters={EMPTY.exporters} {...handlers} />,
     );
     const busyWork: Writing = { id: rec.row.id, step: 'busy', done: 120, of: 340 };
     rerender(
-      <ResultView recording={rec} progressRefine={busyWork} exporters={EMPTY.exporters} {...handlers} />,
+      <ReaderView justSaved isRecordingThis={false} recording={rec} progressRefine={busyWork} exporters={EMPTY.exporters} {...handlers} />,
     );
     expect(screen.getByText('Server busy, retrying…')).toBeTruthy();
     expect(screen.getByText('120 / 340')).toBeTruthy();
@@ -269,21 +272,100 @@ describe('ResultView four refine states', () => {
 
     const heldWork: Writing = { id: rec.row.id, step: 'quota.held', done: 120, of: 340 };
     rerender(
-      <ResultView recording={rec} progressRefine={heldWork} exporters={EMPTY.exporters} {...handlers} />,
+      <ReaderView justSaved isRecordingThis={false} recording={rec} progressRefine={heldWork} exporters={EMPTY.exporters} {...handlers} />,
     );
-    expect(screen.getByText('Paused while recording')).toBeTruthy();
+    expect(screen.getByText('Waiting for quota. Retrying automatically.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
 
     const quotaFailed = makeRecording({
       row: { ...rec.row, draft: true, audio: true, refine_failed: 'keys.quota' },
       refine: { is: 'Failed', code: 'keys.quota', at: 1_760_002_700_000 },
     });
-    rerender(<ResultView recording={quotaFailed} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
-    expect(screen.getByText('Quota reached. Add an API key in Settings.')).toBeTruthy();
+    rerender(<ReaderView justSaved isRecordingThis={false} recording={quotaFailed} progressRefine={null} exporters={EMPTY.exporters} {...handlers} />);
+    expect(screen.getByText('Couldn’t refine. Quota reached.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Check Quota' }).classList.contains('on')).toBe(true);
+    expect(screen.queryByText(/Add an API key/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Try Again' })).toBeTruthy();
+  });
+
+  it.each([true, false])('waits for final duration before offering audio actions after Stop (audio %s)', audio => {
+    const rec = makeRecording();
+    const recording = makeRecording({
+      row: { ...rec.row, draft: true, audio, length_ms: 0 }, take: 0, audio_ext: audio ? 'wav' : null,
+      refine: { is: 'Draft', why: audio ? null : 'tape.none' },
+    });
+    const props = { justSaved: true, isRecordingThis: false, ...baseHandlers(), progressRefine: null,
+      exporters: ['markdown', 'audio'], archiveSlot: <button>File this recording</button> };
+    const { rerender } = render(<ReaderView {...props} recording={recording} />);
+    expect(screen.getByText('Duration pending').getAttribute('role')).toBe('status');
+    expect(screen.queryByText('Recording saved')).toBeNull();
+    expect(screen.queryByText('0:00')).toBeNull();
+    expect(screen.queryByText('Audio destroyed · cannot refine')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refine' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'File this recording' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    expect(screen.getAllByRole('menuitem')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    rerender(<ReaderView {...props} recording={{ ...recording, row: { ...recording.row, length_ms: 80_000 } }} />);
+    expect(screen.queryByText('Duration pending')).toBeNull();
+    expect(screen.getByText('1:20')).toBeTruthy();
+    expect(!!screen.queryByText('Recording saved')).toBe(audio);
+    expect(!!screen.queryByRole('button', { name: 'Refine' })).toBe(audio);
+    expect(!!screen.queryByText('Audio destroyed · cannot refine')).toBe(!audio);
+    expect(screen.getByRole('button', { name: 'File this recording' })).toBeTruthy();
+  });
+
+  it('labels the last actual live caption only when the saved timeline warrants review', () => {
+    const rec = makeRecording();
+    const recording = makeRecording({
+      row: { ...rec.row, draft: true, audio: true }, take: 0, refine: { is: 'Draft', why: null },
+    });
+    const data = { id: rec.row.id, take: 0, duration: rec.row.length_ms, width: 1_269_000,
+      last_text_ms: 950_000, tail_needs_review: true, bins: [
+        { words: true, seen: true, rms: 800, review: false, lost: false },
+        { words: false, seen: true, rms: 700, review: true, lost: false },
+      ] };
+    const props = { justSaved: true, isRecordingThis: false, recording, ...baseHandlers(),
+      progressRefine: null, exporters: EMPTY.exporters };
+    const { rerender } = render(<ReaderView {...props} overview={data} />);
+    expect(screen.getByText('Recording saved')).toBeTruthy();
+    expect(screen.getByText('Last caption at 15:50')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Refine' })).toBeTruthy();
+    const sameBin = { ...data, width: data.duration, bins: [{ ...data.bins[0], lost: true }] };
+    rerender(<ReaderView {...props} overview={sameBin} />);
+    expect(screen.getByText('Last caption at 15:50')).toBeTruthy();
+    rerender(<ReaderView {...props} overview={{ ...sameBin, tail_needs_review: false }} />);
+    expect(screen.queryByText(/Last caption/)).toBeNull();
+    rerender(<ReaderView {...props} overview={{ ...data, tail_needs_review: false,
+      bins: data.bins.map(b => ({ ...b, review: false })) }} />);
+    expect(screen.queryByText(/Last caption/)).toBeNull();
+    rerender(<ReaderView {...props} recording={rec} overview={{ ...data, take: 1 }} />);
+    expect(screen.queryByText(/Last caption/)).toBeNull();
   });
 });
 
 describe('ReaderPage virtualization, inline edits, notes, and confirmable actions', () => {
+  it('still waits for duration when the same recording is reopened from the sidebar after Stop', async () => {
+    const rec = makeRecording();
+    const recording = makeRecording({ row: { ...rec.row, draft: true, length_ms: 0 }, take: 0,
+      refine: { is: 'Draft', why: null } });
+    const harness = createTestBus({ recording, totalLines: 2 });
+    stopBus = startBus(harness.bus);
+    const session = { id: rec.row.id, started: rec.row.started, status: { is: 'Recording' } as const,
+      outbound: false, viewers: 0, event_title: null };
+    harness.emit({ kind: 'Signal', is: { seq: 1, signal: { of: 'Session', is: session } } });
+    flushPendingSignals();
+    harness.emit({ kind: 'Signal', is: { seq: 2, signal: { of: 'Session', is: null } } });
+    flushPendingSignals();
+    expect(overviewSource.getSnapshot()?.id).toBe(rec.row.id);
+    render(<ReaderPage id={rec.row.id} />);
+    await screen.findByText('Duration pending');
+    expect(screen.queryByRole('button', { name: 'Refine' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'File to an event' })).toBeNull();
+    expect(screen.queryByText('Recording saved')).toBeNull();
+    expect(harness.sent).toEqual([]);
+  });
+
   it.each(['result', 'reader'])('navigates saved %s evidence by keyboard and locates the matching line', async page => {
     const harness = createTestBus({ recording: makeRecording(), totalLines: 5, withOverview: true });
     stopBus = startBus(harness.bus);
@@ -292,6 +374,8 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(harness.queried).toContainEqual({ view: 'Overview', id: 'rec-1', take: page === 'result' ? 1 : 0 });
     expect(axis.getAttribute('aria-valuenow')).toBe('1');
     expect(container.querySelector('.meta + .audio-overview')).toBeTruthy();
+    expect(screen.getByRole('button', {name: 'Notes'})).toBeTruthy();
+    expect(screen.queryByRole('button', {name: 'Read transcript'})).toBeNull();
     expect(container.querySelector('.audio-overview')?.textContent).toBe('');
     expect(container.querySelector('.result-card')).toBeNull();
     expect(screen.getByRole('button', { name: 'File to an event' }).closest('.acts')).toBeTruthy();
@@ -302,10 +386,25 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(screen.getByRole('tooltip').textContent).toContain('Quiet input');
     fireEvent.keyDown(axis, { key: 'Escape' });
     expect(screen.queryByRole('tooltip')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Next interval to review' }));
+    const next = screen.getByRole('button', { name: 'Next interval to review' });
+    fireEvent.click(next);
+    await waitFor(() => expect(container.querySelector('.tl-row.hit')?.textContent).toContain('Line number 0'));
+    fireEvent.click(next);
     expect(axis.getAttribute('aria-valuenow')).toBe('3');
-    fireEvent.keyDown(axis, { key: 'Enter' });
     await waitFor(() => expect(container.querySelector('.tl-row.hit')?.textContent).toContain('Line number 3'));
+    const pin = container.querySelector<HTMLElement>('.overview-pin')!.style.left;
+    fireEvent.keyDown(axis, { key: 'Home' });
+    expect(axis.getAttribute('aria-valuenow')).toBe('0');
+    expect(container.querySelector<HTMLElement>('.overview-pin')!.style.left).toBe(pin);
+    expect(container.querySelector('.tl-row.hit')?.textContent).toContain('Line number 3');
+    fireEvent.pointerLeave(axis);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    expect(axis.getAttribute('aria-valuenow')).toBe('3');
+    fireEvent.click(screen.getByRole('button', { name: '0:00' }));
+    expect(axis.getAttribute('aria-valuenow')).toBe('0');
+    fireEvent.keyDown(axis, { key: 'End' });
+    fireEvent.keyDown(axis, { key: 'Enter' });
+    expect(container.querySelector('.tl-row.hit')?.textContent).toContain('Line number 3');
   });
 
   it('virtualizes a 4-hour 2,560-line recording and fetches only visible chunks (I8)', async () => {
@@ -756,6 +855,8 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     const { container } = render(<ReaderPage id="rec-1" />);
     await waitFor(() => expect(screen.getByText('Line number 0 spoken text.')).toBeTruthy());
 
+    expect(screen.queryByRole('button', { name: 'English' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Reading Options' }));
     const enPill = screen.getByRole('button', { name: 'English' }) as HTMLButtonElement;
     const zhPill = screen.getByRole('button', { name: '中文' }) as HTMLButtonElement;
 
@@ -779,9 +880,10 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
 
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
     expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeTruthy();
-    expect(screen.getByRole('menuitem', { name: 'Markdown (.md)' })).toBeTruthy();
-    expect(screen.getByRole('menuitem', { name: 'Audio (.opus)' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Markdown (.md)' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: 'Audio (.opus)' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    expect(screen.getByRole('menuitem', { name: 'Audio (.opus)' })).toBeTruthy();
     expect(screen.queryByRole('menuitem', { name: 'Delete' })).toBeNull();
     expect(screen.getByRole('menuitem', { name: 'Markdown (.md)' })).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
@@ -834,7 +936,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     vi.useRealTimers();
   });
 
-  it('resolves multi-slot progressImports and progressRefines in ResultView and ReaderView', () => {
+  it('resolves multi-slot progressImports and progressRefines after saving and reopening', () => {
     const rec = makeRecording({
       row: { ...makeRecording().row, id: 'slot-2', draft: true, audio: true },
       refine: { is: 'Draft', why: null },
@@ -843,7 +945,10 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
       onChangeTitle: vi.fn(),
       onRefine: vi.fn(),
       onOpenSettings: vi.fn(),
-      onOpenReader: vi.fn(),
+      onEditNote: vi.fn(),
+      onRemoveNote: vi.fn(),
+      onDestroyAudio: vi.fn(),
+      onRemove: vi.fn(),
       onCopy: vi.fn(),
       onExport: vi.fn(),
       onEditLine: vi.fn(),
@@ -852,7 +957,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     };
 
     const { rerender } = render(
-      <ResultView
+      <ReaderView justSaved isRecordingThis={false}
         recording={rec}
         progressRefine={{ id: 'slot-1', step: 'uploading', done: 1, of: 5 }}
         progressImports={[{ id: 'slot-2', step: 'decoding', done: 1, of: 2 }]}
@@ -864,7 +969,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(screen.queryByRole('button', { name: 'Refine' })).toBeNull();
 
     rerender(
-      <ResultView
+      <ReaderView justSaved isRecordingThis={false}
         recording={rec}
         progressRefine={{ id: 'slot-1', step: 'uploading', done: 1, of: 5 }}
         progressRefines={[
@@ -911,7 +1016,6 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
       onChangeTitle: vi.fn(),
       onRefine,
       onOpenSettings: vi.fn(),
-      onOpenReader: vi.fn(),
       onCopy: vi.fn(),
       onExport: vi.fn(),
       onEditLine: vi.fn(),
@@ -925,9 +1029,10 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
 
     const withAudio = makeRecording({ row: { ...makeRecording().row, audio: true } });
     const { rerender } = render(
-      <ResultView recording={withAudio} exporters={['markdown', 'audio']} {...handlers} />,
+      <ReaderView justSaved isRecordingThis={false} recording={withAudio} exporters={['markdown', 'audio']} {...handlers} />,
     );
-    const resultBtn = screen.getByRole('button', { name: 'Refine again' });
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    const resultBtn = screen.getByRole('menuitem', { name: 'Refine again' });
     fireEvent.click(resultBtn);
     expect(onRefine).toHaveBeenCalledTimes(1);
 
@@ -935,8 +1040,9 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
       row: { ...makeRecording().row, audio: false },
       audio_ext: null,
     });
-    rerender(<ResultView recording={noAudio} exporters={['markdown', 'audio']} {...handlers} />);
-    expect(screen.queryByRole('button', { name: 'Refine again' })).toBeNull();
+    rerender(<ReaderView justSaved isRecordingThis={false} recording={noAudio} exporters={['markdown', 'audio']} {...handlers} />);
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    expect(screen.queryByRole('menuitem', { name: 'Refine again' })).toBeNull();
 
     cleanup();
     render(
@@ -947,7 +1053,8 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
         {...handlers}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Refine again' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Refine again' }));
     expect(onRefine).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('group', { name: 'Version' })).toBeNull();
   });

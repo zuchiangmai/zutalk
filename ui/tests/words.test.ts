@@ -67,6 +67,21 @@ describe('words', () => {
   it('covers new shared copy keys across all 8 languages and natural Chinese phrasing', () => {
     const required = [
       'setup.spoken_auto',
+      'setup.languages',
+      'setup.options',
+      'code.captions.quota',
+      'code.captions.quota.daily',
+      'quota.estimate',
+      'quota.check',
+      'live.continues',
+      'live.review',
+      'live.retrying',
+      'live.quota',
+      'live.not_started',
+      'live.resume',
+      'overview.last_caption',
+      'refine.quota',
+      'refine.daily',
       'captions.unlock_pass',
       'home.no_key_hint',
       'file.hold_hint',
@@ -81,7 +96,9 @@ describe('words', () => {
     const zh = dicts['zh-Hans'] as Record<string, string>;
     expect(zh['identity.create.handle']).toBe('用户名');
     expect(zh['code.id.handle']).toBe('用户名格式不正确');
-    expect(zh['code.captions.no_key']).toBe('未登录或未配置字幕密钥');
+    expect(zh['code.captions.no_key']).toBe('暂时无法使用实时字幕');
+    expect(zh['live.quota']).toBe('字幕因额度限制暂停');
+    expect(zh['live.continues']).toBe('本机仍在录音。');
     expect(zh['captions.flag.pass']).toBe('鼠标穿透');
     expect(zh['captions.unlock_pass']).toBe('关闭鼠标穿透');
   });

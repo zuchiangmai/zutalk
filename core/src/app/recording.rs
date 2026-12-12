@@ -1569,11 +1569,15 @@ pub(crate) async fn run(mut start: Start) -> Done {
                 Effect::Reconnect => {
                     start.keys.clear_busy_cooldown();
                     if let (Some(audio), Some(lane_tx)) = (&audio_fanout, &lane_tx_hold) {
+                        let restoring =
+                            gauges.lanes.iter().any(|lane| lane.sent.read().2.is_some());
                         for (n, spec) in lane_specs.iter().enumerate() {
                             let (sent_at, _, ended) = gauges.lanes[n].sent.read();
                             let (heard_at, _, _) = gauges.lanes[n].heard.read();
                             let Some(ended_why) = ended else {
-                                spec.kick_tx.send_modify(|c| *c += 1);
+                                if !restoring {
+                                    spec.kick_tx.send_modify(|c| *c += 1);
+                                }
                                 continue;
                             };
                             let (stream, setup, kick_rx) =

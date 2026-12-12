@@ -242,6 +242,28 @@ describe('Sidebar', () => {
     expect(onOpenIdentity).toHaveBeenCalledTimes(1);
   });
 
+  it('does not present an unconfirmed recording length as zero seconds', () => {
+    const row = { ...makeRow('stopping', now - 1_000, 'Closing session'), length_ms: 0, draft: true };
+    render(<Sidebar recent={[row]} summary={{ total: 1, months: [] }} session={null} liveElapsedMs={0}
+      route={{ page: 'result', id: row.id }} me="did:zu:demo" nowMs={now} onGo={vi.fn()} onOpenSearch={vi.fn()} />);
+    expect(screen.getByText('Closing session').closest('button')?.textContent).not.toContain('0:00');
+  });
+
+  it('keeps a temporary reservation distinct from a quota interruption in the recording list', () => {
+    const rows = [
+      { ...makeRow('wait', now - 1_000, 'Pending session'), draft: true },
+      { ...makeRow('limit', now - 2_000, 'Earlier session'), draft: true, refine_failed: 'quota' },
+    ];
+    render(
+      <Sidebar recent={rows} summary={{ total: 2, months: [] }} session={null} liveElapsedMs={0}
+        progress={{ ...EMPTY_PROGRESS, refines: [{ id: 'wait', step: 'quota.held', done: 1, of: 4 }] }}
+        route={{ page: 'home' }} me="did:zu:demo" nowMs={now} onGo={vi.fn()} onOpenSearch={vi.fn()} />,
+    );
+    expect(screen.getByText('Waiting for quota').closest('button')?.textContent).toContain('Pending session');
+    expect(screen.getByText('Quota reached').closest('button')?.textContent).toContain('Earlier session');
+    expect(screen.queryByText(/Retrying automatically/)).toBeNull();
+  });
+
   it('keeps Import button enabled while recording and renders multi-slot per-row steps plus lane summary strip', () => {
     const onImport = vi.fn();
     const rows = [
@@ -292,6 +314,31 @@ describe('Sidebar', () => {
     expect(screen.getByText('1 queued')).toBeTruthy();
     expect(screen.getByText('3 queued')).toBeTruthy();
     expect(screen.getByText('2 queued')).toBeTruthy();
+  });
+});
+
+describe('Daily caption limit in Shell', () => {
+  it('expires on the home screen without a venue session, navigation or a refresh', async () => {
+    vi.useFakeTimers();
+    const stop = startBus({
+      async send() {},
+      listen(on) {
+        on({ kind: 'State', is: { ...EMPTY, me: 'did:zu:demo', left: 720_000, keys: [['soniox', 'Granted']],
+          setup: { ...EMPTY.setup, language: 'en', shown: ['en'] },
+          quota: { resets_at: Date.now() + 2_000, services: [{ service: 'soniox', used: 5, limit: 5, remaining: 0 }] },
+        } });
+        return () => {};
+      },
+    });
+    try {
+      go({ page: 'home' });
+      render(<Shell />);
+      expect(screen.getByText('Daily caption limit reached')).toBeTruthy();
+      await act(async () => { vi.advanceTimersByTime(2_000); });
+      expect(screen.queryByText('Daily caption limit reached')).toBeNull();
+    } finally {
+      stop();
+    }
   });
 });
 
@@ -449,6 +496,21 @@ describe('CommandPalette (⌘K) inside Shell', () => {
 });
 
 describe('NoticeToast', () => {
+  it('announces caption interruptions in one place, preserving unrelated notices and the quota refresh receipt', () => {
+    const props = { onDismiss: vi.fn(), onUndo: vi.fn(), liveStatus: { is: 'AudioOnly', why: 'keys.quota' } as const };
+    const item = { n: 1, code: 'keys.quota', at: 0 };
+    const { container, rerender } = render(<NoticeToast {...props} notices={[item]} />);
+    expect(container.querySelector('.toast')).toBeNull();
+    expect(props.onDismiss).toHaveBeenCalledWith(1);
+    rerender(<NoticeToast {...props} notices={[{ ...item, n: 2, code: 'quota.refreshed' }]} />);
+    expect(container.querySelector('.toast')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('Quota updated');
+    rerender(<NoticeToast {...props} notices={[{ ...item, n: 3, code: 'copied' }]} />);
+    expect(screen.getByText('Copied')).toBeTruthy();
+    rerender(<NoticeToast {...props} liveStatus={{ is: 'Recording' }} notices={[item]} />);
+    expect(screen.getByText('Quota reached')).toBeTruthy();
+  });
+
   it('auto-dismisses ordinary notices after 5 s and triggers Restore on undo click', () => {
     vi.useFakeTimers();
     const onDismiss = vi.fn();

@@ -49,7 +49,7 @@ describe('input and caption activity', () => {
     m.level({ at_ms: 48_100, rms: 800, peak: 900 }, live);
     m.level({ at_ms: 80_000, rms: 800, peak: 900 }, live);
     expect(m.read().review).toBe(false);
-    for (const why of ['captions.off', 'file', 'captions.no_key', 'keys.quota']) {
+    for (const why of ['captions.off', 'file', 'captions.no_key', 'captions.quota', 'captions.quota.daily']) {
       expect(captionState({ is: 'AudioOnly', why }, m.read())).toBe('off');
     }
     const lost = { is: 'AudioOnly', why: 'silent' } as const;
@@ -58,6 +58,35 @@ describe('input and caption activity', () => {
     expect(m.finish().bins.at(-1)?.lost).toBe(true);
     expect(m.finish().bins[65].seen).toBe(false);
     expect(m.finish().bins.some(b => b.review)).toBe(false);
+  });
+
+  it.each(['quota', 'quota.daily', 'keys.quota', 'keys.quota.daily'])(
+    'keeps a %s interruption distinct from starting with captions off', why => {
+      const m = new InputMonitor('meeting');
+      const status = { is: 'AudioOnly', why } as const;
+      m.level({ at_ms: 1000, rms: 350, peak: 900 }, status);
+      expect(captionState(status, m.read())).toBe('lost');
+      expect(m.finish().bins[0]).toMatchObject({ lost: true, off: false, seen: true });
+    },
+  );
+
+  it('waits for input before inferring silence at start and after a pause', () => {
+    const m = new InputMonitor('resume');
+    expect(m.read().quiet).toBe(false);
+    m.level({ at_ms: 100, rms: 0, peak: 0 }, live);
+    expect(m.read().quiet).toBe(true);
+    m.pause();
+    expect(m.read()).toMatchObject({ sampled: false, quiet: false });
+    m.level({ at_ms: 200, rms: 340, peak: 400 }, live);
+    expect(m.read()).toMatchObject({ sampled: true, quiet: false });
+  });
+
+  it('does not turn isolated taps into sustained sound', () => {
+    const m = new InputMonitor('taps');
+    for (let at_ms = 100; at_ms <= 30_000; at_ms += 100) {
+      m.level({ at_ms, rms: at_ms % 1000 === 0 ? 3000 : 0, peak: 4000 }, live);
+    }
+    expect(m.read().review).toBe(false);
   });
 
   it('bounds hours of data and preserves brief outages while merging bins', () => {

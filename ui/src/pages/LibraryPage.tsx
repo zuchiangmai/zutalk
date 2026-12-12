@@ -23,6 +23,7 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
+import { quotaLimit } from '../bus/quota';
 import { LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
 import { findWriting } from '../ds/stateView';
 
@@ -440,20 +441,22 @@ export function LibraryView({
                           <Tag tone="ok" title={word('step code', activeImport.step)}>
                             {t('import.active')}
                           </Tag>
+                        ) : activeRefine?.step === 'quota.held' ? (
+                          <Tag title={t('step.quota.held')}>{t('quota.waiting')}</Tag>
                         ) : activeRefine ? (
                           <Tag tone="ok" title={word('step code', activeRefine.step)}>
                             {t('refine.refining')}
                           </Tag>
                         ) : row.refine_failed ? (
                           <Tag tone="warn" title={word('code', row.refine_failed)}>
-                            {t('refine.failed')}
+                            {t(quotaLimit(row.refine_failed) ? 'quota.reached' : 'refine.failed')}
                           </Tag>
                         ) : row.draft ? (
                           <Tag>{t('draft')}</Tag>
                         ) : null}
                       </span>
                       <span className="num" style={{ textAlign: 'right' }}>
-                        {clock(row.length_ms)}
+                        {row.length_ms > 0 && clock(row.length_ms)}
                       </span>
                       <button
                         type="button"

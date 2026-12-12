@@ -39,6 +39,8 @@ pub struct OverviewBin {
 }
 
 /// Bounded projection. Missing samples remain unknown even where there is text.
+/// The last text time excludes gap markers and is independent of audio availability.
+/// A gap or sustained sound after it can fall within the very same display bin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct RecordingOverview {
@@ -47,6 +49,8 @@ pub struct RecordingOverview {
     pub duration: u32,
     pub width: u32,
     pub pending: bool,
+    pub last_text_ms: Option<u32>,
+    pub tail_needs_review: bool,
     pub bins: Vec<OverviewBin>,
 }
 
@@ -143,11 +147,18 @@ pub(super) fn project(
     let width = step * stride;
     let mut bins = vec![OverviewBin::default(); duration.div_ceil(width) as usize];
     let mut cover = vec![0i32; cells as usize + 1];
+    let mut last_text_ms = None;
+    let mut last_issue_ms = 0;
     reader.overview_lines(&id, take, |t0, t1, seq, key, gap| {
         if t0 >= duration || t1 <= t0 {
             return;
         }
         let end = t1.min(duration);
+        if gap {
+            last_issue_ms = last_issue_ms.max(end);
+        } else {
+            last_text_ms = last_text_ms.max(Some(end));
+        }
         cover[(t0 / step) as usize] += 1;
         cover[end.div_ceil(step) as usize] -= 1;
         for bin in &mut bins[(t0 / width) as usize..end.div_ceil(width) as usize] {
@@ -184,6 +195,7 @@ pub(super) fn project(
             let from = *start.get_or_insert(col);
             active += level.active * BLOCK_MS;
             if active >= REVIEW_MS {
+                last_issue_ms = last_issue_ms.max(((i as u32 + 1) * step).min(duration));
                 for b in &mut bins[from..=col] {
                     b.review = true;
                 }
@@ -191,5 +203,15 @@ pub(super) fn project(
             }
         }
     }
-    Ok(RecordingOverview { id, take, duration, width, pending, bins })
+    let tail_needs_review = last_text_ms.is_some_and(|last| last_issue_ms > last);
+    Ok(RecordingOverview {
+        id,
+        take,
+        duration,
+        width,
+        pending,
+        last_text_ms,
+        tail_needs_review,
+        bins,
+    })
 }

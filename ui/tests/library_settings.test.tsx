@@ -28,11 +28,8 @@ import {
   LibraryPage,
   LibraryView,
 } from '../src/pages/LibraryPage';
-import {
-  captionLanesFor,
-  quotaRemainingMs,
-  SettingsPage,
-} from '../src/pages/SettingsPage';
+import { SettingsPage } from '../src/pages/SettingsPage';
+import { captionLanesFor, quotaRemainingMs } from '../src/bus/quota';
 import { installDomMocks } from './dom';
 
 let restoreDom: () => void = () => {};
@@ -97,6 +94,7 @@ describe('buildMonthHeatmap', () => {
 describe('LibraryView virtualization (I8)', () => {
   it('renders bounded DOM rows (<= 40) when given 500 monthly recordings', async () => {
     const rows = Array.from({ length: 500 }, (_, i) => makeRow(i));
+    rows[0] = { ...makeRow(0), length_ms: 0 };
 
     const { container } = render(
       <LibraryView
@@ -125,6 +123,9 @@ describe('LibraryView virtualization (I8)', () => {
 
     const mounted = container.querySelectorAll('[data-lib-row-index]').length;
     expect(mounted).toBeLessThanOrEqual(40);
+    expect(screen.getByText('Recording session #0')).toBeTruthy();
+    expect(screen.queryByText('0:00')).toBeNull();
+    expect(screen.getByText('1:01')).toBeTruthy();
   });
 });
 
@@ -503,7 +504,7 @@ describe('SettingsPage', () => {
     expect(screen.getByText('@demo.zuzalu.ink')).toBeTruthy();
     expect(screen.getByText('did:zu:7kq2mxw4…f9a')).toBeTruthy();
     expect(screen.getByText('Resets monthly')).toBeTruthy();
-    expect(screen.getByText('1 caption streams')).toBeTruthy();
+    expect(screen.getByText('1 caption stream')).toBeTruthy();
     expect(screen.getByText('20:00:00 left')).toBeTruthy();
     expect(container.querySelector('.quota-grid')).toBeNull();
     expect(screen.queryByText(/left today/i)).toBeNull();
@@ -548,7 +549,7 @@ describe('SettingsPage', () => {
     expect(screen.getByText(/Community quota not loaded yet/i)).toBeTruthy();
   });
 
-  it('settings_marks_granted_keys_exhausted_when_balance_is_zero', () => {
+  it('reports an exhausted balance once and leaves advanced keys behind one disclosure', () => {
     const state: State = {
       ...EMPTY,
       me: 'did:zu:7kq2mxw4abcdef1234f9a',
@@ -572,11 +573,17 @@ describe('SettingsPage', () => {
     };
 
     stopBus = startBus(bus);
-    render(<SettingsPage />);
+    render(<SettingsPage section="quota" />);
 
     expect(screen.queryByText(/not loaded yet/i)).toBeNull();
-    expect(screen.getAllByText('Quota used up')).toHaveLength(3);
-    expect(screen.queryByText('Granted quota')).toBeNull();
+    expect(screen.getAllByText('No caption quota available')).toHaveLength(1);
+    expect(screen.queryByText('Quota used up')).toBeNull();
+    expect(screen.queryByText('0:00 left')).toBeNull();
+    const keys = screen.getByText('Your own keys').closest('details');
+    expect(keys?.open).toBe(false);
+    fireEvent.click(screen.getByText('Your own keys'));
+    expect(keys?.open).toBe(true);
+    expect(screen.getByLabelText('Soniox key')).toBeTruthy();
   });
 
   it('settings_highlights_low_community_quota_under_30_minutes_as_warn_tag', () => {
@@ -922,7 +929,7 @@ describe('SettingsPage', () => {
     render(<SettingsPage section="quota" />);
 
     expect(screen.getByText('Resets monthly')).toBeTruthy();
-    expect(screen.getByText('1 caption streams')).toBeTruthy();
+    expect(screen.getByText('1 caption stream')).toBeTruthy();
     expect(screen.getByText('20:00:00 left')).toBeTruthy();
 
     act(() => {

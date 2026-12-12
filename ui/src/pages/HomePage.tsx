@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import type { TopicSummary } from '$proto/TopicSummary';
 import {
+  checkQuota,
   go,
   importFiles,
   langName,
@@ -21,6 +22,7 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
+import { captionLimit } from '../bus/quota';
 import { Button, Card, LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
 import '../captions/live100x.css';
 import { AudioInputMenu } from './AudioInputMenu';
@@ -29,21 +31,46 @@ import { MAX_SELECTED_TOPICS } from './KnowledgePage';
 /** Core enforces at most 4 simultaneous live caption columns (core/src/live/mod.rs). */
 export const MAX_CAPTION_COLUMNS = 4;
 
-function hasCaptionKey(state: Pick<State, 'keys' | 'left'>): boolean {
-  return state.keys.some(
-    ([svc, from]) =>
-      svc === 'soniox' && (from === 'Own' || (from === 'Granted' && state.left !== 0)),
-  );
-}
-
 function keepLabel(keep: number | null): string {
   if (keep === null) return t('keep.always');
   if (keep === 0) return t('keep.written');
   return t('keep.days', keep);
 }
 
+type Panel = 'languages' | 'options';
+
+function SetupPanel({ name, summary, open, onToggle, onEscape, children }: {
+  name: Panel;
+  summary: string;
+  open: boolean;
+  onToggle: () => void;
+  onEscape: () => void;
+  children: ReactNode;
+}) {
+  const id = useId();
+  const label = t(name === 'languages' ? 'setup.languages' : 'setup.options');
+  return (
+    <div className="home-choice" onKeyDown={event => {
+      if (!open || event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      onEscape();
+      event.currentTarget.querySelector('button')?.focus();
+    }}>
+      <Pill className="home-choice-trigger" active={name === 'languages'} quiet={name === 'options'}
+        aria-label={label} title={label} aria-describedby={id} aria-expanded={open}
+        aria-controls={open ? id + '-panel' : undefined} onClick={onToggle}>
+        <Icon name={name === 'languages' ? 'captions' : 'book'} size="s" />
+        <span id={id}>{summary || label}</span>
+        <Icon name="chevron-down" size="s" />
+      </Pill>
+      {open && <div id={id + '-panel'} className="setup" role="group" aria-label={label}>{children}</div>}
+    </div>
+  );
+}
+
 export type HomeViewProps = {
   state: State;
+  nowMs?: number;
   session: Session | null;
   progress: Progress;
   topics?: readonly TopicSummary[];
@@ -67,6 +94,7 @@ export type HomeViewProps = {
 /** Pure props Home screen (Main.dc.html): single primary Start button, next-recording setup, topics, import, 0.8 migration. */
 export function HomeView({
   state,
+  nowMs,
   session,
   progress,
   topics = [],
@@ -86,6 +114,7 @@ export function HomeView({
   onOpenKnowledge,
   onRefreshDevices,
 }: HomeViewProps) {
+  const [panel, setPanel] = useState<Panel | null>(null);
   const [picker, setPicker] = useState<'spoken' | 'shown' | 'topics' | null>(null);
   const { setup, devices, languages, unmoved } = state;
   const recording = session !== null;
@@ -95,14 +124,24 @@ export function HomeView({
   const micBusy = recording || venueRunning;
   const activeSpacePath = state.venue.space || setup.venue.space;
   const primaryLabel = isVenueMode ? t('venue.start') : t('start');
-  const captionKeyReady = hasCaptionKey(state);
+  const key = state.keys.find(([service]) => service === 'soniox')?.[1] ?? 'Nowhere';
+  const limit = captionLimit(state, nowMs);
 
   const activeSpoken = setup.spoken;
   const remainingSpoken = languages.filter((lang) => !activeSpoken.includes(lang));
 
-  const activeShown = (
-    setup.shown.length > 0 ? setup.shown : setup.spoken.length > 0 ? setup.spoken : ['zh', 'en']
-  ).slice(0, MAX_CAPTION_COLUMNS);
+  const activeShown = setup.shown.slice(0, MAX_CAPTION_COLUMNS);
+  const spoken = activeSpoken.map(lang => langName(lang, lang)).join(' · ') || t('setup.spoken_auto');
+  const shown = activeShown.map(lang => langName(lang, lang)).join(' · ');
+  const languagesLabel = !shown ? t('overview.off') : spoken === shown ? shown : `${spoken} → ${shown}`;
+  const togglePanel = (next: Panel) => {
+    setPicker(null);
+    setPanel(prev => prev === next ? null : next);
+  };
+  const closePanel = () => {
+    if (picker) setPicker(null);
+    else setPanel(null);
+  };
   const remainingShown = languages.filter((lang) => !activeShown.includes(lang));
   const shownAtCap = activeShown.length >= MAX_CAPTION_COLUMNS;
 
@@ -130,6 +169,9 @@ export function HomeView({
   const selectedTopics = setup.topics ?? [];
   const topicsAtCap = selectedTopics.length >= MAX_SELECTED_TOPICS;
   const topicById = new Map(topics.map((item) => [item.id, item]));
+  const topicLabel = (id: string) => topicById.get(id)?.name || id.slice(0, 8);
+  const optionsLabel = selectedTopics.length === 0 ? '' : selectedTopics.length === 1
+    ? topicLabel(selectedTopics[0]) : `${topicLabel(selectedTopics[0])} +${selectedTopics.length - 1}`;
   const availableTopics = topics.filter((item) => !item.pinned && !selectedTopics.includes(item.id));
   const alwaysHasTerms = topics.some((item) => item.pinned && item.terms_count > 0);
 
@@ -147,7 +189,7 @@ export function HomeView({
   const movePct = moveOld && moveOld.of > 0 ? Math.min(100, Math.round((moveOld.done / moveOld.of) * 100)) : 0;
 
   return (
-    <section className="stage">
+    <section className="stage home-stage">
       <button
         type="button"
         className="rec"
@@ -165,11 +207,11 @@ export function HomeView({
       </button>
       <div className="stage-t">{primaryLabel}</div>
 
-      {!captionKeyReady && (
+      {!recording && activeShown.length > 0 && (!isVenueMode || setup.venue.live_captions) && (key === 'Nowhere' || limit) && (
         <div className="home-key-guard">
           <span className="home-key-guard-text">
             <Icon name="info" size="s" />
-            {t('code.captions.no_key')}
+            {t(limit === 'daily' ? 'code.captions.quota.daily' : limit ? 'code.captions.quota' : 'code.captions.no_key')}
           </span>
           <Button
             size="sm"
@@ -185,7 +227,7 @@ export function HomeView({
               }
             }}
           >
-            {state.me ? t('nav.settings') : t('signin')}
+            {limit ? t('quota.check') : state.me ? t('nav.settings') : t('signin')}
           </Button>
         </div>
       )}
@@ -204,177 +246,190 @@ export function HomeView({
         </Pill>
       )}
 
-      <div className="setup">
-        <span className="set-k">{t('setup.spoken')}</span>
-        <div className="set-v">
-          {activeSpoken.length === 0 ? (
-            <Pill active aria-pressed={true}>
-              {t('captions.size.Auto')}
-            </Pill>
-          ) : (
-            activeSpoken.map((lang) => (
+      <div className="home-choices">
+        <SetupPanel name="languages" summary={languagesLabel} open={panel === 'languages'}
+          onToggle={() => togglePanel('languages')} onEscape={closePanel}>
+          <span className="set-k">{t('setup.spoken')}</span>
+          <div className="set-v">
+            {activeSpoken.length === 0 ? (
+              <span className="tag">
+                {t('captions.size.Auto')}
+              </span>
+            ) : (
+              activeSpoken.map((lang) => (
+                <Pill
+                  key={lang}
+                  active
+                  aria-label={t('remove.one', langName(lang, lang))}
+                  onClick={() => removeSpoken(lang)}
+                >
+                  {langName(lang, lang)}
+                  <Icon name="x" size="s" />
+                </Pill>
+              ))
+            )}
+            {remainingSpoken.length > 0 && (
               <Pill
-                key={lang}
-                active
-                aria-label={t('remove.one', langName(lang, lang))}
-                onClick={() => removeSpoken(lang)}
+                add
+                aria-label={t('lang.add', t('setup.spoken'))}
+                onClick={() => setPicker((prev) => (prev === 'spoken' ? null : 'spoken'))}
               >
-                {langName(lang, lang)}
-                <Icon name="x" size="s" />
+                <Icon name="plus" size="s" />
               </Pill>
-            ))
-          )}
-          {remainingSpoken.length > 0 && (
+            )}
+            {picker === 'spoken' && remainingSpoken.length > 0 && (
+              <LanguagePickerMenu
+                items={remainingSpoken.map((code) => ({
+                  code,
+                  nativeName: langName(code, code),
+                  localizedName: langName(code),
+                }))}
+                searchLabel={t('setup.spoken')}
+                onSelect={addSpoken}
+                onClose={() => setPicker(null)}
+              />
+            )}
+          </div>
+
+          <span className="set-k">{t('setup.shown')}</span>
+          <div className="set-v">
+            {activeShown.map((lang) => {
+              const isLast = activeShown.length <= 1;
+              return (
+                <Pill
+                  key={lang}
+                  active
+                  disabled={isLast}
+                  aria-label={isLast ? langName(lang, lang) : t('remove.one', langName(lang, lang))}
+                  onClick={() => removeShown(lang)}
+                >
+                  {langName(lang, lang)}
+                  {!isLast && <Icon name="x" size="s" />}
+                </Pill>
+              );
+            })}
+            {!shownAtCap && remainingShown.length > 0 && (
+              <Pill
+                add
+                aria-label={t('lang.add', t('setup.shown'))}
+                onClick={() => setPicker((prev) => (prev === 'shown' ? null : 'shown'))}
+              >
+                <Icon name="plus" size="s" />
+              </Pill>
+            )}
+            {shownAtCap && <span className="k">{t('code.captions.columns')}</span>}
+            {picker === 'shown' && !shownAtCap && (
+              <LanguagePickerMenu
+                items={remainingShown.map((code) => ({
+                  code,
+                  nativeName: langName(code, code),
+                  localizedName: langName(code),
+                }))}
+                searchLabel={t('setup.shown')}
+                onSelect={addShown}
+                onClose={() => setPicker(null)}
+              />
+            )}
+          </div>
+        </SetupPanel>
+
+        <AudioInputMenu setup={setup} devices={devices} onSetup={onSetup}
+          onRefreshDevices={onRefreshDevices} onOpen={() => setPicker(null)} />
+
+        <SetupPanel name="options" summary={optionsLabel} open={panel === 'options'}
+          onToggle={() => togglePanel('options')} onEscape={closePanel}>
+          <span className="set-k">{t('setup.topics')}</span>
+          <div className="set-v">
+            {selectedTopics.map((topicId) => {
+              const summary = topicById.get(topicId);
+              const label = summary?.name || topicId.slice(0, 8);
+              return (
+                <Pill
+                  key={topicId}
+                  active
+                  aria-label={t('remove.one', label)}
+                  onClick={() => removeTopic(topicId)}
+                >
+                  {label}
+                  <Icon name="x" size="s" />
+                </Pill>
+              );
+            })}
             <Pill
               add
-              aria-label={t('lang.add', t('setup.spoken'))}
-              onClick={() => setPicker((prev) => (prev === 'spoken' ? null : 'spoken'))}
+              aria-label={t('setup.topics_add')}
+              aria-expanded={picker === 'topics'}
+              onClick={() => setPicker((prev) => (prev === 'topics' ? null : 'topics'))}
             >
               <Icon name="plus" size="s" />
             </Pill>
+            {topicsAtCap && <span className="k">{t('setup.topics_limit', MAX_SELECTED_TOPICS)}</span>}
+            {picker === 'topics' && (
+              <div className="pop menu" role="menu">
+                {!topicsAtCap && availableTopics.length > 0 ? (
+                  availableTopics.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      className="menu-i"
+                      onClick={() => addTopic(item.id)}
+                    >
+                      <span>{item.name}</span>
+                      <span className="k num" style={{ marginLeft: 'auto' }}>
+                        {item.terms_count}
+                      </span>
+                    </button>
+                  ))
+                ) : (
+                  <span className="k" style={{ padding: '6px 10px' }}>
+                    {topicsAtCap ? t('setup.topics_limit', MAX_SELECTED_TOPICS) : t('setup.topics_empty')}
+                  </span>
+                )}
+                {onOpenKnowledge && (
+                  <>
+                    <hr />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="menu-i"
+                      onClick={() => {
+                        setPicker(null);
+                        onOpenKnowledge();
+                      }}
+                    >
+                      <Icon name="book" size="s" />
+                      {t('knowledge.manage')}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+            {alwaysHasTerms && (
+              <span className="k" style={{ width: '100%' }}>
+                {t('knowledge.always_hint')}
+              </span>
+            )}
+          </div>
+          {!isVenueMode && (
+            <>
+              <span className="set-k">{t('home.keep')}</span>
+              <div className="set-v">
+                <Pill quiet onClick={onOpenSettings}>
+                  {keepLabel(setup.keep)}
+                </Pill>
+              </div>
+            </>
           )}
-          {picker === 'spoken' && remainingSpoken.length > 0 && (
-            <LanguagePickerMenu
-              items={remainingSpoken.map((code) => ({
-                code,
-                nativeName: langName(code, code),
-                localizedName: langName(code),
-              }))}
-              searchLabel={t('setup.spoken')}
-              onSelect={addSpoken}
-              onClose={() => setPicker(null)}
-            />
-          )}
-        </div>
+        </SetupPanel>
 
-        <span className="set-k">{t('setup.shown')}</span>
-        <div className="set-v">
-          {activeShown.map((lang) => {
-            const isLast = activeShown.length <= 1;
-            return (
-              <Pill
-                key={lang}
-                active
-                disabled={isLast}
-                aria-label={isLast ? langName(lang, lang) : t('remove.one', langName(lang, lang))}
-                onClick={() => removeShown(lang)}
-              >
-                {langName(lang, lang)}
-                {!isLast && <Icon name="x" size="s" />}
-              </Pill>
-            );
-          })}
-          {!shownAtCap && remainingShown.length > 0 && (
-            <Pill
-              add
-              aria-label={t('lang.add', t('setup.shown'))}
-              onClick={() => setPicker((prev) => (prev === 'shown' ? null : 'shown'))}
-            >
-              <Icon name="plus" size="s" />
-            </Pill>
-          )}
-          {shownAtCap && <span className="k">{t('code.captions.columns')}</span>}
-          {picker === 'shown' && !shownAtCap && (
-            <LanguagePickerMenu
-              items={remainingShown.map((code) => ({
-                code,
-                nativeName: langName(code, code),
-                localizedName: langName(code),
-              }))}
-              searchLabel={t('setup.shown')}
-              onSelect={addShown}
-              onClose={() => setPicker(null)}
-            />
-          )}
-        </div>
-
-        <span className="set-k">{t('setup.topics')}</span>
-        <div className="set-v">
-          {selectedTopics.map((topicId) => {
-            const summary = topicById.get(topicId);
-            const label = summary?.name || topicId.slice(0, 8);
-            return (
-              <Pill
-                key={topicId}
-                active
-                aria-label={t('remove.one', label)}
-                onClick={() => removeTopic(topicId)}
-              >
-                {label}
-                <Icon name="x" size="s" />
-              </Pill>
-            );
-          })}
-          <Pill
-            add
-            aria-label={t('setup.topics_add')}
-            aria-expanded={picker === 'topics'}
-            onClick={() => setPicker((prev) => (prev === 'topics' ? null : 'topics'))}
-          >
-            <Icon name="plus" size="s" />
+        {!isVenueMode && setup.keep !== null && panel !== 'options' && (
+          <Pill quiet className="home-retention" onClick={onOpenSettings}>
+            {t('home.keep')} · <span>{keepLabel(setup.keep)}</span>
           </Pill>
-          {topicsAtCap && <span className="k">{t('setup.topics_limit', MAX_SELECTED_TOPICS)}</span>}
-          {picker === 'topics' && (
-            <div className="pop menu" role="menu">
-              {!topicsAtCap && availableTopics.length > 0 ? (
-                availableTopics.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="menuitem"
-                    className="menu-i"
-                    onClick={() => addTopic(item.id)}
-                  >
-                    <span>{item.name}</span>
-                    <span className="k num" style={{ marginLeft: 'auto' }}>
-                      {item.terms_count}
-                    </span>
-                  </button>
-                ))
-              ) : (
-                <span className="k" style={{ padding: '6px 10px' }}>
-                  {topicsAtCap ? t('setup.topics_limit', MAX_SELECTED_TOPICS) : t('setup.topics_empty')}
-                </span>
-              )}
-              {onOpenKnowledge && (
-                <>
-                  <hr />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="menu-i"
-                    onClick={() => {
-                      setPicker(null);
-                      onOpenKnowledge();
-                    }}
-                  >
-                    <Icon name="book" size="s" />
-                    {t('knowledge.manage')}
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-          {alwaysHasTerms && (
-            <span className="k" style={{ width: '100%' }}>
-              {t('knowledge.always_hint')}
-            </span>
-          )}
-        </div>
-
-        <span className="set-k">{t('device')}</span>
-        <div className="set-v">
-          <AudioInputMenu
-            setup={setup}
-            devices={devices}
-            onSetup={onSetup}
-            onRefreshDevices={onRefreshDevices}
-            onOpen={() => setPicker(null)}
-          />
-        </div>
-
-        {isVenueMode ? (
-          <>
+        )}
+        {isVenueMode && (
+          <div className="setup">
             <span className="set-k">{t('venue.space')}</span>
             <div className="set-v">
               {state.venue.spaces.map((sp) => {
@@ -409,16 +464,7 @@ export function HomeView({
                 {state.venue.spaces.length === 0 && <span>{t('venue.load_spaces')}</span>}
               </Pill>
             </div>
-          </>
-        ) : (
-          <>
-            <span className="set-k">{t('home.keep')}</span>
-            <div className="set-v">
-              <Pill quiet onClick={onOpenSettings}>
-                {keepLabel(setup.keep)}
-              </Pill>
-            </div>
-          </>
+          </div>
         )}
       </div>
 
@@ -487,7 +533,7 @@ export function HomeView({
 }
 
 /** Bus-connected HomePage container. */
-export function HomePage() {
+export function HomePage({ nowMs }: { nowMs?: number }) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const progress = useSource(progressSource);
@@ -505,6 +551,7 @@ export function HomePage() {
   return (
     <HomeView
       state={state}
+      nowMs={nowMs}
       session={session}
       progress={progress}
       topics={Array.isArray(topicsQuery.data) ? topicsQuery.data : []}
@@ -557,7 +604,7 @@ export function HomePage() {
       }}
       onGoLive={() => go({ page: 'live' })}
       onOpenSettings={() => go({ page: 'settings', section: 'general' })}
-      onOpenQuota={() => go({ page: 'settings', section: 'quota' })}
+      onOpenQuota={checkQuota}
       onSignIn={() => openIdentitySheet('ask')}
       onOpenKnowledge={() => go({ page: 'knowledge' })}
       onRefreshDevices={() => void send({ do: 'RefreshDevices' })}

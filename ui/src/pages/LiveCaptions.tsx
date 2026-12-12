@@ -11,6 +11,7 @@ import {
   wordBreakChunks,
 } from '../bus/reveal';
 import { langName, t, word } from '../bus/words';
+import { quotaLimit } from '../bus/quota';
 import '../captions/live100x.css';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
@@ -79,6 +80,7 @@ export type LiveCaptionsProps = {
   keepLines?: number;
   variant?: 'columns' | 'focus' | 'stacked';
   emptyText?: string;
+  inactive?: boolean;
   onReconnect?: () => void;
 };
 
@@ -89,6 +91,7 @@ export function LiveCaptions({
   keepLines,
   variant = 'columns',
   emptyText,
+  inactive = false,
   onReconnect,
 }: LiveCaptionsProps) {
   const reduced = prefersReducedMotion();
@@ -250,7 +253,8 @@ export function LiveCaptions({
     <section className={`caps ${layout}${variant === 'stacked' ? ' live-stacked' : ''}`}>
       {effectiveColumns.map((col) => {
         const health = healthView(col.health);
-        const showBadge = col.health.is !== 'Live';
+        const showBadge = !inactive && col.health.is !== 'Live';
+        const limit = quotaLimit(health.whyCode);
         const reason = health.whyCode ? word('code', health.whyCode) : '';
         const rtl = isRtlLang(col.language);
         const visibleLines = keep > 0 ? col.lines.slice(-keep) : [];
@@ -278,12 +282,13 @@ export function LiveCaptions({
               <h3 className="cap-h">{langName(col.language, col.language)}</h3>
               {showBadge && (
                 <span role={col.health.is === 'Stalled' || col.health.is === 'Dead' ? 'status' : undefined}>
-                  <Tag tone={health.tone}>
-                    {reason ? `${t(health.labelKey)} · ${reason}` : t(health.labelKey)}
+                  <Tag tone={limit ? 'warn' : health.tone}>
+                    {limit ? t(limit === 'daily' ? 'code.captions.quota.daily' : 'live.quota')
+                      : reason ? `${t(health.labelKey)} · ${reason}` : t(health.labelKey)}
                   </Tag>
                 </span>
               )}
-              {health.canReconnect && onReconnect && (
+              {showBadge && health.canReconnect && onReconnect && (
                 <Pill onClick={onReconnect}>
                   <Icon name="refresh" size="s" />
                   {t('reconnect')}
@@ -320,7 +325,9 @@ export function LiveCaptions({
                   dir={isRtlLang(tailLang) ? 'rtl' : 'auto'}
                 >
                   {renderChunkedText(tailChunks)}
-                  <span className="caret" aria-hidden="true" />
+                  {!inactive && col.health.is !== 'Dead' && col.health.is !== 'Stalled' && (
+                    <span className="caret" aria-hidden="true" />
+                  )}
                 </p>
               </div>
             )}

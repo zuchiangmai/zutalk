@@ -7,6 +7,7 @@ import type { Note } from '$proto/Note';
 import type { Query } from '$proto/Query';
 import type { Said } from '$proto/Said';
 import type { Session } from '$proto/Session';
+import type { Water } from '$proto/Water';
 import type { TranscriptChunk } from '$proto/TranscriptChunk';
 import {
   clock,
@@ -25,7 +26,7 @@ import {
   useQueries,
   useQuery,
   useSource,
-  word,
+  waterSource,
 } from '../bus';
 import '../captions/live100x.css';
 import { Icon } from '../ds/icons';
@@ -33,12 +34,13 @@ import { Button, Pill, Seg, type SegOption } from '../ds/primitives';
 import { QrCode } from '../ds/QrCode';
 import { sessionStatusView } from '../ds/stateView';
 import { TopBar } from '../shell/TopBar';
-import { lowQuotaMinutes } from './SettingsPage';
+import { captionLimit, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
+import { LiveDisclosure, recordingProblem, RecordingNotice } from './LiveControls';
 import { shortenAudienceLink } from './HostPage';
 import { LiveCaptions } from './LiveCaptions';
 import { resolveAudioInputTrigger } from './AudioInputMenu';
 import { RecordingMonitor } from './RecordingMonitor';
-import { captionsDisabled, levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
+import { levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
 export { LEVEL_BARS_COUNT, levelBarHeights } from '../bus/monitor';
 
 /** Stopwatch display interval in ms so live clock seconds tick steadily without jitter (P3.md §3.4). */
@@ -60,9 +62,9 @@ export type LiveAnchor = {
 
 /** Resolves the timestamp and current caption excerpt anchored to a live note or mark. */
 export function resolveLiveAnchor(frame: Frame | null, elapsedMs: number): LiveAnchor {
-  const at_ms = frame ? frame.t_audio : Math.max(0, Math.round(elapsedMs));
-  const firstCol = frame?.columns[0];
-  const quote = firstCol?.tail?.text || firstCol?.lines.at(-1)?.text || '';
+  const column = frame?.columns.find(c => c.health.is === 'Live' || c.health.is === 'Slow');
+  const at_ms = column && frame?.t_audio ? frame.t_audio : Math.max(0, Math.round(elapsedMs));
+  const quote = column?.tail?.text || column?.lines.at(-1)?.text || '';
   return { at_ms, quote };
 }
 
@@ -143,6 +145,11 @@ export type LiveViewProps = {
   shownLangs?: readonly string[];
   signedIn?: boolean;
   lowQuotaMins?: number | null;
+  quotaMs?: number | null;
+  dailyBlocked?: boolean;
+  quotaRefreshed?: boolean;
+  water?: Water | null;
+  onRefreshQuota?: () => void;
   hasMoreHistory?: boolean;
   initialNotesOpen?: boolean;
   onPause: () => void;
@@ -178,6 +185,11 @@ export function LiveView({
   shownLangs,
   signedIn = false,
   lowQuotaMins = null,
+  quotaMs,
+  dailyBlocked,
+  quotaRefreshed,
+  water,
+  onRefreshQuota,
   hasMoreHistory = false,
   initialNotesOpen = false,
   onPause,
@@ -206,16 +218,15 @@ export function LiveView({
 
   const hostLink = host.is === 'Live' && host.outbound ? host.link : null;
 
+  const audioOnly = session.status.is === 'AudioOnly';
   const paused = session.status.is === 'Paused';
-  const statusView = sessionStatusView(session.status);
-  const statusDetail = statusView.detailCode ? word('code', statusView.detailCode) : '';
-  const statusText = statusDetail
-    ? `${t(statusView.labelKey)} · ${statusDetail}`
-    : t(statusView.labelKey);
+  const audioProblem = recordingProblem(water);
   const input = reading ?? {
-    bars: levelBarHeights(level, paused), quiet: paused || level.rms <= QUIET_RMS,
-    at: elapsedMs, review: false, rms: paused ? 0 : level.rms,
+    bars: levelBarHeights(level, paused), quiet: !!level.at_ms && level.rms <= QUIET_RMS,
+    at: level.at_ms ?? 0, review: false, rms: paused ? 0 : level.rms,
   };
+  const review = session.status.is === 'Recording' && input.review;
+  const noteFrame = audioOnly || review ? null : frame;
 
   const updateFontPx = (nextPx: number) => {
     const clamped = clampLiveFontPx(nextPx);
@@ -249,12 +260,12 @@ export function LiveView({
       if (e.key.toLowerCase() !== 'm') return;
       if (isEditableTarget(e.target)) return;
       e.preventDefault();
-      const anchor = resolveLiveAnchor(frame, elapsedMs);
+      const anchor = resolveLiveAnchor(noteFrame, elapsedMs);
       onAddNote(anchor.at_ms, '');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [frame, elapsedMs, onAddNote]);
+  }, [noteFrame, elapsedMs, onAddNote]);
 
   const columns = frame?.columns ?? [];
   const hasAnyCaptions =
@@ -308,12 +319,13 @@ export function LiveView({
   );
 
   useEffect(() => {
-    if (!following) return;
     const el = scrollRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [following, transcriptLines, frame, arrange, fontPx]);
+    if (!following || !el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => { el.scrollTop = el.scrollHeight; });
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [following]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -339,7 +351,7 @@ export function LiveView({
 
   const handleDraftChange = (next: string) => {
     if (draft.length === 0 && next.length > 0 && !lockedAnchor) {
-      setLockedAnchor(resolveLiveAnchor(frame, elapsedMs));
+      setLockedAnchor(resolveLiveAnchor(noteFrame, elapsedMs));
     } else if (next.length === 0 && lockedAnchor) {
       setLockedAnchor(null);
     }
@@ -350,14 +362,14 @@ export function LiveView({
     e.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed) return;
-    const anchor = lockedAnchor ?? resolveLiveAnchor(frame, elapsedMs);
+    const anchor = lockedAnchor ?? resolveLiveAnchor(noteFrame, elapsedMs);
     onAddNote(anchor.at_ms, trimmed);
     setDraft('');
     setLockedAnchor(null);
   };
 
   const handleMark = () => {
-    const anchor = resolveLiveAnchor(frame, elapsedMs);
+    const anchor = resolveLiveAnchor(noteFrame, elapsedMs);
     onAddNote(anchor.at_ms, '');
   };
 
@@ -367,10 +379,7 @@ export function LiveView({
   ];
 
   const liveStageStyle = { '--live-font-px': `${fontPx}px` } as CSSProperties;
-  const audioOnlyWhy =
-    session.status.is === 'AudioOnly' && !hasAnyCaptions ? session.status.why : null;
-  const showAudioOnlyState = audioOnlyWhy !== null;
-  const showDegradedColumns = columns.some((c) => c.health.is !== 'Live');
+  const showColumns = !audioOnly || (hasAnyCaptions && columns.length > 0);
 
   return (
     <div className={`main${paused ? ' paused' : ''}`} style={{ flex: 1 }}>
@@ -379,115 +388,85 @@ export function LiveView({
         session={session}
         update={update}
         recording
-        lowQuotaMinutes={lowQuotaMins}
+        lowQuotaMinutes={audioOnly || paused || audioProblem ? null : lowQuotaMins}
         onUpdate={onUpdate}
         onStopOutbound={onStopOutbound}
         onCopyHostLink={onCopyHostLink}
         onShowHostQr={hostLink ? () => setQrOpen(true) : undefined}
       >
-        <Seg
-          options={arrangeOptions}
-          value={arrange}
-          ariaLabel={t('captions.layout')}
-          onChange={setArrange}
-        />
-        <div className="live-font-ctrl">
-          <button
-            type="button"
-            className="live-font-btn"
-            aria-label={t('captions.font_smaller')}
-            disabled={fontPx <= LIVE_FONT_MIN_PX}
-            onClick={() => updateFontPx(fontPx - LIVE_FONT_STEP_PX)}
+        <div className="live-tools">
+          <Pill
+            quiet={!notesOpen}
+            active={notesOpen}
+            className="live-tool"
+            aria-label={t('notes')}
+            title={t('notes')}
+            aria-pressed={notesOpen}
+            onClick={() => setNotesOpen((prev) => !prev)}
           >
-            A-
-          </button>
-          <span className="live-font-readout num" aria-hidden="true">
-            {fontPx}px
-          </span>
-          <button
-            type="button"
-            className="live-font-btn"
-            aria-label={t('captions.font_larger')}
-            disabled={fontPx >= LIVE_FONT_MAX_PX}
-            onClick={() => updateFontPx(fontPx + LIVE_FONT_STEP_PX)}
+            <Icon name="notes" size="s" />
+            <span>{t('notes')}</span>
+          </Pill>
+          <Pill
+            quiet={!captionsOpen}
+            active={captionsOpen}
+            className="live-tool"
+            aria-label={t('captions')}
+            title={t('captions')}
+            aria-pressed={captionsOpen}
+            onClick={onToggleCaptions}
           >
-            A+
-          </button>
+            <Icon name="captions" size="s" />
+            <span>{t('captions')}</span>
+          </Pill>
+          <LiveDisclosure placement="format" label={t('live.display')} trigger="Aa">
+            {() => (
+              <>
+                <Seg
+                  options={arrangeOptions}
+                  value={arrange}
+                  ariaLabel={t('captions.layout')}
+                  onChange={setArrange}
+                />
+                <div className="live-font-ctrl">
+                  <button
+                    type="button"
+                    className="live-font-btn"
+                    aria-label={t('captions.font_smaller')}
+                    disabled={fontPx <= LIVE_FONT_MIN_PX}
+                    onClick={() => updateFontPx(fontPx - LIVE_FONT_STEP_PX)}
+                  >
+                    A−
+                  </button>
+                  <span className="live-font-readout num" aria-hidden="true">
+                    {fontPx}px
+                  </span>
+                  <button
+                    type="button"
+                    className="live-font-btn"
+                    aria-label={t('captions.font_larger')}
+                    disabled={fontPx >= LIVE_FONT_MAX_PX}
+                    onClick={() => updateFontPx(fontPx + LIVE_FONT_STEP_PX)}
+                  >
+                    A+
+                  </button>
+                </div>
+                {onOpenCaptionSettings && (
+                  <button type="button" className="menu-i" onClick={onOpenCaptionSettings}>
+                    <Icon name="settings" />
+                    {t('captions.settings')}
+                  </button>
+                )}
+              </>
+            )}
+          </LiveDisclosure>
         </div>
-        <Pill
-          quiet={!notesOpen}
-          active={notesOpen}
-          aria-pressed={notesOpen}
-          onClick={() => setNotesOpen((prev) => !prev)}
-        >
-          <Icon name="notes" size="s" />
-          {t('notes')}
-        </Pill>
-        <Pill
-          quiet={!captionsOpen}
-          active={captionsOpen}
-          aria-pressed={captionsOpen}
-          onClick={onToggleCaptions}
-        >
-          <Icon name="captions" size="s" />
-          {t('captions')}
-        </Pill>
-        {onOpenCaptionSettings && (
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={t('captions.settings')}
-            onClick={onOpenCaptionSettings}
-          >
-            <Icon name="settings" size="s" />
-          </button>
-        )}
       </TopBar>
 
       <div className="split">
         <div className="left live-stage" style={liveStageStyle}>
           <div ref={scrollRef} className="live-scroll" onScroll={handleScroll}>
             <div className="live-scroll-inner">
-              {audioOnlyWhy !== null && (
-                <div className="live-audio-only">
-                  <p className="live-audio-only-text">{word('code', audioOnlyWhy)}</p>
-                  {audioOnlyWhy !== 'captions.off' && audioOnlyWhy !== 'file' && (
-                    <div className="live-audio-only-actions">
-                      {captionsDisabled(audioOnlyWhy) ? (
-                        <Button
-                          size="lg"
-                          className="live-audio-only-btn"
-                          onClick={() => {
-                            if (!signedIn && audioOnlyWhy === 'captions.no_key') {
-                              onSignIn?.();
-                            } else {
-                              onOpenSettings?.();
-                            }
-                          }}
-                        >
-                          {!signedIn && audioOnlyWhy === 'captions.no_key'
-                            ? t('signin')
-                            : t('nav.settings')}
-                        </Button>
-                      ) : (
-                        <>
-                          <Button
-                            size="lg"
-                            className="live-audio-only-btn"
-                            onClick={onReconnect}
-                          >
-                            {t('reconnect')}
-                          </Button>
-                          <Pill className="live-audio-only-btn" onClick={() => onOpenSettings?.()}>
-                            {t('nav.settings')}
-                          </Pill>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
               {arrange === 'stacked' ? (
                 <>
                   {transcriptLines.length > 0 && (
@@ -598,13 +577,14 @@ export function LiveView({
                     </div>
                   )}
 
-                  {(!showAudioOnlyState || showDegradedColumns) && (
+                  {showColumns && (
                     <LiveCaptions
                       columns={canPairPending ? tailOnlyColumns : pendingColumns}
                       layout="Reading"
                       keepLines={canPairPending ? 0 : 6}
                       variant="stacked"
-                      onReconnect={session.status.is === 'AudioOnly' ? undefined : onReconnect}
+                      inactive={audioOnly || paused}
+                      onReconnect={onReconnect}
                     />
                   )}
                 </>
@@ -654,12 +634,13 @@ export function LiveView({
                     </div>
                   )}
 
-                  {(!showAudioOnlyState || showDegradedColumns) && (
+                  {showColumns && (
                     <LiveCaptions
                       columns={columns}
                       layout="Reading"
                       variant="columns"
-                      onReconnect={session.status.is === 'AudioOnly' ? undefined : onReconnect}
+                      inactive={audioOnly || paused}
+                      onReconnect={onReconnect}
                     />
                   )}
                 </>
@@ -674,17 +655,23 @@ export function LiveView({
           )}
 
           <div className="capsule">
+            <RecordingNotice status={session.status} columns={columns} audioProblem={audioProblem}
+              sampled={!paused && (input.sampled ?? input.at > 0)} review={review}
+              signedIn={signedIn} quotaMs={quotaMs} dailyBlocked={dailyBlocked}
+              quotaRefreshed={quotaRefreshed} onRefreshQuota={onRefreshQuota}
+              onReconnect={onReconnect} onOpenSettings={onOpenSettings} onSignIn={onSignIn} />
             <div className="record-time">
-              <span className="dot live" />
+              <span className={audioProblem ? 'dot' : 'dot live'} />
               <span className="clock">{clock(elapsedMs)}</span>
-              <span className="record-sr" role="status">{statusText}</span>
+              {!audioOnly && !audioProblem && !review && <span className="record-sr" role="status">{t(sessionStatusView(session.status).labelKey)}</span>}
             </div>
-            <RecordingMonitor status={session.status} input={input} device={device}
-              system={system} onReconnect={onReconnect} />
+            <RecordingMonitor status={session.status} input={input} device={device} columns={columns}
+              inputStopped={audioProblem?.inputStopped}
+              system={system} />
             <div className="record-actions">
-              <Pill onClick={handleMark}>
+              <Pill className="record-mark" aria-label={t('mark')} title={t('mark')} onClick={handleMark}>
                 <Icon name="flag" size="s" />
-                {t('mark')}
+                <span>{t('mark')}</span>
               </Pill>
 
               {paused ? (
@@ -810,11 +797,12 @@ export function LiveView({
 }
 
 /** Bus-connected LivePage container. */
-export function LivePage() {
+export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefreshed?: boolean }) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const frame = useSource(frameSource);
   const reading = useSource(meterSource);
+  const water = useSource(waterSource);
   const [extraBackChunks, setExtraBackChunks] = useState<{ id: string; count: number }>({
     id: '',
     count: 1,
@@ -884,6 +872,8 @@ export function LivePage() {
 
   const elapsedMs = reading?.at ?? 0;
   const source = state && resolveAudioInputTrigger(state.setup, state.devices);
+  const recording = recQuery.data?.row?.id === session.id ? recQuery.data : null;
+  const shown = recording?.shown ?? (frame?.columns.length ? frame.columns.map(c => c.language) : state?.setup.shown);
 
   return (
     <LiveView
@@ -893,15 +883,20 @@ export function LivePage() {
       reading={reading}
       device={source?.label}
       system={source?.micMuted}
-      notes={recQuery.data?.notes ?? []}
+      notes={recording?.notes ?? []}
       elapsedMs={elapsedMs}
       captionsOpen={state?.captions ?? false}
       host={state?.host ?? { is: 'Idle' }}
       update={state?.update ?? null}
       transcriptLines={transcriptLines}
-      shownLangs={state?.setup.shown}
+      shownLangs={shown}
       signedIn={Boolean(state?.me)}
-      lowQuotaMins={lowQuotaMinutes(state)}
+      water={water}
+      lowQuotaMins={lowQuotaMinutes(state, nowMs, shown)}
+      quotaRefreshed={quotaRefreshed}
+      dailyBlocked={state?.quota && nowMs != null ? captionLimit(state, nowMs) === 'daily' : undefined}
+      quotaMs={state?.left != null && shown?.length ? quotaRemainingMs(state.left, shown) : null}
+      onRefreshQuota={usesCaptionQuota(state) ? () => void send({ do: 'RefreshQuota' }) : undefined}
       hasMoreHistory={earliestLoadedChunk > 0}
       onLoadMoreHistory={() =>
         setExtraBackChunks((prev) => ({

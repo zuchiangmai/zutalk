@@ -613,6 +613,11 @@ async fn refresh_quota_and_daily_exhaustion_are_visible() {
     assert!(
         q_events.iter().any(|l| l.u64("soniox_left") == Some(0) && l.text("code") == Some("ok"))
     );
+    app.send(Command::Start);
+    let session = app.session(|s| s.is_some()).await.expect("session started");
+    assert_eq!(session.status.why(), "captions.quota.daily");
+    app.send(Command::Stop);
+    app.core.wait_exit_idle(5_000).await;
     assert_eq!(app.seen.refused(), 0);
 }
 
@@ -1288,7 +1293,7 @@ async fn zero_quota_granted_key_starts_audio_only_without_dialing_soniox() {
 
     app.send(Command::Start);
     let session = app.session(|s| s.is_some()).await.expect("session started");
-    assert_eq!(session.status, Status::AudioOnly { why: "captions.no_key".into() });
+    assert_eq!(session.status, Status::AudioOnly { why: "captions.quota".into() });
     assert_eq!(dialed.load(Ordering::SeqCst), 0);
 
     app.send(Command::Stop);

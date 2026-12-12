@@ -42,7 +42,8 @@ import { LivePage } from '../pages/LivePage';
 import { OutboundPage } from '../pages/OutboundPage';
 import { ReaderPage } from '../pages/ReaderPage';
 import { ResultPage } from '../pages/ResultPage';
-import { SettingsPage, lowQuotaMinutes } from '../pages/SettingsPage';
+import { SettingsPage } from '../pages/SettingsPage';
+import { captionLimit, lowQuotaMinutes } from '../bus/quota';
 import { VenuePage } from '../pages/VenuePage';
 import { CommandPalette } from './CommandPalette';
 import { HealthOverlayConnected } from './HealthOverlay';
@@ -61,6 +62,8 @@ const EMPTY_FILTER: LibraryFilter = {
 
 /** Elapsed-time tick for the sidebar live indicator (P3.md §3.4). */
 const SIDEBAR_CLOCK_TICK_MS = 1_000;
+
+const MAX_RESET_WAIT_MS = 24 * 60 * 60_000;
 
 function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
   if (!dt) return false;
@@ -100,6 +103,7 @@ export function Shell() {
   const venueSelected = useSource(venueSelectedSource);
   const inSettings = isSettingsRoute(route);
   const venueCapturing = state?.venue.phase === 'Capturing';
+  const resetAt = state && captionLimit(state, nowMs) === 'daily' ? state.quota?.resets_at : null;
 
   const tzOffsetMin = useMemo(() => -new Date().getTimezoneOffset(), []);
   const recentQuery = useQuery({
@@ -115,6 +119,13 @@ export function Shell() {
     const id = setInterval(() => setNowMs(Date.now()), SIDEBAR_CLOCK_TICK_MS);
     return () => clearInterval(id);
   }, [venueCapturing]);
+
+  useEffect(() => {
+    if (venueCapturing || resetAt == null) return;
+    const delay = Math.min(MAX_RESET_WAIT_MS, Math.max(0, resetAt - Date.now()));
+    const id = setTimeout(() => setNowMs(Date.now()), delay);
+    return () => clearTimeout(id);
+  }, [venueCapturing, resetAt, nowMs]);
 
   useEffect(() => {
     if (state && !state.setup.venue.enabled && venueSelected) {
@@ -302,7 +313,7 @@ export function Shell() {
             update={state?.update ?? null}
             recording={session !== null || importing || venueRunning}
             venueCity={homeVenueCity}
-            lowQuotaMinutes={lowQuotaMinutes(state)}
+            lowQuotaMinutes={state?.setup.shown.length ? lowQuotaMinutes(state, nowMs) : null}
             onUpdate={() => void send({ do: 'Update' })}
             onGoLive={() => go({ page: 'live' })}
             onStopOutbound={() => void send({ do: 'StopOutbound' })}
@@ -339,11 +350,11 @@ export function Shell() {
         {route.page === 'venue' ? (
           <VenuePage />
         ) : route.page === 'home' ? (
-          <HomePage />
+          <HomePage nowMs={nowMs} />
         ) : route.page === 'host' ? (
           <HostPage />
         ) : route.page === 'live' ? (
-          <LivePage />
+          <LivePage nowMs={nowMs} quotaRefreshed={notices.at(-1)?.code === 'quota.refreshed'} />
         ) : route.page === 'result' ? (
           <ResultPage id={route.id} hostEvent={route.hostEvent} />
         ) : route.page === 'reader' ? (
@@ -362,11 +373,12 @@ export function Shell() {
         ) : route.page === 'knowledge' ? (
           <KnowledgePage initialTopicId={route.topicId} embedded />
         ) : (
-          <SettingsPage section={route.section ?? 'account'} />
+          <SettingsPage section={route.section ?? 'account'} nowMs={nowMs} />
         )}
 
         <NoticeToast
           notices={notices}
+          liveStatus={route.page === 'live' ? session?.status : undefined}
           onDismiss={seen}
           onUndo={(item) => {
             if (item.undo) void send(item.undo);

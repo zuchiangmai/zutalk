@@ -9,6 +9,7 @@ import { clock, formatMonth, langName, t, word } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Tag } from '../ds/primitives';
 import { findWriting } from '../ds/stateView';
+import { quotaLimit } from '../bus/quota';
 
 /** Sidebar shows at most 12 recent recordings; older recordings fold into monthly counts (P3.md §3.4). */
 export const LIBRARY_SIDEBAR_RECENT_ROWS = 12;
@@ -215,11 +216,15 @@ export function Sidebar({
                     {r.title || r.preview || t('untitled')}
                   </span>
                   <span className="row-m">
-                    <span className="num">{clock(r.length_ms)}</span>
+                    {r.length_ms > 0 && <span className="num">{clock(r.length_ms)}</span>}
                     <span>{r.spoken.map((l) => langName(l, l)).join(' · ')}</span>
                     {r.filed && <Icon name="arrow-up-right" size="s" label={t('code.city.filed')} />}
-                    {activeWork ? (
+                    {activeWork?.step === 'quota.held' ? (
+                      <Tag title={t('step.quota.held')}>{t('quota.waiting')}</Tag>
+                    ) : activeWork ? (
                       <Tag tone="ok">{word('step code', activeWork.step)}</Tag>
+                    ) : quotaLimit(r.refine_failed ?? undefined) ? (
+                      <Tag tone="warn">{t('quota.reached')}</Tag>
                     ) : r.refine_failed ? (
                       <Tag tone="danger">{t('refine.failed')}</Tag>
                     ) : r.draft ? (

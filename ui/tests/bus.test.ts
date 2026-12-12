@@ -9,7 +9,7 @@ import type { Session } from '$proto/Session';
 import type { State } from '$proto/State';
 import type { Tally } from '$proto/Tally';
 import { EMPTY, mockBus } from '../dev/mock';
-import { importFiles, listenFileDrop, pickImportPaths, removeWithUndo, send } from '../src/bus/act';
+import { checkQuota, importFiles, listenFileDrop, pickImportPaths, removeWithUndo, send } from '../src/bus/act';
 import {
   EMPTY_PROGRESS,
   elapsedSource,
@@ -30,7 +30,7 @@ import {
   take,
 } from '../src/bus/channel';
 import { QUERY_CACHE_MAX_ENTRIES, QueryCache, queryCache, queryKey } from '../src/bus/query';
-import { go, routeSource, routeStep, type Route } from '../src/bus/route';
+import { go, leaveSettings, navigate, routeSource, routeStep, type Route } from '../src/bus/route';
 import { formatMonth, system, ui } from '../src/bus/words';
 
 const EMPTY_FILTER: LibraryFilter = {
@@ -190,6 +190,29 @@ describe('bus channel and state semantics', () => {
     take({ kind: 'State', is: EMPTY });
     expect(ui.lang).toBe(system);
     expect(formatMonth('2026-11', 'en')).toContain('2026');
+  });
+
+  it('only refreshes community quota and returns to the affected recording without restarting work', () => {
+    const commands: string[] = [];
+    const stop = startBus({
+      async send(command) { commands.push(command.do); },
+      listen: () => () => {},
+    });
+    try {
+      const account: State = { ...EMPTY, me: 'did:zu:demo', keys: [['soniox', 'Granted']], left: 0 };
+      take({ kind: 'State', is: account });
+      go({ page: 'reader', id: 'r1' });
+      checkQuota();
+      expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'quota' });
+      expect(commands).toEqual(['RefreshQuota']);
+      leaveSettings();
+      expect(routeSource.getSnapshot()).toEqual({ page: 'reader', id: 'r1' });
+      take({ kind: 'State', is: { ...account, keys: [['soniox', 'Own']] } });
+      checkQuota();
+      expect(commands).toEqual(['RefreshQuota']);
+    } finally {
+      stop();
+    }
   });
 
   it('says the refusal code when a command is rejected by the bus', async () => {
@@ -761,6 +784,15 @@ describe('QueryCache', () => {
 });
 
 describe('routeStep transition table', () => {
+  it('returns to the saved recording if capture ended while viewing quota settings', () => {
+    go({ page: 'live' });
+    go({ page: 'settings', section: 'quota' });
+    navigate({ is: 'SessionStopped', id: 'finished' });
+    expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'quota' });
+    leaveSettings();
+    expect(routeSource.getSnapshot()).toEqual({ page: 'result', id: 'finished' });
+  });
+
   it('transitions deterministically across all pages and guards recording removal', () => {
     let r: Route = { page: 'home' };
     r = routeStep(r, { is: 'SessionStarted' });

@@ -227,6 +227,7 @@ function applySignal(signal: Signal): void {
         overviewCell.set(!signal.is && monitor ? monitor.finish() : null);
         monitor = signal.is ? new InputMonitor(signal.is.id) : null;
         meterCell.set(null);
+        if (signal.is) waterCell.set(null);
         elapsedCell.set(0);
       } else if (signal.is?.status.is === 'Paused' && monitor) {
         monitor.pause();

@@ -423,7 +423,8 @@ describe('HomeView topic selector', () => {
       />,
     );
 
-    // Quiet hint visible because pinned always topic has terms_count > 0.
+    expect(screen.queryByRole('button', { name: 'Pick a topic from the knowledge base' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Recording Options' }));
     expect(screen.getByText('“Every recording” terms are always included.')).toBeTruthy();
 
     // Open topic popover and pick custom topic.
@@ -450,6 +451,11 @@ describe('HomeView topic selector', () => {
       />,
     );
 
+    const options = screen.getByRole('button', { name: 'Recording Options' });
+    fireEvent.click(options);
+    expect(options.textContent).toContain('Book club · Invisible Cities');
+    expect(screen.queryByRole('button', { name: 'Remove Book club · Invisible Cities' })).toBeNull();
+    fireEvent.click(options);
     fireEvent.click(screen.getByRole('button', { name: 'Remove Book club · Invisible Cities' }));
     expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ topics: [] }));
 

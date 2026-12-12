@@ -1494,6 +1494,14 @@ export function mockBus(recording = false, preview = false): Bus {
           return { version, value: { view: 'Overview', data: null } };
         }
         const lines = rec.takes.get(q.take)?.lines ?? [];
+        const last_text_ms = lines.reduce<number | null>((last, [, line]) => {
+          const text = line.text.trim();
+          if (!text || (line.incomplete && text === '…') || line.t0 >= duration || line.t1 <= line.t0) return last;
+          return Math.max(last ?? 0, Math.min(duration, line.t1));
+        }, null);
+        const tail_needs_review = last_text_ms != null && lines.some(([, line]) =>
+          line.incomplete && line.text.trim() === '…' && line.t0 < duration && line.t1 > line.t0
+          && Math.min(duration, line.t1) > last_text_ms);
         const width = Math.max(100, Math.ceil(duration / 180));
         const bins = Array.from({ length: Math.ceil(duration / width) }, (_, i) => {
           const seq = lines.findIndex(([, v]) => v.t0 < (i + 1) * width && v.t1 > i * width);
@@ -1506,7 +1514,7 @@ export function mockBus(recording = false, preview = false): Bus {
           };
         });
         return { version, value: { view: 'Overview', data: {
-          id: q.id, take: q.take, duration, width, pending: false, bins,
+          id: q.id, take: q.take, duration, width, pending: false, last_text_ms, tail_needs_review, bins,
         } } };
       }
 

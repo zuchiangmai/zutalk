@@ -3,5 +3,7 @@ import type { OverviewBin } from "./OverviewBin";
 
 /**
  * Bounded projection. Missing samples remain unknown even where there is text.
+ * The last text time excludes gap markers and is independent of audio availability.
+ * A gap or sustained sound after it can fall within the very same display bin.
  */
-export type RecordingOverview = { id: string, take: number, duration: number, width: number, pending: boolean, bins: Array<OverviewBin>, };
+export type RecordingOverview = { id: string, take: number, duration: number, width: number, pending: boolean, last_text_ms: number | null, tail_needs_review: boolean, bins: Array<OverviewBin>, };

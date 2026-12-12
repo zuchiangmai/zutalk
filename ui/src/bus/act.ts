@@ -2,7 +2,8 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import type { Command } from '$proto/Command';
-import { beginCityLoad, failCityLoad, getBus, say } from './channel';
+import { beginCityLoad, failCityLoad, getBus, say, stateSource } from './channel';
+import { usesCaptionQuota } from './quota';
 import { navigate } from './route';
 
 function ignoreDragError(): void {}
@@ -33,6 +34,12 @@ export async function send(command: Command): Promise<boolean> {
     say(code);
     return false;
   }
+}
+
+/** A direct quota check refreshes the community balance without restarting any work. */
+export function checkQuota(): void {
+  navigate({ is: 'Go', route: { page: 'settings', section: 'quota' } });
+  if (usesCaptionQuota(stateSource.getSnapshot())) void send({ do: 'RefreshQuota' });
 }
 
 /** Picks a file to import, or a save target path when `name` is provided. */

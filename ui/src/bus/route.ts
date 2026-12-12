@@ -95,13 +95,7 @@ export function setLeaveHostArmHook(hook: (() => void) | null): void {
 
 export function navigate(event: RouteEvent): void {
   const prev = routeCell.getSnapshot();
-  if (
-    event.is === 'RecordingRemoved' &&
-    (lastMainRoute.page === 'result' || lastMainRoute.page === 'reader') &&
-    lastMainRoute.id === event.id
-  ) {
-    lastMainRoute = { page: 'home' };
-  }
+  if (isSettingsRoute(prev) && event.is !== 'Go') lastMainRoute = routeStep(lastMainRoute, event);
   const next = routeStep(prev, event);
   if (!isSettingsRoute(prev) && isSettingsRoute(next)) {
     lastMainRoute = prev;
