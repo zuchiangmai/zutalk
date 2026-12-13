@@ -262,6 +262,8 @@
   "code.city.unknown": "Unter dieser Adresse antwortet keine Stadt",
   "code.city.unreachable": "Der Server der Stadt ist nicht erreichbar",
   "code.city.busy": "Der Server der Stadt ist ausgelastet",
+  "code.city.transcription.failed": "Kein Transkript verfügbar. Ein neuer Versuch startet einen neuen Auftrag und kann weiteres Guthaben verbrauchen.",
+  "code.city.transcription.timeout": "Die Transkription dauert länger als erwartet. Versuche es erneut, um denselben Auftrag zu prüfen.",
   "code.city.event.gone": "Diese Veranstaltung steht nicht mehr im Kalender der Stadt",
   "code.city.bad": "Die Stadt konnte das Gesendete nicht prüfen",
   "code.city.big": "Zu groß für die Stadt",

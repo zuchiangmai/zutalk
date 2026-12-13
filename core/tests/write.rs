@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wiremock::matchers::{method, path, path_regex};
@@ -8,12 +9,13 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zu::SecretKey;
 use zutalk_core::ai::write::{
     Answer, Draft, GUARDS, Journal, MODELS, Owed, Plan, SEGMENT_MAX_MS, SegmentState,
-    WAV_QUEUE_CHUNKS, answers, ends, judge, lines, numbers, numbers_in, owed, owed_for,
-    plan_segments, request, status, sweep, tokens, transcription, wav_header, write,
+    WAV_QUEUE_CHUNKS, answers, clear_failure, ends, judge, lines, numbers, numbers_in, owed,
+    owed_for, plan_segments, record_failure, request, status, sweep, tokens, transcription,
+    wav_header, write, write_with,
 };
 use zutalk_core::capture::clock::{BLOCK, Block};
 use zutalk_core::capture::tape::Writer;
-use zutalk_core::id::keys::{Keys, Lease, Secret, Service};
+use zutalk_core::id::keys::{Keys, Lease, Me, Ours, Secret, Service};
 use zutalk_core::live::lines::{Line, Token};
 use zutalk_core::record::shelf::{About, RECORDING, Said, Shelf};
 use zutalk_core::rt::stats::Stats;
@@ -390,6 +392,8 @@ fn the_journal_is_whole_on_disk_or_not_there() {
     assert!(!dir.path().join("write.json.new").exists());
     std::fs::write(dir.path().join(Journal::FILE), b"{ torn").unwrap();
     assert_eq!(Journal::load(dir.path()), Err(End::Fatal("journal")));
+    assert_eq!(record_failure(dir.path(), "journal", NOW), Err(End::Fatal("journal")));
+    assert_eq!(std::fs::read(dir.path().join(Journal::FILE)).unwrap(), b"{ torn");
 }
 
 // ---- 3. the translator ----
@@ -827,6 +831,299 @@ fn test_tree() -> Tree {
     Tree::root("test", Stats::new())
 }
 
+struct City(Ours);
+
+impl Keys for City {
+    async fn lease(&self, _: Service) -> Result<Lease, End> {
+        panic!("a city job must not silently switch to direct transcription")
+    }
+
+    fn refused(&self, _: Service) {}
+
+    fn city_svc(&self, _: Service) -> Option<(Ours, Arc<AtomicU8>)> {
+        Some((self.0.clone(), Arc::default()))
+    }
+}
+
+async fn city_attempt(server: &MockServer, recording: &Recording, segment_ms: u32) -> End {
+    let me = Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) };
+    city_attempt_as(server.uri(), me, recording, segment_ms).await
+}
+
+async fn city_attempt_as(origin: String, me: Me, recording: &Recording, segment_ms: u32) -> End {
+    let http = zutalk_core::rt::http::client().unwrap();
+    let keys = City(Ours::new(origin, me, http.clone()));
+    let mut plan = plan("", "", &[]);
+    plan.segment_max_ms = Some(segment_ms);
+    write_with(
+        &http,
+        0,
+        &test_tree(),
+        &recording.shelf,
+        (&recording.tape, &TAPE_KEY),
+        &plan,
+        &keys,
+        || NOW + 1,
+        |_, _, _| {},
+    )
+    .await
+}
+
+async fn city_reply(server: &MockServer, call: &str, status: u16, body: Value) {
+    let reply = zu::Value::from_json(&body.to_string()).unwrap();
+    Mock::given(method("POST"))
+        .and(path(format!("/.well-known/zu-svc/zutalk/{call}")))
+        .respond_with(
+            ResponseTemplate::new(status)
+                .insert_header("content-type", "application/vnd.ipld.drisl")
+                .set_body_bytes(reply.encode()),
+        )
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+}
+
+async fn city_requests(server: &MockServer) -> Vec<(String, BTreeMap<String, zu::Value>)> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .map(|r| {
+            let zu::Value::Map(args) = zu::Value::decode(&r.body).unwrap() else {
+                panic!("missing arguments")
+            };
+            (r.url.path().rsplit('/').next().unwrap().to_string(), args)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn city_retries_reuse_one_secret_per_segment_even_after_lost_responses() {
+    let recording = recording(2);
+    let server = MockServer::start().await;
+    city_reply(&server, "upload", 503, json!({"err": "server"})).await;
+    assert_eq!(city_attempt(&server, &recording, 1_000).await, End::Retry("server"));
+    let calls = city_requests(&server).await;
+    let Some(zu::Value::Str(key)) = calls[0].1.get("key") else { panic!("missing retry key") };
+    assert_eq!(key.len(), 64);
+    assert!(key.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    let saved = std::fs::read_to_string(recording.tape.join(Journal::FILE)).unwrap();
+    assert!(!saved.contains(key));
+    assert!(!format!("{:?}", Journal::load(&recording.tape).unwrap()).contains(key));
+
+    city_reply(&server, "upload", 200, json!({"job": "first", "reused": true})).await;
+    city_reply(&server, "job", 503, json!({"err": "server"})).await;
+    assert_eq!(city_attempt(&server, &recording, 1_000).await, End::Retry("server"));
+    let elsewhere = MockServer::start().await;
+    assert_eq!(
+        city_attempt(&elsewhere, &recording, 1_000).await,
+        End::Fatal("city.transcription.failed")
+    );
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    city_reply(&server, "job", 200, json!({"done": true, "tokens": []})).await;
+    city_reply(&server, "upload", 200, json!({"job": "second"})).await;
+    city_reply(&server, "job", 200, json!({"done": true, "tokens": []})).await;
+    assert_eq!(city_attempt(&server, &recording, 1_000).await, End::Done);
+    assert!(!recording.tape.join(Journal::FILE).exists());
+    city_reply(&server, "upload", 200, json!({"job": "fresh"})).await;
+    city_reply(&server, "job", 200, json!({"done": true, "tokens": []})).await;
+    assert_eq!(city_attempt(&server, &recording, 2_000).await, End::Done);
+    let sent = city_requests(&server).await;
+    assert_eq!(
+        sent.iter().map(|(call, _)| call.as_str()).collect::<Vec<_>>(),
+        ["upload", "upload", "job", "job", "upload", "job", "upload", "job"]
+    );
+    let same_key = |a: usize, b: usize| sent[a].1["key"] == sent[b].1["key"];
+    assert!(same_key(0, 1) && same_key(0, 2) && same_key(0, 3));
+    assert!(same_key(4, 5) && same_key(6, 7));
+    assert!(!same_key(0, 4) && !same_key(0, 6) && !same_key(4, 6));
+    assert_eq!(sent[3].1["job"], zu::Value::Str("first".into()));
+}
+
+#[tokio::test]
+async fn city_legacy_gone_job_never_begins_another_paid_upload() {
+    let recording = recording(2);
+    let server = MockServer::start().await;
+    let legacy = json!({"segments": [{"index": 0, "t0": 0, "t1": 2000, "city_job": "old"}]});
+    std::fs::write(recording.tape.join(Journal::FILE), legacy.to_string()).unwrap();
+    city_reply(&server, "job", 404, json!({"err": "gone"})).await;
+    let result = city_attempt(&server, &recording, 2_000).await;
+    let calls = city_requests(&server).await;
+    assert_eq!(calls.len(), 1, "an unknown job must not trigger a fresh upload");
+    assert_eq!(calls[0].0, "job");
+    assert_eq!(calls[0].1, BTreeMap::from([("job".into(), zu::Value::Str("old".into()))]));
+    assert_eq!(result, End::Fatal("city.transcription.failed"));
+    assert_eq!(read(&recording).about.take, 0);
+}
+
+#[tokio::test]
+async fn city_chunk_replay_polls_the_reused_job_without_sending_the_tail() {
+    use zutalk_core::capture::codec::{FORMATS, Format};
+    use zutalk_core::capture::tape::coded::CodedWriter;
+
+    static HIGH_RATE: Format = Format { bitrate_bps: 256_000, voice: false, ..FORMATS[0] };
+    let mut recording = recording(0);
+    recording.tape = recording.root.join("coded");
+    let mut writer = CodedWriter::create(&recording.tape, &TAPE_KEY, &HIGH_RATE).unwrap();
+    let mut sample = 1u32;
+    for n in 0..1_600 {
+        let pcm = (0..BLOCK)
+            .map(|_| {
+                sample = sample.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (sample >> 16) as i16
+            })
+            .collect();
+        writer.append(&Block { wide: None, t_ms: n * 100, pcm }).unwrap();
+    }
+    writer.sync().unwrap();
+    drop(writer);
+
+    let server = MockServer::start().await;
+    city_reply(&server, "upload", 200, json!({"job":"partial"})).await;
+    city_reply(&server, "upload", 503, json!({"err":"server"})).await;
+    assert_eq!(city_attempt(&server, &recording, SEGMENT_MAX_MS).await, End::Retry("server"));
+    city_reply(&server, "upload", 200, json!({"job":"accepted","reused":true})).await;
+    city_reply(&server, "job", 200, json!({"done":true,"tokens":[]})).await;
+    assert_eq!(city_attempt(&server, &recording, SEGMENT_MAX_MS).await, End::Done);
+    let sent = city_requests(&server).await;
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0].1["done"], zu::Value::Bool(false));
+    assert!(!sent[0].1.contains_key("model"));
+    assert_eq!(sent[1].1["job"], zu::Value::Str("partial".into()));
+    assert_eq!(sent[1].1["done"], zu::Value::Bool(true));
+    assert!(sent[1].1.contains_key("model"));
+    assert_eq!(sent[2].1["done"], zu::Value::Bool(false));
+    assert_eq!(sent[3].0, "job");
+    assert_eq!(sent[3].1["job"], zu::Value::Str("accepted".into()));
+    assert!(sent.iter().all(|(_, args)| args["key"] == sent[0].1["key"]));
+}
+
+#[tokio::test]
+async fn city_uncertain_upload_does_not_switch_provider_or_replace_the_segment_plan() {
+    let recording = recording(2);
+    let server = MockServer::start().await;
+    city_reply(&server, "upload", 503, json!({"err":"server"})).await;
+    assert_eq!(city_attempt(&server, &recording, 2_000).await, End::Retry("server"));
+    let first = Journal::load(&recording.tape).unwrap();
+    let result = write(
+        &test_tree(),
+        &recording.shelf,
+        (&recording.tape, &TAPE_KEY),
+        &plan(&server.uri(), "", &[]),
+        &Keyring::both(),
+        || NOW + 1,
+        |_, _, _| {},
+    )
+    .await;
+    assert_eq!(result, End::Fatal("city.transcription.failed"));
+    assert_eq!(
+        city_attempt(&server, &recording, 1_000).await,
+        End::Fatal("city.transcription.failed")
+    );
+    assert_eq!(
+        city_attempt(&server, &recording, 2_000).await,
+        End::Fatal("city.transcription.failed")
+    );
+    assert_eq!(Journal::load(&recording.tape).unwrap(), first);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn city_uncertain_upload_stays_with_the_original_host_and_account_until_explicit_retry() {
+    let recording = recording(2);
+    let original = MockServer::start().await;
+    let other = MockServer::start().await;
+    let alternate = Me {
+        did: "did:zu:abcdefghijklmnopqrstuvwx".into(),
+        key: Arc::new(SecretKey::from_seed(&[6; 32])),
+    };
+    for server in [&original, &other, &original] {
+        city_reply(server, "upload", 503, json!({"err":"server"})).await;
+    }
+    assert_eq!(city_attempt(&original, &recording, 2_000).await, End::Retry("server"));
+    let saved = std::fs::read_to_string(recording.tape.join(Journal::FILE)).unwrap();
+    assert!(!saved.contains(ME) && !saved.contains(&original.uri()));
+
+    let changed_host = city_attempt(&other, &recording, 2_000).await;
+    let changed_account =
+        city_attempt_as(original.uri(), alternate.clone(), &recording, 2_000).await;
+    let first = city_requests(&original).await;
+    let second = city_requests(&other).await;
+    let replays = first
+        .iter()
+        .skip(1)
+        .chain(&second)
+        .filter(|(_, args)| args.contains_key("chunk") && args["key"] == first[0].1["key"])
+        .count();
+    assert_eq!((first.len(), second.len(), replays), (1, 0, 0));
+    assert_eq!(changed_host, End::Fatal("city.transcription.failed"));
+    assert_eq!(changed_account, End::Fatal("city.transcription.failed"));
+    assert_eq!(std::fs::read_to_string(recording.tape.join(Journal::FILE)).unwrap(), saved);
+
+    let me = Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) };
+    let same = city_attempt_as(format!("{}/", original.uri()), me, &recording, 2_000).await;
+    assert_eq!(same, End::Retry("server"));
+    assert!(city_requests(&original).await[1].1["key"] == first[0].1["key"]);
+
+    assert_eq!(
+        city_attempt(&other, &recording, 2_000).await,
+        End::Fatal("city.transcription.failed")
+    );
+    record_failure(&recording.tape, "city.transcription.failed", NOW).unwrap();
+    clear_failure(&recording.tape).unwrap();
+    other.reset().await;
+    city_reply(&other, "upload", 200, json!({"job":"new"})).await;
+    city_reply(&other, "job", 200, json!({"done":true,"tokens":[]})).await;
+    assert_eq!(city_attempt_as(other.uri(), alternate, &recording, 2_000).await, End::Done);
+    assert!(city_requests(&other).await[0].1["key"] != first[0].1["key"]);
+}
+
+#[tokio::test]
+async fn city_failed_job_waits_for_explicit_retry_of_the_unfinished_segment() {
+    let recording = recording(2);
+    let server = MockServer::start().await;
+    city_reply(&server, "upload", 200, json!({"job":"ok"})).await;
+    city_reply(&server, "job", 200, json!({"done":true,"tokens":[]})).await;
+    city_reply(&server, "upload", 200, json!({"job":"lost"})).await;
+    city_reply(&server, "job", 200, json!({"done":true,"failed":"expired"})).await;
+    assert_eq!(
+        city_attempt(&server, &recording, 1_000).await,
+        End::Fatal("city.transcription.failed")
+    );
+    record_failure(&recording.tape, "city.transcription.failed", NOW).unwrap();
+    let stopped = Journal::load(&recording.tape).unwrap();
+    assert!(stopped.segments[0].done);
+    assert_eq!(stopped.segments[1].city_job.as_deref(), Some("lost"));
+    assert_eq!(read(&recording).about.take, 0);
+    clear_failure(&recording.tape).unwrap();
+    city_reply(&server, "upload", 200, json!({"job":"new"})).await;
+    city_reply(&server, "job", 200, json!({"done":true,"tokens":[]})).await;
+    assert_eq!(city_attempt(&server, &recording, 1_000).await, End::Done);
+    let sent = city_requests(&server).await;
+    assert_eq!(sent.len(), 6);
+    assert!(sent[2].1["key"] != sent[4].1["key"]);
+    assert_eq!(sent[5].1["job"], zu::Value::Str("new".into()));
+}
+
+#[tokio::test]
+async fn city_poll_timeout_pauses_instead_of_starting_another_job() {
+    let recording = recording(2);
+    let server = MockServer::start().await;
+    city_reply(&server, "upload", 200, json!({"job":"slow"})).await;
+    city_reply(&server, "job", 200, json!({"done":false})).await;
+    assert_eq!(
+        city_attempt(&server, &recording, 2_000).await,
+        End::Fatal("city.transcription.timeout")
+    );
+    record_failure(&recording.tape, "city.transcription.timeout", NOW).unwrap();
+    clear_failure(&recording.tape).unwrap();
+    city_reply(&server, "job", 200, json!({"done":true,"tokens":[]})).await;
+    assert_eq!(city_attempt(&server, &recording, 2_000).await, End::Done);
+    let sent = city_requests(&server).await;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2].1["job"], zu::Value::Str("slow".into()));
+    assert!(sent[0].1["key"] == sent[2].1["key"]);
+}
+
 #[tokio::test]
 async fn a_written_take_replaces_the_draft_only_once_nothing_is_left_at_the_service() {
     let (log, recording) = (Log::default(), recording(2));
@@ -914,6 +1211,8 @@ async fn a_remote_file_left_by_an_interrupted_write_is_deleted_by_the_next_sweep
                 t0: 0,
                 t1: 2_000,
                 city_job: None,
+                city_nonce: None,
+                city_scope: None,
                 soniox_file: Some("file-1".into()),
                 soniox_job: None,
                 model: None,

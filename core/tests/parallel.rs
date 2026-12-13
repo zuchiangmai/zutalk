@@ -807,6 +807,42 @@ async fn remove_cancels_in_flight_import_refine_and_filing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_recording_during_city_upload_clears_its_retry_nonce() {
+    let _store = STORE.lock().await;
+    store(true);
+    let (server, uploads) = mount_pol_host(1, 15_000).await;
+    let dir = tempfile::tempdir().unwrap();
+    let id = format!("{NOW:011x}0000ab01");
+    seed_finished_recording(dir.path(), &id, "Remove during upload", 1_000);
+    let tape = dir.path().join("tape").join(&id);
+    let mut app = App::with(config_on(dir.path(), &server.uri()));
+    app.until(|s| s.quota.as_ref().and_then(|q| q.max_async_per_user) == Some(1)).await;
+    app.send(Command::Refine { id: id.clone() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while uploads.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = zutalk_core::ai::write::Journal::load(&tape).unwrap();
+    assert!(pending.segments[0].city_nonce.is_some());
+    assert!(pending.segments[0].city_job.is_none());
+    app.send(Command::Remove { id: id.clone() });
+    app.wait_library(|rows| rows.iter().all(|r| r.id != id)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tape.join(zutalk_core::ai::write::Journal::FILE).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.iter().filter(|r| r.url.path().ends_with("/upload")).count(), 1);
+    assert!(!received.iter().any(|r| r.url.path().ends_with("/job")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn granted_quota_scales_refine_concurrency_and_releases_slot_on_retry() {
     let _store = STORE.lock().await;
     store(true);

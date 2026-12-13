@@ -262,6 +262,8 @@
   "code.city.unknown": "No city answers at this address",
   "code.city.unreachable": "The city's server could not be reached",
   "code.city.busy": "The city's server is busy",
+  "code.city.transcription.failed": "No transcript is available. Trying again starts a new job and may use more credit.",
+  "code.city.transcription.timeout": "The transcript is taking longer than expected. Try again to check the same job.",
   "code.city.event.gone": "This event is no longer in the city's calendar",
   "code.city.bad": "The city could not check what was sent",
   "code.city.big": "Too large for the city",

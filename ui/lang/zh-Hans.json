@@ -262,6 +262,8 @@
   "code.city.unknown": "这个地址没有城",
   "code.city.unreachable": "连不上城的服务器",
   "code.city.busy": "城的服务器正忙",
+  "code.city.transcription.failed": "这次没能取回转写结果。重试会重新提交，可能再次扣除额度。",
+  "code.city.transcription.timeout": "转写等待超时。点重试可继续查询原任务。",
   "code.city.event.gone": "这场活动已不在城的日历里",
   "code.city.bad": "城核对不了交过去的东西",
   "code.city.big": "太大，城收不下",

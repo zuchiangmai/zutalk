@@ -270,6 +270,18 @@ fn draw(secret: &[u8], id: &str) -> Result<[u8; 32], End> {
     Ok(key)
 }
 
+/// Rebuilds the same city retry key from a tape and its public, per-segment nonce.
+pub(crate) fn transcription_key(tape: &[u8; 32], nonce: &str) -> Result<Secret, End> {
+    use std::fmt::Write as _;
+
+    let bytes = Zeroizing::new(draw(tape, &format!("zutalk/transcription/{nonce}"))?);
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes.iter() {
+        write!(&mut hex, "{byte:02x}").map_err(|_| End::Fatal("keys.derive"))?;
+    }
+    Ok(Secret(hex))
+}
+
 /// A person signed in on this device. Their key signs records and requests alike.
 #[derive(Clone)]
 pub struct Me {
@@ -825,6 +837,13 @@ enum ZuSvcErr {
 }
 
 impl Ours {
+    /// Binds one retry nonce to the signed request's origin and DID without storing either.
+    pub(crate) fn transcription_scope(&self, tape: &[u8; 32], nonce: &str) -> Result<String, End> {
+        let origin = self.server.trim_end_matches('/');
+        let scope = format!("zutalk/transcription-scope/{nonce}\0{origin}\0{}", self.me.did);
+        Ok(BASE64_STANDARD.encode(draw(tape, &scope)?))
+    }
+
     /// Creates an authenticated server client with a per-instance monotonic timestamp clock.
     pub fn new(server: String, me: Me, http: Client) -> Self {
         Self {

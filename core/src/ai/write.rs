@@ -8,7 +8,7 @@ use crate::capture::codec::{
     Codec, Format, OPUS_PACKETS_PER_BLOCK, OggOpus, OggOpusPcmEncoder, opus_packets,
 };
 use crate::capture::tape::{self, Pass};
-use crate::id::keys::{From, Keys, Lease, Ours, Service};
+use crate::id::keys::{self, From, Keys, Lease, Ours, Secret, Service};
 use crate::knowledge::topic::{
     CONTEXT_MAX_GENERAL_ITEMS, CONTEXT_MAX_TERMS, CONTEXT_MAX_TEXT_CHARS,
     CONTEXT_MAX_TRANSLATION_TERMS, CONTEXT_PROMPT_BACKGROUND_CHARS,
@@ -145,6 +145,7 @@ const OFFLINE: End = End::Retry("offline");
 const BAD_REPLY: End = End::Retry("bad-reply");
 const OFF_FORM: End = End::Retry("off-form"); // a translator answered, not in the schema's form
 const DISK: End = End::Retry("disk");
+const CITY_JOB_FAILED: &str = "city.transcription.failed";
 
 /// Progressive Soniox async poll interval (`1.5 s` -> `3 s` -> `5 s`), clamped to `remaining_ms`.
 pub fn poll_wait_ms(poll: u32, remaining_ms: u64) -> u64 {
@@ -232,10 +233,23 @@ pub struct SegmentState {
     pub t0: u32,
     pub t1: u32,
     pub city_job: Option<String>,
+    /// Created before the first upload and retained across restarts. Older jobs have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city_scope: Option<String>,
     pub soniox_file: Option<String>,
     pub soniox_job: Option<String>,
     pub model: Option<String>,
     pub done: bool,
+}
+
+impl SegmentState {
+    fn clear_city(&mut self) {
+        self.city_job = None;
+        self.city_nonce = None;
+        self.city_scope = None;
+    }
 }
 
 /// What attempts left at the transcription service, where nothing may stay, and the take the
@@ -273,7 +287,7 @@ pub fn record_failure(dir: &Path, code: &str, at: i64) -> Result<(), End> {
     if !dir.is_dir() {
         return Ok(());
     }
-    let mut journal = Journal::load(dir).unwrap_or_default();
+    let mut journal = Journal::load(dir)?;
     journal.failed = Some(RefineFailure { code: code.to_owned(), at });
     journal.save(dir)
 }
@@ -286,8 +300,13 @@ pub fn clear_failure(dir: &Path) -> Result<(), End> {
     let Ok(mut journal) = Journal::load(dir) else {
         return Ok(());
     };
-    if journal.failed.take().is_none() {
+    let Some(failure) = journal.failed.take() else {
         return Ok(());
+    };
+    if failure.code == CITY_JOB_FAILED
+        && let Some(segment) = journal.segments.iter_mut().find(|segment| !segment.done)
+    {
+        segment.clear_city();
     }
     if journal.name.is_none()
         && journal.owed.is_empty()
@@ -1461,22 +1480,28 @@ fn parse_city_tokens(list: &[zu::Value]) -> Vec<Token> {
         .collect()
 }
 
+struct CityUpload {
+    job: String,
+    reused: bool,
+}
+
 async fn send_city_chunk(
     ours: &Ours,
     backend: &AtomicU8,
+    retry_key: &Secret,
     job_id: Option<&str>,
     chunk: Vec<u8>,
-    done: bool,
-    plan: Option<&Plan>,
-) -> Result<Option<String>, End> {
+    final_plan: Option<&Plan>,
+) -> Result<Option<CityUpload>, End> {
     let mut args = BTreeMap::new();
     if let Some(id) = job_id {
         args.insert("job".into(), zu::Value::Str(id.to_owned()));
     }
+    args.insert("key".into(), zu::Value::Str(retry_key.expose().to_owned()));
     args.insert("chunk".into(), zu::Value::Bytes(chunk));
-    args.insert("done".into(), zu::Value::Bool(done));
-    if let Some(p) = plan {
-        build_city_upload_context(p, &mut args);
+    args.insert("done".into(), zu::Value::Bool(final_plan.is_some()));
+    if let Some(plan) = final_plan {
+        build_city_upload_context(plan, &mut args);
     }
     let Some(reply) = ours.call_zu_svc("upload", zu::Value::Map(args), backend).await? else {
         return Ok(None);
@@ -1484,8 +1509,13 @@ async fn send_city_chunk(
     let zu::Value::Map(map) = reply else {
         return Err(BAD_REPLY);
     };
-    let id = drisl_str(&map, "job").ok_or(BAD_REPLY)?.to_owned();
-    Ok(Some(id))
+    let job = drisl_str(&map, "job").filter(|s| !s.is_empty()).ok_or(BAD_REPLY)?.to_owned();
+    let reused = match map.get("reused") {
+        None => false,
+        Some(zu::Value::Bool(value)) => *value,
+        _ => return Err(BAD_REPLY),
+    };
+    Ok(Some(CityUpload { job, reused }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1502,95 +1532,103 @@ async fn transcribe_via_city_segment(
     max_poll_ms: u64,
     progress: &mut impl FnMut(&'static str, usize, usize),
 ) -> Result<Option<(String, Vec<Token>)>, End> {
-    for reupload_pass in 0..2u8 {
-        let had_existing_job = journal.segments[seg_idx].city_job.is_some();
-        let final_id = match journal.segments[seg_idx].city_job.clone() {
-            Some(id) => id,
+    let segment = &journal.segments[seg_idx];
+    if let Some(nonce) = segment.city_nonce.as_deref()
+        && segment.city_scope.as_ref() != Some(&ours.transcription_scope(key, nonce)?)
+    {
+        return Err(End::Fatal(CITY_JOB_FAILED));
+    }
+    let (final_id, retry_key) = if let Some(id) = &segment.city_job {
+        let retry_key = segment
+            .city_nonce
+            .as_deref()
+            .map(|nonce| keys::transcription_key(key, nonce))
+            .transpose()?;
+        (id.clone(), retry_key)
+    } else {
+        let first_attempt = segment.city_nonce.is_none();
+        let retry_key = match segment.city_nonce.as_deref() {
+            Some(nonce) => keys::transcription_key(key, nonce)?,
             None => {
-                progress("uploading", seg_idx, total_segments);
-                let mut rx = ogg_segment_chunks(tree, dir, key, &journal.segments[seg_idx]);
-                let mut upload_id: Option<String> = None;
-                let mut buf: Vec<u8> = Vec::new();
-                while let Some(piece) = rx.recv().await {
-                    let bytes = piece.map_err(|_| DISK)?;
-                    if !buf.is_empty() && buf.len() + bytes.len() > CITY_UPLOAD_CHUNK_BYTES {
-                        let chunk = std::mem::take(&mut buf);
-                        let Some(id) = send_city_chunk(
-                            ours,
-                            backend,
-                            upload_id.as_deref(),
-                            chunk,
-                            false,
-                            None,
-                        )
-                        .await?
-                        else {
-                            return Ok(None);
-                        };
-                        upload_id = Some(id);
-                        if live_active.is_some_and(|a| a.load(Ordering::Relaxed)) {
-                            tokio::time::sleep(Duration::from_millis(LIVE_YIELD_UPLOAD_MS)).await;
-                        }
-                    }
-                    buf.extend_from_slice(&bytes);
-                }
-                let Some(final_id) =
-                    send_city_chunk(ours, backend, upload_id.as_deref(), buf, true, Some(plan))
-                        .await?
-                else {
-                    return Ok(None);
-                };
-                journal.segments[seg_idx].city_job = Some(final_id.clone());
+                let nonce = keys::fresh()?;
+                let retry_key = keys::transcription_key(key, &nonce)?;
+                journal.segments[seg_idx].city_scope = Some(ours.transcription_scope(key, &nonce)?);
+                journal.segments[seg_idx].city_nonce = Some(nonce);
                 journal.save(dir)?;
-                final_id
+                retry_key
             }
         };
+        progress("uploading", seg_idx, total_segments);
+        let mut rx = ogg_segment_chunks(tree, dir, key, &journal.segments[seg_idx]);
+        let mut upload_id: Option<String> = None;
+        let mut chunk = rx.recv().await.ok_or(DISK)?.map_err(|_| DISK)?;
+        let id = loop {
+            let next = rx.recv().await.transpose().map_err(|_| DISK)?;
+            let Some(reply) = send_city_chunk(
+                ours,
+                backend,
+                &retry_key,
+                upload_id.as_deref(),
+                chunk,
+                next.is_none().then_some(plan),
+            )
+            .await?
+            else {
+                if !first_attempt || upload_id.is_some() {
+                    return Err(End::Fatal(CITY_JOB_FAILED));
+                }
+                journal.segments[seg_idx].clear_city();
+                journal.save(dir)?;
+                return Ok(None);
+            };
+            let Some(piece) = next.filter(|_| !reply.reused) else {
+                break reply.job;
+            };
+            chunk = piece;
+            upload_id = Some(reply.job);
+            if live_active.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                tokio::time::sleep(Duration::from_millis(LIVE_YIELD_UPLOAD_MS)).await;
+            }
+        };
+        journal.segments[seg_idx].city_job = Some(id.clone());
+        journal.save(dir)?;
+        (id, Some(retry_key))
+    };
 
-        progress("transcribing", seg_idx, total_segments);
-        let poll_started = tokio::time::Instant::now();
-        let mut poll = 0u32;
-        loop {
-            let poll_args = BTreeMap::from([("job".into(), zu::Value::Str(final_id.clone()))]);
-            match ours.call_zu_svc_or_gone("job", zu::Value::Map(poll_args), backend).await? {
-                None => return Ok(None),
-                Some(None) => {
-                    journal.segments[seg_idx].city_job = None;
-                    journal.save(dir)?;
-                    if had_existing_job && reupload_pass == 0 {
-                        break;
-                    }
-                    return Err(End::Retry("transcription-failed"));
-                }
-                Some(Some(reply)) => {
-                    let zu::Value::Map(map) = reply else {
-                        return Err(BAD_REPLY);
-                    };
-                    if matches!(map.get("done"), Some(zu::Value::Bool(true))) {
-                        if let Some(failed) = drisl_str(&map, "failed")
-                            && !failed.is_empty()
-                        {
-                            journal.segments[seg_idx].city_job = None;
-                            journal.save(dir)?;
-                            return Err(End::Retry("transcription-failed"));
-                        }
-                        let model = drisl_str(&map, "model").unwrap_or(&plan.model).to_owned();
-                        let Some(zu::Value::List(raw_tokens)) = map.get("tokens") else {
-                            return Err(BAD_REPLY);
-                        };
-                        return Ok(Some((model, parse_city_tokens(raw_tokens))));
-                    }
-                }
-            }
-            let elapsed_ms = poll_started.elapsed().as_millis() as u64;
-            if elapsed_ms >= max_poll_ms {
-                return Err(End::Retry("transcription-timeout"));
-            }
-            let wait_ms = poll_wait_ms(poll, max_poll_ms.saturating_sub(elapsed_ms));
-            poll = poll.saturating_add(1);
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    progress("transcribing", seg_idx, total_segments);
+    let poll_started = tokio::time::Instant::now();
+    let mut poll = 0u32;
+    loop {
+        let mut args = BTreeMap::from([("job".into(), zu::Value::Str(final_id.clone()))]);
+        if let Some(secret) = &retry_key {
+            args.insert("key".into(), zu::Value::Str(secret.expose().to_owned()));
         }
+        let Some(Some(reply)) =
+            ours.call_zu_svc_or_gone("job", zu::Value::Map(args), backend).await?
+        else {
+            return Err(End::Fatal(CITY_JOB_FAILED));
+        };
+        let zu::Value::Map(map) = reply else {
+            return Err(BAD_REPLY);
+        };
+        if matches!(map.get("done"), Some(zu::Value::Bool(true))) {
+            if drisl_str(&map, "failed").is_some_and(|failure| !failure.is_empty()) {
+                return Err(End::Fatal(CITY_JOB_FAILED));
+            }
+            let model = drisl_str(&map, "model").unwrap_or(&plan.model).to_owned();
+            let Some(zu::Value::List(raw_tokens)) = map.get("tokens") else {
+                return Err(BAD_REPLY);
+            };
+            return Ok(Some((model, parse_city_tokens(raw_tokens))));
+        }
+        let elapsed_ms = poll_started.elapsed().as_millis() as u64;
+        if elapsed_ms >= max_poll_ms {
+            return Err(End::Fatal("city.transcription.timeout"));
+        }
+        let wait_ms = poll_wait_ms(poll, max_poll_ms.saturating_sub(elapsed_ms));
+        poll = poll.saturating_add(1);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
-    Err(End::Retry("transcription-failed"))
 }
 
 fn shift_segment_tokens(tokens: &mut [Token], seg: &SegmentState, total_segments: usize) {
@@ -1808,7 +1846,13 @@ where
                         .iter()
                         .any(|into| plan.spoken.iter().any(|spoken| spoken != into)));
             let city_soniox = keys.city_svc(Service::Soniox);
+            let pending_city = journal.segments.iter().any(|segment| {
+                !segment.done && (segment.city_job.is_some() || segment.city_nonce.is_some())
+            });
             if city_soniox.is_none() {
+                if pending_city {
+                    return Err(End::Fatal(CITY_JOB_FAILED));
+                }
                 soniox = Some(Port::open(http, keys, Service::Soniox, &plan.soniox).await?);
             }
             let mut translator =
@@ -1850,6 +1894,9 @@ where
                         .zip(&planned)
                         .all(|(s, p)| s.index == p.index && s.t0 == p.t0 && s.t1 == p.t1);
                 if !plan_matches {
+                    if pending_city {
+                        return Err(End::Fatal(CITY_JOB_FAILED));
+                    }
                     if let Some(ref port) = soniox {
                         port.clear(dir, &mut journal).await?;
                     }

@@ -262,6 +262,8 @@
   "code.city.unknown": "このアドレスに都市がありません",
   "code.city.unreachable": "都市のサーバーにつながりません",
   "code.city.busy": "都市のサーバーが混み合っています",
+  "code.city.transcription.failed": "文字起こしの結果を取得できませんでした。再試行すると新しい処理が始まり、追加のクレジットを消費する場合があります。",
+  "code.city.transcription.timeout": "文字起こしに時間がかかっています。再試行すると同じ処理の状況を確認できます。",
   "code.city.event.gone": "このイベントは都市のカレンダーにもうありません",
   "code.city.bad": "都市が送った内容を確認できませんでした",
   "code.city.big": "大きすぎて都市が受け取れません",

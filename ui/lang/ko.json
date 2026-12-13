@@ -262,6 +262,8 @@
   "code.city.unknown": "이 주소에는 도시가 없어요",
   "code.city.unreachable": "도시 서버에 연결할 수 없어요",
   "code.city.busy": "도시 서버가 바빠요",
+  "code.city.transcription.failed": "전사 결과를 가져오지 못했습니다. 다시 시도하면 새 작업이 시작되며 크레딧이 추가로 차감될 수 있습니다.",
+  "code.city.transcription.timeout": "전사에 예상보다 오래 걸리고 있습니다. 다시 시도하면 기존 작업의 상태를 확인합니다.",
   "code.city.event.gone": "이 행사는 더 이상 도시 일정에 없어요",
   "code.city.bad": "도시가 보낸 내용을 확인하지 못했어요",
   "code.city.big": "너무 커서 도시가 받을 수 없어요",

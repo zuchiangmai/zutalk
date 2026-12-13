@@ -262,6 +262,8 @@
   "code.city.unknown": "Ninguna ciudad responde en esta dirección",
   "code.city.unreachable": "No se pudo contactar con el servidor de la ciudad",
   "code.city.busy": "El servidor de la ciudad está ocupado",
+  "code.city.transcription.failed": "No se pudo obtener la transcripción. Al reintentar se iniciará una nueva tarea que podría consumir más saldo.",
+  "code.city.transcription.timeout": "La transcripción tarda más de lo esperado. Vuelve a intentarlo para consultar la misma tarea.",
   "code.city.event.gone": "Este evento ya no está en el calendario de la ciudad",
   "code.city.bad": "La ciudad no pudo verificar lo enviado",
   "code.city.big": "Demasiado grande para la ciudad",
