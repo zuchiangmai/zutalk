@@ -162,6 +162,7 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `write.skipped` | info | 有音频的草稿因无钥匙可取（`keys.none`）未送去整场转写，留在现场稿等待时发出 | `n` `why`（`keys.none`） |
 | `refine.state` | info；到 `Failed` 时 warn | 整场精修状态机 `RefineStatus` 切换时发出（`Draft` / `Refining` / `Refined` / `Failed`） | `rec` `from` `to` `why` `take` |
 | `migrate.helper.done` | info；失败时 warn | 一跳升级遇 0.8.5/0.8.6 未交接旧库时，后台调用随包内置 `zutalk-handover-08` 写出 `handover/` 结束时发出（绝不含路径或录音信息） | `code`（`ok` / `migrate.missing`） `exit`（仅失败时，子进程退出码） |
+| `migrate.repoint` | info；读写旧库失败时 warn | 0.8 旧库里仍记在改名前文件夹（Zulangue）下的音频块，被改指到 `ZuTalk/audio/` 下真实所在位置时发出；改指后会让 `zutalk-handover-08` 重新交接一次，补上曾因「音频不在数据文件夹」被跳过的录音（绝不含路径或录音信息） | `code`（`ok` / `migrate.db`） `rows`（改指的音频块数，仅 `ok`） |
 | `migrate.done` | info；有跳过项或失败时 warn | 0.8 资料库后台搬运任务（`job.move`）结束时发出（绝不含录音标题、id、路径或 DID） | `moved`（本次新搬入条数） `already`（书架已存在含墓碑条数） `skipped`（失败跳过条数） `code`（`ok` 或失败码） `ms` |
 | `diagnose.wrote` | info | `desk` 原子写完一份自检包并清理超额旧包后发出 | `files`（包内文件总数） `bytes`（ZIP 文件字节数） |
 

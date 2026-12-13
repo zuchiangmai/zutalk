@@ -191,6 +191,7 @@
   "code.migrate.handover": "Was ZuTalk 0.8 übergeben hat, ist nicht lesbar",
   "code.migrate.key": "Ihr Audioschlüssel aus ZuTalk 0.8 fehlt",
   "code.migrate.audio": "Ihr Audio aus ZuTalk 0.8 lässt sich nicht öffnen",
+  "code.migrate.db": "Die Bibliothek von ZuTalk 0.8 ließ sich nicht aktualisieren",
   "code.captions.off": "Ohne Live-Text",
   "code.captions.no_key": "Live-Untertitel nicht verfügbar",
   "code.captions.columns": "Höchstens vier Untertitelsprachen zugleich",

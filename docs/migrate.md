@@ -105,6 +105,7 @@ handover/
 - **直接从 0.8.5 / 0.8.6 一跳升级（或手动下载 0.9.0 DMG 覆盖）的用户**：0.9.0 macOS 安装包内附带从 `release/0.8` 独立编译的无界面通用二进制 `Contents/Helpers/zutalk-handover-08`（由 `scripts/build/build-handover-08.sh` 生成，不给 `zutalk-core` 引入任何 Loro 依赖）。0.9.0 启动迁移时若发现 `zutalk.db` 存在但 `handover/index.json` 缺失，会自动静默执行一次该 helper 就地生成 `handover/`，再继续正常搬运。
 - **appcast 走默认主频道**：发 `v0.9.0` 时 `appcast.xml` 不再加 `<sparkle:channel>zu</sparkle:channel>`，直接用钥匙圈 `Zulangue` Ed25519 私钥将 `ZuTalk_0.9.0_universal.dmg`（构建号 `69` > 0.8.5 的 `65`、0.8.6 的 `66`、0.8.7 的 `67`、0.8.8 的 `68`）签进默认主频道。0.8.5 / 0.8.6 / 0.8.7 / 0.8.8 均可一跳直升 0.9.0。
 - 只读不改：无论是 0.8.7 还是 `zutalk-handover-08`，都绝不修改或删除旧的音频、钥匙和 Loro 文档内容，只在 `<old>/handover/` 写出交接文件。
+- **改名前录的音频（0.9.31 起）**：`Zulangue` 时期录的录音，`zutalk.db` 的 `audio_retention_chunks.local_path` 仍记着改名前的绝对路径，文件夹改名时没跟着改。0.8 交接按 `strip_prefix(data_dir)` 取相对路径，对不上就整条跳过（「audio outside the data folder」），文字也不交。新版启动时先把这些行改指到 `<old>/audio/<录音>/<块>` 下真实存在的文件（只改这一列、只改未删除且文件确实在的行，`migrate.repoint`），改了就让 helper 重新交接一次，被跳过的录音连同音频和文字补搬过来。重新交接时先把上次写好的 `handover/recordings/` 暂放到 `recordings.kept`，helper 没再写出的文件（比如音频已搬到新版、旧音频已清掉）原样放回，已搬过的照旧算「已搬」，不会被误报为没搬过来。这是旧库里唯一会被改的一处，音频、钥匙和文档内容仍不改不删。
 
 ## 5. 新版怎么收（`core/src/record/migrate.rs`）
 
@@ -113,7 +114,7 @@ handover/
 - 一条录音整条搬或者不搬：先把音频重新封进 `tape/<id>`（先清掉上次没搬完留下的），再写各次转写的行、说话人、笔记，最后写 `talk/recording`。中途断了，下次从头再来；写到最后一条记录之前，界面上看不到它。
 - 音频：按交接给的钥匙名从 `Secrets/content-keys.json` 取钥匙，逐条记录解开，按采样格式（一张表）取样、混成单声道，用和导入文件同一个重采样器换成 16 kHz，用采集时钟切成 100 ms 的块，用本机由 `tape` 秘密派生的钥匙重新封好。明文只在内存里。旧文件只读，不改不删。
 - 交接里的录音不会被自动送去写整场转写：`About.moved` 为真的草稿不算欠着的。0.8 里整场转写要本人点了才写；新版不替本人把旧录音的声音送出去。
-- 只搬给一个人：第一次搬的时候在数据目录写 `moved.json`（`{"to": "<DID>"}`），之后别的身份登录，什么也不搬。
+- 只搬给一个人：第一次搬的时候在数据目录写 `moved.json`（`{"to": "<DID>"}`），之后别的身份登录，什么也不搬。例外只有一个：`moved.json` 记的是本机 `did:key`，而 `adopted.json` 说这把 `did:key` 已由当前登录的人领回，那它仍是这个人的，之后交接出来的录音直接搬进本人书架（0.9.31 起）。
 - 进度在 `State.moving`（和 `State.writing` 同一个形状：哪一条、第几条、共几条）；没搬过来的在 `State.unmoved`：它在 0.8 的标题和原因代码。下次启动会再试。
 
 | 代码 | 意思 |
@@ -122,6 +123,7 @@ handover/
 | `migrate.handover` | 交接文件读不了、版本不对，或者内容放不进记录（比如说话人标签有不允许的字符） |
 | `migrate.key` | 钥匙文件里没有这条录音的钥匙 |
 | `migrate.audio` | 音频块不见了、被改过、被截断，或者采样格式、采样率不认识 |
+| `migrate.db` | 0.8 的数据库打不开或改不了，改名前录的音频没能改指（只记 `migrate.repoint` 事件，照旧用已有的交接） |
 | `tape`、`shelf` | 本机写不进去 |
 
 ## 6. 测试与夹具

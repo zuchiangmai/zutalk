@@ -191,6 +191,7 @@
   "code.migrate.handover": "ZuTalk 0.8 から引き継いだ内容を読めません",
   "code.migrate.key": "ZuTalk 0.8 の音声の鍵が見つかりません",
   "code.migrate.audio": "ZuTalk 0.8 の音声を開けません",
+  "code.migrate.db": "ZuTalk 0.8 のライブラリを更新できません",
   "code.captions.off": "文字起こしなし",
   "code.captions.no_key": "ライブ字幕を利用できません",
   "code.captions.columns": "字幕は一度に4言語までです",

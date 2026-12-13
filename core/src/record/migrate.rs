@@ -11,9 +11,11 @@ use crate::capture::audio::Resampler;
 use crate::capture::clock::{BLOCK, Clock, Gap, RATE};
 use crate::capture::tape;
 use crate::id::keys;
+use crate::record::adopt;
 use crate::record::shelf::{self, About, LINE, NOTE, RECORDING, SPEAKER, Said, Shelf, Words};
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -193,6 +195,17 @@ fn ensure_handover(old: &Path, helper: Option<&Path>) -> Result<(), &'static str
     if !db_path.exists() {
         return Ok(());
     }
+    let repointed = match repoint_audio(old) {
+        Ok(0) => false,
+        Ok(rows) => {
+            info!("migrate.repoint", code = "ok", rows = rows);
+            true
+        }
+        Err(code) => {
+            warn!("migrate.repoint", code = code);
+            false
+        }
+    };
     let index_path = old.join("handover").join("index.json");
     let has_index = index_path.is_file();
     let stale = if has_index {
@@ -206,12 +219,48 @@ fn ensure_handover(old: &Path, helper: Option<&Path>) -> Result<(), &'static str
     } else {
         false
     };
-    if has_index && !stale {
+    if has_index && !stale && !repointed {
         return Ok(());
     }
     let Some(bin) = helper.filter(|path| path.is_file()) else {
         return if has_index { Ok(()) } else { Err("migrate.missing") };
     };
+    let handover = old.join("handover");
+    keep_earlier(&handover);
+    let _ = fs::rename(handover.join("recordings"), handover.join(KEPT)); // dropped: nothing handed over before is nothing to set aside
+    let done = run_helper(old, bin, &index_path, has_index);
+    keep_earlier(&handover);
+    done
+}
+
+/// Where an earlier handover's recording files wait while the helper writes the handover again.
+const KEPT: &str = "recordings.kept";
+
+/// Puts back each recording file an earlier handover wrote that the helper did not write again:
+/// 0.8 drops a recording's file when it can no longer read it (say its audio, already moved
+/// here, was cleared away), and the file it wrote before still says what moved.
+fn keep_earlier(handover: &Path) {
+    let (kept, recordings) = (handover.join(KEPT), handover.join("recordings"));
+    let Ok(earlier) = fs::read_dir(&kept) else { return };
+    let _ = fs::create_dir_all(&recordings); // dropped: a rename below that fails leaves the file kept for the next run
+    for file in earlier.flatten() {
+        let to = recordings.join(file.file_name());
+        if to.exists() {
+            let _ = fs::remove_file(file.path()); // dropped: the helper wrote this one again; a leftover copy goes on the next run
+        } else {
+            let _ = fs::rename(file.path(), to); // dropped: a file that stays in `recordings.kept` is put back on the next run
+        }
+    }
+    let _ = fs::remove_dir(&kept); // dropped: not empty, it waits for the next run
+}
+
+/// Runs the bundled 0.8 helper on `old` and waits for it, at most `HANDOVER_HELPER_WAIT_MS`.
+fn run_helper(
+    old: &Path,
+    bin: &Path,
+    index_path: &Path,
+    has_index: bool,
+) -> Result<(), &'static str> {
     let mut child = match Command::new(bin)
         .arg(old)
         .stdin(Stdio::null())
@@ -285,7 +334,9 @@ pub fn run_report_with_helper(
     // It goes to one person: whoever signs in here later finds nothing to move.
     let owner = data.join("moved.json");
     match fs::read(&owner).map(|json| serde_json::from_slice::<Owner>(&json)) {
-        Ok(Ok(owner)) if owner.to != me => return Ok(MoveReport::default()),
+        Ok(Ok(owner)) if owner.to != me && !took_over(data, &owner.to, me) => {
+            return Ok(MoveReport::default());
+        }
         Ok(Ok(_)) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => write_owner(data, me)?,
         _ => return Err("shelf"),
@@ -320,6 +371,64 @@ pub fn run_report_with_helper(
         }
     }
     Ok(report)
+}
+
+/// Whether `me` took over, on signing in, the device-local identity the 0.8 library first went
+/// to: then it is still theirs, and what 0.8 hands over later moves to them.
+fn took_over(data: &Path, local: &str, me: &str) -> bool {
+    let marker = adopt::read_marker(data).ok().flatten(); // dropped: an unreadable marker is no takeover
+    marker.is_some_and(|marker| marker.local == local && marker.to == me)
+}
+
+/// Repoints each live 0.8 audio chunk that still names the folder's former place (the 0.8 app
+/// was called Zulangue, and its folder was renamed) at the same file under `old`, where it is
+/// now. Without this the 0.8 helper skips those recordings, text and all, as audio outside its
+/// folder. A chunk whose file is not under `old` is left as it was. Returns how many moved.
+fn repoint_audio(old: &Path) -> Result<u32, &'static str> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut db =
+        Connection::open_with_flags(old.join("zutalk.db"), flags).map_err(|_| "migrate.db")?;
+    let tx = db.transaction().map_err(|_| "migrate.db")?;
+    let chunks: Vec<(String, String, String)> = {
+        let sql =
+            "SELECT session_id, chunk_id, local_path FROM audio_retention_chunks WHERE deleted = 0";
+        let mut rows = tx.prepare(sql).map_err(|_| "migrate.db")?;
+        let rows = rows
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|_| "migrate.db")?;
+        rows.collect::<Result<_, _>>().map_err(|_| "migrate.db")?
+    };
+    let mut moved = 0;
+    for (session, chunk, path) in chunks {
+        let Some(here) = moved_here(old, &session, Path::new(&path)) else { continue };
+        let sql = "UPDATE audio_retention_chunks SET local_path = ?1 WHERE session_id = ?2 AND chunk_id = ?3";
+        tx.execute(sql, params![here, session, chunk]).map_err(|_| "migrate.db")?;
+        moved += 1;
+    }
+    tx.commit().map_err(|_| "migrate.db")?;
+    Ok(moved)
+}
+
+/// Where a chunk stored at `path`, outside `old`, is now: `old/audio/<session>/<file>`, when that
+/// file is there.
+fn moved_here(old: &Path, session: &str, path: &Path) -> Option<String> {
+    if path.starts_with(old) {
+        return None;
+    }
+    let mut back = path.components().rev();
+    let (
+        Some(Component::Normal(file)),
+        Some(Component::Normal(dir)),
+        Some(Component::Normal(audio)),
+    ) = (back.next(), back.next(), back.next())
+    else {
+        return None;
+    };
+    if audio != "audio" || dir != session {
+        return None;
+    }
+    let here = old.join("audio").join(dir).join(file);
+    here.is_file().then(|| here.to_str().map(str::to_owned)).flatten()
 }
 
 /// Moves into `shelf`, the shelf of `me`, each recording 0.8 handed over in `old` that is not

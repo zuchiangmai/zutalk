@@ -191,6 +191,7 @@
   "code.migrate.handover": "ZuTalk 0.8이 넘긴 내용을 읽을 수 없습니다",
   "code.migrate.key": "ZuTalk 0.8의 오디오 키가 없습니다",
   "code.migrate.audio": "ZuTalk 0.8의 오디오를 열 수 없습니다",
+  "code.migrate.db": "ZuTalk 0.8의 라이브러리를 업데이트할 수 없습니다",
   "code.captions.off": "실시간 텍스트 없음",
   "code.captions.no_key": "실시간 자막을 사용할 수 없습니다",
   "code.captions.columns": "자막 언어는 한 번에 네 개까지 고를 수 있어요",

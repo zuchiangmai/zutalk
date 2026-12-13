@@ -10,6 +10,7 @@ use std::sync::{Arc, Once};
 use zu::{Pack, SecretKey};
 use zutalk_core::capture::tape::{self, Pass};
 use zutalk_core::id::keys;
+use zutalk_core::record::adopt::{self, Adopted};
 use zutalk_core::record::migrate::{self, Handed, Progress};
 use zutalk_core::record::shelf::{About, LINE, RECORDING, Shelf};
 
@@ -417,4 +418,108 @@ fn run_report_counts_moved_already_and_skipped_accurately() {
     assert_eq!(third.already, 2);
     assert_eq!(third.skipped, vec![("Weekly sync".into(), "migrate.audio".into())]);
     assert!(s.about(&imported_id).unwrap().is_none());
+}
+
+/// Writes a 0.8 database holding only the audio chunk table, with these rows:
+/// `(session, chunk, local_path, deleted)`.
+fn old_db(old: &Path, rows: &[(&str, &str, String, i64)]) {
+    let db = rusqlite::Connection::open(old.join("zutalk.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE audio_retention_chunks (session_id TEXT NOT NULL, chunk_id TEXT NOT NULL,
+         start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, local_path TEXT NOT NULL,
+         encrypted INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+         retention_deadline_ms INTEGER NOT NULL, PRIMARY KEY(session_id, chunk_id))",
+    )
+    .unwrap();
+    for (session, chunk, path, deleted) in rows {
+        db.execute(
+            "INSERT INTO audio_retention_chunks VALUES (?1, ?2, 0, 0, ?3, 1, ?4, 0)",
+            rusqlite::params![session, chunk, path, deleted],
+        )
+        .unwrap();
+    }
+}
+
+fn old_path(old: &Path, session: &str, chunk: &str) -> String {
+    let db = rusqlite::Connection::open(old.join("zutalk.db")).unwrap();
+    let sql =
+        "SELECT local_path FROM audio_retention_chunks WHERE session_id = ?1 AND chunk_id = ?2";
+    db.query_row(sql, [session, chunk], |r| r.get(0)).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn audio_left_under_the_folders_former_name_is_found_and_handed_over_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (old, data) = fixture();
+    let gone = "0f0f0f0f-0000-4000-8000-000000000009";
+    let former =
+        |session: &str| format!("/Volumes/elsewhere/Zulangue/audio/{session}/chunk.00000.enc");
+    let inside = old.path().join(format!("audio/{LIVE}/chunk.00001.enc")).display().to_string();
+    old_db(
+        old.path(),
+        &[
+            (LIVE, "c0", former(LIVE), 0),
+            (LIVE, "c1", inside.clone(), 0),
+            (LIVE, "c2", former(LIVE), 1),
+            (LIVE, "c3", former(IMPORTED).replace(IMPORTED, "another-session"), 0),
+            (gone, "c0", former(gone), 0),
+        ],
+    );
+    let index = old.path().join("handover/index.json");
+    fs::write(&index, fs::read(&index).unwrap()).unwrap();
+
+    let ran = data.path().join("ran");
+    let helper = data.path().join("zutalk-handover-08");
+    let script = format!(
+        "#!/bin/sh\necho run >> \"{}\"\nmkdir -p \"$1/handover/recordings\"\ntouch \"$1/handover/index.json\"\n",
+        ran.display()
+    );
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let runs = || fs::read_to_string(&ran).unwrap_or_default().lines().count();
+    let move_once = || {
+        let s = shelf(data.path(), ME);
+        migrate::run_report_with_helper(
+            (old.path(), data.path()),
+            Some(&helper),
+            &s,
+            ME,
+            || NOW,
+            |_| {},
+        )
+    };
+
+    assert_eq!(move_once().unwrap().moved, 3, "files the helper did not write again are kept");
+    assert_eq!(runs(), 1, "a repointed chunk hands the library over again");
+    assert!(!old.path().join("handover/recordings.kept").exists());
+    let here = old.path().join(format!("audio/{LIVE}/chunk.00000.enc")).display().to_string();
+    assert_eq!(old_path(old.path(), LIVE, "c0"), here, "found where the file is now");
+    assert_eq!(old_path(old.path(), LIVE, "c1"), inside, "already inside: untouched");
+    assert_eq!(old_path(old.path(), LIVE, "c2"), former(LIVE), "a deleted chunk: untouched");
+    assert!(old_path(old.path(), LIVE, "c3").contains("another-session"), "not its own folder");
+    assert_eq!(old_path(old.path(), gone, "c0"), former(gone), "no file here: untouched");
+
+    assert_eq!(move_once().unwrap().already, 3);
+    assert_eq!(runs(), 1, "nothing left to repoint: not handed over again");
+}
+
+#[test]
+fn the_library_follows_its_device_identity_to_the_person_who_took_it_over() {
+    const LOCAL: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let (old, data) = fixture();
+    assert_eq!(run(old.path(), data.path(), LOCAL).0, Ok(vec![]));
+    assert_eq!(shelf(data.path(), LOCAL).list().unwrap().len(), 3);
+
+    assert_eq!(run(old.path(), data.path(), ME), (Ok(vec![]), vec![]), "not taken over yet");
+    let marker =
+        Adopted { local: LOCAL.into(), to: ME.into(), at: NOW, recordings: 3, terms: 0, topics: 0 };
+    adopt::write_marker(data.path(), &marker).unwrap();
+    let (moved, told) = run(old.path(), data.path(), ME);
+    assert_eq!((moved, told.len()), (Ok(vec![]), 3));
+    assert_eq!(shelf(data.path(), ME).list().unwrap().len(), 3);
+
+    let (moved, told) = run(old.path(), data.path(), SOMEONE);
+    assert_eq!((moved, told), (Ok(vec![]), vec![]), "anyone else still finds nothing");
 }

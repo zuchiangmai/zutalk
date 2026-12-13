@@ -191,6 +191,7 @@
   "code.migrate.handover": "What ZuTalk 0.8 handed over cannot be read",
   "code.migrate.key": "Its audio key from ZuTalk 0.8 is missing",
   "code.migrate.audio": "Its audio from ZuTalk 0.8 does not open",
+  "code.migrate.db": "ZuTalk 0.8's library could not be updated",
   "code.captions.off": "No live text",
   "code.captions.no_key": "Live captions unavailable",
   "code.captions.columns": "At most four caption languages at once",
