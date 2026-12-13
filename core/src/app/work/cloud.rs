@@ -322,7 +322,12 @@ pub(super) fn spawn_quota_net(
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok((left, quota_info)) => {
-                chain.set_quota(left, quota_info.clone());
+                let applied = if notify {
+                    chain.set_quota(left, quota_info.clone());
+                    true
+                } else {
+                    chain.set_opening_quota(left, &quota_info)
+                };
                 sync_refine_limit(&refine_bg, &chain);
                 let now_ms = now();
                 let soniox_left =
@@ -337,7 +342,12 @@ pub(super) fn spawn_quota_net(
                 );
                 info!("job.done", kind = "quota", job = seq, code = "ok", ms = ms);
                 jobs_done.add(1);
-                let _ = results.send(Msg::QuotaUpdated { left, quota: quota_info, notify }).await; // dropped: the hub has ended
+                let update = if applied {
+                    Msg::QuotaUpdated { left, quota: quota_info, notify }
+                } else {
+                    Msg::QuotaMerged
+                };
+                let _ = results.send(update).await; // dropped: the hub has ended
             }
             Err(end) => {
                 let c = code(end);

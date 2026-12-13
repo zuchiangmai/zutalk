@@ -123,6 +123,7 @@ pub(crate) enum Msg {
     SignInFailed { auth_gen: u64, code: &'static str },
     Signed(Result<SignedOut, &'static str>),
     QuotaUpdated { left: u64, quota: Quota, notify: bool },
+    QuotaMerged,
     QuotaFailed(&'static str),
     HandleResolved(Option<String>),
     LocalShelf(LocalShelf),
@@ -168,6 +169,7 @@ impl Msg {
             Msg::SignInFailed { .. } => "SignInFailed",
             Msg::Signed(_) => "Signed",
             Msg::QuotaUpdated { .. } => "QuotaUpdated",
+            Msg::QuotaMerged => "QuotaMerged",
             Msg::QuotaFailed(_) => "QuotaFailed",
             Msg::HandleResolved(_) => "HandleResolved",
             Msg::LocalShelf(_) => "LocalShelf",
@@ -639,6 +641,7 @@ impl Hub {
                     }
                 }
             }
+            Msg::QuotaMerged => self.mark_dirty(),
             Msg::QuotaFailed(c) => return Err(c),
             Msg::HandleResolved(handle) => {
                 if self.state.me.is_some() {

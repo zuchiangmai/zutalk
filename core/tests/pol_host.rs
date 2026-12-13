@@ -648,6 +648,20 @@ async fn pol_host_imported_audio_file_transcribes_and_translates_automatically()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pol_host_three_language_concurrent_lanes_single_flight_under_tight_daily_quota() {
+    three_language_recording(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_startup_quota_cannot_reopen_a_settled_live_reservation() {
+    three_language_recording(Some(720_000)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_zero_quota_cannot_erase_a_live_refund() {
+    three_language_recording(Some(0)).await;
+}
+
+async fn three_language_recording(delayed_balance: Option<i64>) {
     let _store = STORE.lock().await;
     store(true);
     let server = MockServer::start().await;
@@ -664,6 +678,11 @@ async fn pol_host_three_language_concurrent_lanes_single_flight_under_tight_dail
             .respond_with(move |req: &Request| {
                 verify_zu_auth(req, &origin);
                 let left = *free.lock().expect("lock");
+                if let Some(balance) = delayed_balance {
+                    let mut quota = quota_fields(balance);
+                    quota.insert("maxAsyncPerUser".into(), Value::Int(2));
+                    return drisl_reply(Value::Map(quota)).set_delay(Duration::from_secs(1));
+                }
                 drisl_reply(Value::Map(quota_fields(left))).set_delay(Duration::from_millis(150))
             })
             .mount(&server)
@@ -826,6 +845,10 @@ async fn pol_host_three_language_concurrent_lanes_single_flight_under_tight_dail
 
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
+    if delayed_balance.is_some() {
+        assert_eq!(app.seen.count("quota.updated"), 0);
+        app.until(|s| s.quota.as_ref().and_then(|q| q.max_async_per_user) == Some(2)).await;
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let live_snap = live_calls.lock().expect("lock").clone();
@@ -833,6 +856,10 @@ async fn pol_host_three_language_concurrent_lanes_single_flight_under_tight_dail
     let settled_snap = settled_calls.lock().expect("lock").clone();
     assert_eq!(settled_snap.len(), 1);
     assert_eq!(settled_snap[0].0, "sess-tri-1");
+    if delayed_balance.is_some() {
+        let settled_left = 720_000 - settled_snap[0].1 * 50;
+        assert_eq!(app.outlet.state.now().1.left, Some(settled_left as u64));
+    }
     ws_task.abort();
 }
 

@@ -1442,10 +1442,23 @@ impl Chain {
     }
 
     pub fn set_quota(&self, left: u64, quota: Quota) {
+        let mut stored = self.quota.lock().unwrap_or_else(PoisonError::into_inner);
         self.left.store(left, Relaxed);
-        if let Ok(mut guard) = self.quota.lock() {
-            *guard = Some(quota);
+        *stored = Some(quota);
+    }
+
+    /// The opening query may finish after live captions have already reserved or settled a newer balance.
+    pub(crate) fn set_opening_quota(&self, left: u64, quota: &Quota) -> bool {
+        let mut stored = self.quota.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_zu_svc()
+            && let Some(current) = stored.as_mut()
+        {
+            current.max_async_per_user = current.max_async_per_user.or(quota.max_async_per_user);
+            return false;
         }
+        self.left.store(left, Relaxed);
+        *stored = Some(quota.clone());
+        true
     }
 
     /// Carries the hours left on a 0.8 community invite into what is granted here. On a `pol`
