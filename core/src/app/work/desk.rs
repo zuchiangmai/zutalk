@@ -3,12 +3,13 @@
 
 use super::local::DeferredAdopt;
 use super::{
-    BootOut, DIAGNOSE_KEPT_DIRS, DIAGNOSE_LOG_FILES, DeskJob, Facts, Identity, ImportCancelMap,
-    ImportSealOutcome, OwnKeyOut, RecordingSealOutcome, Refreshed, SealTarget, SignedOut, Snapshot,
-    Survey, SyncKind, cancel_signing, code, fail, index_path, now, snapshot,
+    BootOut, DIAGNOSE_KEPT_DIRS, DeskJob, Facts, Identity, ImportCancelMap, ImportSealOutcome,
+    OwnKeyOut, RecordingSealOutcome, Refreshed, SealTarget, SignedOut, Snapshot, Survey, SyncKind,
+    cancel_signing, code, fail, index_path, now, snapshot,
 };
 use crate::ai::write::{self, CommitTake};
 use crate::app::core::Config;
+use crate::app::diagnostics::{self, DiagnosticFile, Diagnostics};
 use crate::app::proto::{Change, From, LocalShelf, NoteOp, SETUP_DEFAULTS_VERSION, Setup, Sound};
 use crate::capture::clock::wall_ms;
 use crate::capture::tape;
@@ -218,7 +219,7 @@ impl DeskJob for Job {
 pub(super) enum DeskOut {
     Silent,
     Copied,
-    Diagnosed,
+    Diagnosed(DiagnosticFile),
     RotationSaved,
     TopicsChanged,
     TopicRemembered,
@@ -1377,83 +1378,34 @@ fn run_diagnose(
     let stats = env.root.stats().tally();
     let tasks = env.root.running();
 
-    let _ = zutalk_log::flush(zutalk_log::LOG_FLUSH_WAIT_MS); // dropped: tests without an installed process log have no writer to flush
-
     let base = env.config.data.join("diagnose");
     fs::create_dir_all(&base).map_err(|_| "diagnose")?;
+    if !base.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Err("diagnose");
+    }
     let prev = env.last_diagnose_ms.load(Ordering::Relaxed);
     let stamp = wall_ms().max(prev.saturating_add(1));
     env.last_diagnose_ms.store(stamp, Ordering::Relaxed);
-
     let tmp = base.join(format!("{stamp}.tmp"));
-    let dest = base.join(format!("{stamp}"));
-    if tmp.exists() {
-        let _ = fs::remove_dir_all(&tmp); // dropped: stale temp dir from an interrupted diagnose
-    }
+    let dest = base.join(stamp.to_string());
+    let snapshots = [
+        ("about.json", serde_json::to_vec_pretty(&facts).map_err(|_| "diagnose")?),
+        ("water.json", serde_json::to_vec_pretty(&*water).map_err(|_| "diagnose")?),
+        ("stats.json", serde_json::to_vec_pretty(&stats).map_err(|_| "diagnose")?),
+        ("tasks.json", serde_json::to_vec_pretty(&tasks).map_err(|_| "diagnose")?),
+    ];
+    let metadata_files = snapshots.len() + 2;
     fs::create_dir(&tmp).map_err(|_| "diagnose")?;
-
-    let write_res: Result<(usize, u64), &'static str> = (|| {
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        let mut put = |name: &str, data: Vec<u8>| -> Result<(), &'static str> {
-            fs::write(tmp.join(name), &data).map_err(|_| "diagnose")?;
-            files += 1;
-            bytes += data.len() as u64;
-            Ok(())
-        };
-        put("about.json", serde_json::to_vec_pretty(&facts).map_err(|_| "diagnose")?)?;
-        put("water.json", serde_json::to_vec_pretty(&*water).map_err(|_| "diagnose")?)?;
-        put("stats.json", serde_json::to_vec_pretty(&stats).map_err(|_| "diagnose")?)?;
-        put("tasks.json", serde_json::to_vec_pretty(&tasks).map_err(|_| "diagnose")?)?;
-
-        let logs_src = env.config.logs();
-        if logs_src.is_dir() {
-            let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-            if let Ok(entries) = fs::read_dir(&logs_src) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                    {
-                        let mtime = entry
-                            .metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        found.push((mtime, path));
-                    }
-                }
-            }
-            found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            found.truncate(DIAGNOSE_LOG_FILES);
-            if !found.is_empty() {
-                let logs_dst = tmp.join("logs");
-                fs::create_dir(&logs_dst).map_err(|_| "diagnose")?;
-                for (_, src) in found {
-                    let Some(name) = src.file_name() else { continue };
-                    let copied = fs::copy(&src, logs_dst.join(name)).map_err(|_| "diagnose")?;
-                    files += 1;
-                    bytes += copied;
-                }
-            }
-        }
-        Ok((files, bytes))
-    })();
-
-    let (files, bytes) = match write_res {
-        Ok(counts) => counts,
-        Err(code) => {
-            let _ = fs::remove_dir_all(&tmp); // dropped: best-effort cleanup of half-written bundle
-            return Err(code);
-        }
-    };
-
-    if fs::rename(&tmp, &dest).is_err() {
-        let _ = fs::remove_dir_all(&tmp); // dropped: best-effort cleanup when atomic rename fails
-        return Err("diagnose");
-    }
-
+    let written = diagnostics::write(&tmp, stamp, &env.config.logs(), snapshots)
+        .and_then(|file| fs::rename(&tmp, &dest).map(|()| file));
+    let file = written.map_err(|_| {
+        let _ = fs::remove_dir_all(&tmp); // dropped: never publish an incomplete archive
+        "diagnose"
+    })?;
     prune_diagnose_dirs(&base);
-    info!("diagnose.wrote", files = files, bytes = bytes);
-    Ok(DeskOut::Diagnosed)
+    let files = metadata_files as u64 + u64::from(file.report.log_files);
+    info!("diagnose.wrote", files = files, bytes = file.bytes);
+    Ok(DeskOut::Diagnosed(file))
 }
 
 fn prune_diagnose_dirs(base: &Path) {
@@ -1462,7 +1414,7 @@ fn prune_diagnose_dirs(base: &Path) {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type().ok()?.is_dir() {
                 return None;
             }
             let stamp = entry.file_name().to_str()?.parse::<u64>().ok()?;
@@ -1570,12 +1522,19 @@ fn run_boot(env: &DeskEnv) -> Result<DeskOut, &'static str> {
         }
     };
 
+    let diagnostics = diagnostics::restore(&env.config.data).unwrap_or_else(|_| {
+        boot_say.push("diagnose.missing");
+        Diagnostics::Failed
+    });
+    if let Diagnostics::Ready { file } = &diagnostics {
+        env.last_diagnose_ms.store(file.report.created_ms, Ordering::Relaxed);
+    }
     boot_say.extend(signed.say);
     signed.say = boot_say;
 
     let recover_host = if has_person { host::read_lock(&env.config.data) } else { None };
     Ok(DeskOut::Booted {
-        out: Box::new(BootOut { setup, signed }),
+        out: Box::new(BootOut { setup, signed, diagnostics }),
         start_create,
         start_claim,
         recover_host,

@@ -100,6 +100,7 @@ export const EMPTY: State = {
   handle: null,
   rotation_unsaved: false,
   update: null,
+  diagnostics: { is: 'Idle' },
   update_status: { is: 'Idle' },
   keys: [
     ['soniox', 'Nowhere'],
@@ -1341,7 +1342,33 @@ export function mockBus(recording = false, preview = false): Bus {
         s.venue.reel_started_ms = null;
       }
     },
-    Diagnose: () => on({ kind: 'Notice', is: 'diagnose.done' }),
+    Diagnose: () => {
+      const stamp = Date.now();
+      const name = new Date(stamp).toISOString().replaceAll('-', '').replaceAll(':', '').replace('T', '-').replace('.', '-');
+      s.diagnostics = { is: 'Preparing' };
+      emit();
+      s.diagnostics = {
+        is: 'Ready',
+        file: {
+          name: `ZuTalk-${name}.zip`,
+          bytes: 124800,
+          report: {
+            created_ms: stamp, log_files: 1, first_ms: stamp - HOUR_MS, last_ms: stamp, events: 128,
+            skipped: 0, incomplete: false, link_changes: 3, caption_gaps: 1, refine_failures: 1,
+            timeline: {
+              included: 12, omitted: 0,
+              recent: [
+                { t_ms: stamp - 62800, kind: 'Reconnecting', lane: 0, why: 'offline', gap_ms: null },
+                { t_ms: stamp - 58400, kind: 'Gap', lane: 0, why: 'offline', gap_ms: 4400 },
+                { t_ms: stamp - 58400, kind: 'Restored', lane: 0, why: null, gap_ms: null },
+                { t_ms: stamp - 15000, kind: 'RefineFailed', lane: null, why: 'keys.async_refused', gap_ms: null },
+              ],
+            },
+          },
+        },
+      };
+      on({ kind: 'Notice', is: 'diagnose.done' });
+    },
   };
 
   if (recording) handlers.Start({ do: 'Start' });

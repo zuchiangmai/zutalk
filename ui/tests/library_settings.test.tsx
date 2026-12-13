@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DiagnosticFile } from '$proto/DiagnosticFile';
+import { handoff, importableDrops } from '../src/bus/diagnostics';
+import { NoticeToast } from '../src/shell/NoticeToast';
+import { HealthOverlay } from '../src/shell/HealthOverlay';
 import type { Command } from '$proto/Command';
 import type { Event } from '$proto/Event';
 import type { LibraryRow } from '$proto/LibraryRow';
@@ -18,6 +22,7 @@ import {
   resolvedThemeSource,
   setTheme,
   startBus,
+  take,
   themeSource,
 } from '../src/bus/channel';
 import { identitySheetSource } from '../src/bus/identity';
@@ -364,6 +369,32 @@ describe('LibraryPage month rail, filters, debounced search, and undo remove', (
 });
 
 describe('SettingsPage', () => {
+  it('keeps the ZIP available after the notice and warns when logs are missing', () => {
+    const file = {
+      name: 'ZuTalk-20261212-172500-000Z.zip',
+      bytes: 12345,
+      report: {
+        created_ms: 1797067500000, log_files: 0, first_ms: null, last_ms: null, events: 0,
+        skipped: 0, incomplete: false, link_changes: 0, caption_gaps: 0, refine_failures: 0, timeline: null,
+      },
+    };
+    const state: State = { ...EMPTY, diagnostics: { is: 'Ready', file } };
+    take({ kind: 'State', is: state });
+    const { rerender } = render(<SettingsPage section="system" />);
+    expect(screen.getByText(file.name)).toBeTruthy();
+    expect(screen.getByText('No logs in this file.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Copy File' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Save As…' })).toBeTruthy();
+    rerender(<SettingsPage section="account" />);
+    rerender(<SettingsPage section="system" />);
+    expect(screen.getByText(file.name)).toBeTruthy();
+    act(() => take({ kind: 'State', is: { ...state, diagnostics: { is: 'Preparing' } } }));
+    expect(screen.queryByText(file.name)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Preparing…' }).hasAttribute('disabled')).toBe(true);
+    act(() => take({ kind: 'State', is: { ...state, diagnostics: { is: 'Failed' } } }));
+    expect(screen.getByRole('button', { name: 'Try Again' })).toBeTruthy();
+  });
+
   it('submits and clears OwnKey immediately, sets 30-day retention, switches theme/language, exports diagnostics, and toggles overlay', async () => {
     const sent: Command[] = [];
     const state: State = {
@@ -1001,5 +1032,136 @@ describe('SettingsPage', () => {
     expect(screen.getByRole('menu')).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByRole('menu')).toBeNull();
+  });
+});
+
+describe('diagnostic file handoff', () => {
+  const file: DiagnosticFile = {
+    name: 'ZuTalk-20261212-172500-000Z.zip',
+    bytes: 4321,
+    report: {
+      created_ms: 1797096300000, log_files: 2, first_ms: 1500, last_ms: 7000, events: 16,
+      skipped: 1, incomplete: true, link_changes: 7, caption_gaps: 2, refine_failures: 3,
+      timeline: {
+        included: 16, omitted: 7,
+        recent: [
+          { t_ms: 2000, lane: 0, kind: 'Reconnecting', why: 'offline', gap_ms: null },
+          { t_ms: 4200, lane: 0, kind: 'Gap', why: 'offline', gap_ms: 2200 },
+          { t_ms: 4200, lane: 0, kind: 'Restored', why: null, gap_ms: null },
+          { t_ms: 6900, lane: null, kind: 'RefineFailed', why: 'keys.async_refused', gap_ms: null },
+        ],
+      },
+    },
+  };
+
+  function overlay() {
+    return render(<HealthOverlay open diagnostics={{ is: 'Ready', file }} water={null} stats={null}
+      onClose={vi.fn()} onDiagnose={vi.fn()} />);
+  }
+
+  const invoke = vi.fn();
+
+  beforeEach(() => {
+    invoke.mockReset().mockResolvedValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('previews recent faults and recoveries in order with times and the archive limit', () => {
+    overlay();
+    fireEvent.click(screen.getByText('View Contents'));
+    const rows = within(screen.getByRole('list', { name: 'Recent events' })).getAllByRole('listitem');
+    expect(rows.map((r) => r.querySelector('time')?.dateTime)).toEqual(
+      [2000, 4200, 4200, 6900].map((ms) => new Date(ms).toISOString()),
+    );
+    expect(rows[0].textContent).toContain('Reconnecting');
+    expect(rows[0].textContent?.match(/offline/gi)).toHaveLength(1);
+    expect(rows[1].textContent).toContain('2.2 sec');
+    expect(rows[2].textContent).toContain('Connection restored');
+    expect(rows[3].textContent).toContain('keys.async_refused');
+    expect(screen.getByText(/7 earlier events omitted/)).toBeTruthy();
+  });
+
+  it('starts a single native drag only after a primary pointer crosses the threshold', async () => {
+    overlay();
+    const drag = screen.getByText(file.name).closest('.diagnostic-drag') as HTMLElement;
+    drag.setPointerCapture = vi.fn();
+    drag.releasePointerCapture = vi.fn();
+    function pointer(type: string, clientX: number) {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, buttons: 1, clientX });
+      fireEvent(drag, Object.assign(event, { pointerId: 1, isPrimary: true }));
+    }
+    pointer('pointerdown', 0);
+    pointer('pointermove', 3);
+    pointer('pointercancel', 3);
+    pointer('pointermove', 30);
+    expect(invoke).not.toHaveBeenCalled();
+    pointer('pointerdown', 0);
+    pointer('pointermove', 6);
+    pointer('pointermove', 24);
+    expect(invoke.mock.calls).toEqual([['diagnostic_file', { stamp: file.report.created_ms, action: 'drag' }, undefined]]);
+    await waitFor(() => expect(screen.getByText('Copy File').closest('button')?.disabled).toBe(false));
+  });
+
+  it('shows the actual counts, copies a file reference and handles a missing file', async () => {
+    overlay();
+    expect(screen.getByText('Some log entries are missing.')).toBeTruthy();
+    fireEvent.click(screen.getByText('View Contents'));
+    expect(screen.getByText('Connection changes 7 · Caption gaps 2 · Refinement failures 3')).toBeTruthy();
+    fireEvent.click(screen.getByText('Copy File'));
+    expect(await screen.findByText('Copied')).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith('diagnostic_file', { stamp: file.report.created_ms, action: 'copy' }, undefined);
+    invoke.mockRejectedValueOnce('diagnose.missing');
+    fireEvent.click(screen.getByText('Save As…'));
+    expect((await screen.findByRole('alert')).textContent).toContain('Export diagnostics again');
+    expect(screen.queryByText(file.name)).toBeNull();
+    expect(screen.getByText('Export diagnostics')).toBeTruthy();
+  });
+
+  it('treats dialog cancellation as neutral and reports actual handoff failures', async () => {
+    invoke.mockResolvedValueOnce(false);
+    expect(await handoff(file, 'save')).toBeNull();
+    expect(await handoff(file, 'save')).toBe('diagnostics.saved');
+    for (const action of ['drag', 'copy', 'save'] as const) {
+      invoke.mockRejectedValueOnce('diagnose.' + action);
+      expect(await handoff(file, action)).toBe('code.diagnose.' + action);
+    }
+    vi.unstubAllGlobals();
+    expect(await handoff(file, 'copy')).toBe('diagnostics.desktop');
+  });
+
+  it('keeps actions above the expanded timeline and dismisses duplicate success notices', () => {
+    const onDismiss = vi.fn();
+    overlay();
+    render(<NoticeToast notices={[{ n: 5, at: 0, code: 'diagnose.done' }]} onUndo={vi.fn()}
+      onDismiss={onDismiss} />);
+    expect(screen.getAllByText('Diagnostics ready')).toHaveLength(1);
+    expect(onDismiss).toHaveBeenCalledWith(5);
+    const control = screen.getByRole('button', { name: 'View Contents' });
+    fireEvent.click(control);
+    expect(control.getAttribute('aria-expanded')).toBe('true');
+    const list = screen.getByRole('list', { name: 'Recent events' });
+    const copy = screen.getByRole('button', { name: 'Copy File' });
+    expect(copy.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(control);
+    expect(screen.queryByRole('list')).toBeNull();
+  });
+
+  it('returns to the file from a notice when the export finishes on another page', () => {
+    const onShowDiagnostics = vi.fn();
+    const onDismiss = vi.fn();
+    render(<NoticeToast notices={[{ n: 5, at: 0, code: 'diagnose.done' }]} onUndo={vi.fn()}
+      onDismiss={onDismiss} onShowDiagnostics={onShowDiagnostics} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Diagnostics' }));
+    expect(onDismiss).toHaveBeenCalledWith(5);
+    expect(onShowDiagnostics).toHaveBeenCalledOnce();
+  });
+
+  it('omits the diagnostic ZIP in native and web drops without dropping accompanying recordings', () => {
+    expect(importableDrops([file.name, 'tmp/' + file.name, 'C:\\Temp\\' + file.name, 'audio.wav'])).toEqual(['audio.wav']);
+    expect(importableDrops([file.name])).toEqual([]);
   });
 });

@@ -8,6 +8,7 @@ pub(crate) use crate::app::core::Voice;
 pub use crate::app::core::{
     CheckUpdate, Clip, Config, Core, Devices, Install, Outlet, UpdateReport,
 };
+use crate::app::diagnostics::{DiagnosticFile, Diagnostics};
 pub use crate::app::proto::Notices;
 use crate::app::proto::{
     AuthFlow, Change, CitySpace, Command, Device, From, HostState, IMPORT_BATCH_MAX_FILES,
@@ -127,7 +128,7 @@ pub(crate) enum Msg {
     LocalShelf(LocalShelf),
     LocalDiscarded(Result<LocalShelf, &'static str>),
     Copied,
-    Diagnosed,
+    Diagnosed(Result<DiagnosticFile, &'static str>),
     RotationSaved,
     TopicsChanged,
     TopicRemembered,
@@ -172,7 +173,7 @@ impl Msg {
             Msg::LocalShelf(_) => "LocalShelf",
             Msg::LocalDiscarded(_) => "LocalDiscarded",
             Msg::Copied => "Copied",
-            Msg::Diagnosed => "Diagnosed",
+            Msg::Diagnosed(_) => "Diagnosed",
             Msg::RotationSaved => "RotationSaved",
             Msg::TopicsChanged => "TopicsChanged",
             Msg::TopicRemembered => "TopicRemembered",
@@ -524,7 +525,8 @@ impl Hub {
         match msg {
             Msg::Do(command) => self.command(command)?,
             Msg::Booted(out) => {
-                let BootOut { mut setup, signed } = *out;
+                let BootOut { mut setup, signed, diagnostics } = *out;
+                self.state.diagnostics = diagnostics;
                 setup.topics = topic::normalize_selected_topics(setup.topics);
                 setup.venue = setup.venue.normalized();
                 self.state.setup = setup;
@@ -652,7 +654,16 @@ impl Hub {
                 Err(c) => return Err(c),
             },
             Msg::Copied => self.said.say("copied"),
-            Msg::Diagnosed => self.said.say("diagnose.done"),
+            Msg::Diagnosed(result) => match result {
+                Ok(file) => {
+                    self.state.diagnostics = Diagnostics::Ready { file };
+                    self.said.say("diagnose.done");
+                }
+                Err(code) => {
+                    self.state.diagnostics = Diagnostics::Failed;
+                    self.said.say(code);
+                }
+            },
             Msg::RotationSaved => self.state.rotation_unsaved = false,
             Msg::TopicsChanged => {
                 let _ = self.work.configure_venue(&self.state.setup, self.venue_active); // dropped: venue command queue shutting down
@@ -1255,12 +1266,18 @@ impl Hub {
                     self.work.venue_seal()?;
                 }
             }
-            Command::Diagnose => self.work.diagnose(
-                self.state.setup.spoken.clone(),
-                self.state.setup.shown.clone(),
-                self.state.setup.sound,
-                self.state.captions,
-            )?,
+            Command::Diagnose => {
+                if matches!(self.state.diagnostics, Diagnostics::Preparing) {
+                    return Err("busy");
+                }
+                self.work.diagnose(
+                    self.state.setup.spoken.clone(),
+                    self.state.setup.shown.clone(),
+                    self.state.setup.sound,
+                    self.state.captions,
+                )?;
+                self.state.diagnostics = Diagnostics::Preparing;
+            }
         }
         Ok(())
     }

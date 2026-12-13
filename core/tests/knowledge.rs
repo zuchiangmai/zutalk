@@ -979,13 +979,15 @@ async fn knowledge_and_ai_titles_never_leak_to_logs_diagnose_or_settings() {
     bundle_dirs.sort();
     assert_eq!(bundle_dirs.len(), 1, "expected 1 diagnose bundle");
 
-    let tally_raw = fs::read_to_string(bundle_dirs[0].join("stats.json")).expect("stats.json");
+    let unpacked = hub::unpack_diagnostics(&bundle_dirs[0]);
+    let bundle = unpacked.path();
+    let tally_raw = fs::read_to_string(bundle.join("stats.json")).expect("stats.json");
     let tally: Value = serde_json::from_str(&tally_raw).expect("parse Tally JSON");
     let tally_bytes = serde_json::to_vec(&tally).expect("compact Tally JSON").len();
     assert!(tally_bytes <= 8192, "Tally must stay <= 8192 B, got {tally_bytes} B");
 
     let mut bundle_files = Vec::new();
-    collect_files(&diagnose_root, &mut bundle_files);
+    collect_files(bundle, &mut bundle_files);
     assert!(!bundle_files.is_empty());
     for file in &bundle_files {
         let bytes = fs::read(file).expect("read diagnose file");

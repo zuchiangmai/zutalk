@@ -930,7 +930,8 @@ async fn identity_secrets_dids_and_handles_never_reach_logs_or_diagnose() {
         .collect();
     bundle_dirs.sort();
     assert_eq!(bundle_dirs.len(), 1, "expected exactly one diagnose bundle: {bundle_dirs:?}");
-    let bundle = &bundle_dirs[0];
+    let unpacked = hub::unpack_diagnostics(&bundle_dirs[0]);
+    let bundle = unpacked.path();
     assert!(bundle.join("logs").is_dir(), "expected logs/ copied inside diagnose bundle");
     let tally_raw = fs::read_to_string(bundle.join("stats.json")).expect("read stats.json");
     let tally: Json = serde_json::from_str(&tally_raw).expect("parse Tally JSON from stats.json");
@@ -979,7 +980,7 @@ async fn identity_secrets_dids_and_handles_never_reach_logs_or_diagnose() {
 
     // Check every file under diagnose/ recursively for zero sensitive hits.
     let mut bundle_files = Vec::new();
-    collect_files(&diagnose_root, &mut bundle_files);
+    collect_files(bundle, &mut bundle_files);
     assert!(!bundle_files.is_empty(), "diagnose bundle must contain files");
     for file in &bundle_files {
         let content = fs::read_to_string(file)

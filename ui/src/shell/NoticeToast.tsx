@@ -13,12 +13,16 @@ export type NoticeToastProps = {
   onDismiss: (n: number) => void;
   liveStatus?: Status;
   onUndo: (item: NoticeItem) => void;
+  onShowDiagnostics?: () => void;
 };
 
 /** Displays the newest notice as a floating pill; ordinary notices dismiss in 5 s, undo in 8 s. */
-export function NoticeToast({ notices, onDismiss, onUndo, liveStatus }: NoticeToastProps) {
+export function NoticeToast({ notices, onDismiss, onUndo, onShowDiagnostics, liveStatus }: NoticeToastProps) {
   const current = notices.length > 0 ? notices[notices.length - 1] : null;
-  const alreadyVisible = !current?.undo && liveStatus?.is === 'AudioOnly' && current?.code === liveStatus.why;
+  const alreadyVisible = !current?.undo && (
+    (liveStatus?.is === 'AudioOnly' && current?.code === liveStatus.why)
+    || (current?.code === 'diagnose.done' && !onShowDiagnostics)
+  );
 
   useEffect(() => {
     if (!current) return;
@@ -39,6 +43,18 @@ export function NoticeToast({ notices, onDismiss, onUndo, liveStatus }: NoticeTo
   return (
     <div className="toast" role="status" aria-live="polite">
       <span>{word('code', current.code)}</span>
+      {current.code === 'diagnose.done' && onShowDiagnostics && (
+        <button
+          type="button"
+          className="pill"
+          onClick={() => {
+            onDismiss(current.n);
+            onShowDiagnostics();
+          }}
+        >
+          {t('settings.diagnostics')}
+        </button>
+      )}
       {current.undo && (
         <button
           type="button"

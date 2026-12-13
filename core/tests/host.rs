@@ -1118,13 +1118,15 @@ async fn host_city_and_caption_secrets_never_reach_logs_diagnose_lock_or_setting
         fs::read_dir(&diagnose_root).expect("diagnose dir").flatten().map(|e| e.path()).collect();
     bundle_dirs.sort();
     assert_eq!(bundle_dirs.len(), 1, "expected 1 diagnose bundle");
-    let tally_raw = fs::read_to_string(bundle_dirs[0].join("stats.json")).expect("stats.json");
+    let unpacked = hub::unpack_diagnostics(&bundle_dirs[0]);
+    let bundle = unpacked.path();
+    let tally_raw = fs::read_to_string(bundle.join("stats.json")).expect("stats.json");
     let tally: Json = serde_json::from_str(&tally_raw).expect("parse Tally JSON");
     let tally_bytes = serde_json::to_vec(&tally).expect("compact Tally JSON").len();
     assert!(tally_bytes <= 8192, "Tally must stay <= 8192 B, got {tally_bytes} B");
 
     let mut bundle_files = Vec::new();
-    collect_files(&diagnose_root, &mut bundle_files);
+    collect_files(bundle, &mut bundle_files);
     assert!(!bundle_files.is_empty());
     for file in &bundle_files {
         let content = fs::read_to_string(file).expect("read diagnose file");

@@ -826,15 +826,16 @@ async fn scale_175_recordings_migration_with_adoption_topics_queries_idempotency
         fs::read_dir(&diagnose_root).expect("diagnose dir").flatten().map(|e| e.path()).collect();
     bundle_dirs.sort();
     assert_eq!(bundle_dirs.len(), 1, "expected 1 diagnose bundle");
-    let tally_val: Value = serde_json::from_str(
-        &fs::read_to_string(bundle_dirs[0].join("stats.json")).expect("stats.json"),
-    )
-    .expect("parse stats.json");
+    let unpacked = hub::unpack_diagnostics(&bundle_dirs[0]);
+    let bundle = unpacked.path();
+    let tally_val: Value =
+        serde_json::from_str(&fs::read_to_string(bundle.join("stats.json")).expect("stats.json"))
+            .expect("parse stats.json");
     let bundle_tally_bytes = serde_json::to_vec(&tally_val).expect("compact").len();
     assert!(bundle_tally_bytes <= 8192, "bundle Tally > 8192 B: {bundle_tally_bytes}");
 
     let mut bundle_files = Vec::new();
-    collect_files(&diagnose_root, &mut bundle_files);
+    collect_files(bundle, &mut bundle_files);
     assert!(!bundle_files.is_empty());
     for file in &bundle_files {
         let bytes = fs::read(file).expect("read diagnose file");

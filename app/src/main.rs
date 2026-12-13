@@ -168,6 +168,7 @@ fn main() {
             // Manage Core before starting shell tasks so handle.state::<Core>() is always ready.
             app.manage(core);
             app.manage(ui_vitals);
+            app.manage(outlet.state.clone());
             let state_reading = outlet.state.clone();
             let sleep_reading = outlet.state.clone();
             let sleep_session = outlet.session.clone();
@@ -303,7 +304,13 @@ fn main() {
             app.manage(joins_tx);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![dispatch, subscribe, drawn, query])
+        .invoke_handler(tauri::generate_handler![
+            dispatch,
+            subscribe,
+            drawn,
+            query,
+            zutalk::diagnostics::diagnostic_file
+        ])
         .build(tauri::generate_context!());
     match built {
         // On clean exit while recording or hosting, stop cleanly before exiting; always flush logs.

@@ -2,10 +2,12 @@ import type { Health } from '$proto/Health';
 import type { Stage } from '$proto/Stage';
 import type { Tally } from '$proto/Tally';
 import type { Water } from '$proto/Water';
-import { statsSource, useSource, waterSource } from '../bus';
+import type { Diagnostics } from '$proto/Diagnostics';
+import { stateSource, statsSource, useSource, waterSource } from '../bus';
+import { DiagnosticButton, DiagnosticResult } from './DiagnosticExport';
 import { t, word } from '../bus/words';
 import { Icon } from '../ds/icons';
-import { Pill, Tag } from '../ds/primitives';
+import { Tag } from '../ds/primitives';
 import { healthView } from '../ds/stateView';
 
 function stageKey(stage: Stage): string {
@@ -24,6 +26,7 @@ export function formatStage(stage: Stage): string {
 
 export type HealthOverlayProps = {
   open: boolean;
+  diagnostics?: Diagnostics;
   water: Water | null;
   stats: Tally | null;
   onClose: () => void;
@@ -31,7 +34,7 @@ export type HealthOverlayProps = {
 };
 
 /** Dev-mode runtime health overlay surfacing Water stage watermarks and Stats counters (PLAN.md §4.5.2). */
-export function HealthOverlay({ open, water, stats, onClose, onDiagnose }: HealthOverlayProps) {
+export function HealthOverlay({ open, water, stats, onClose, onDiagnose, diagnostics = { is: 'Idle' } }: HealthOverlayProps) {
   if (!open) return null;
 
   const healthByStage = new Map<string, Health>();
@@ -47,12 +50,13 @@ export function HealthOverlay({ open, water, stats, onClose, onDiagnose }: Healt
         <Icon name="activity" size="s" />
         <strong style={{ fontSize: 13 }}>{t('overlay.title')}</strong>
         <span className="spacer" />
-        <Pill onClick={onDiagnose}>{t('diagnose')}</Pill>
+        <DiagnosticButton state={diagnostics} onExport={onDiagnose} />
         <button type="button" className="icon-btn" aria-label={t('close')} onClick={onClose}>
           <Icon name="x" size="s" />
         </button>
       </div>
 
+      <DiagnosticResult state={diagnostics} />
       {!water && !stats && <div className="k">{t('overlay.empty')}</div>}
 
       {water && (
@@ -184,11 +188,13 @@ export function HealthOverlayConnected({
   onClose: () => void;
   onDiagnose: () => void;
 }) {
+  const diagnostics = useSource(stateSource)?.diagnostics;
   const water = useSource(waterSource);
   const stats = useSource(statsSource);
   return (
     <HealthOverlay
       open={true}
+      diagnostics={diagnostics}
       water={water}
       stats={stats}
       onClose={onClose}

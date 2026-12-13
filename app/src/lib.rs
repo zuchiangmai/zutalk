@@ -3,6 +3,7 @@
 //! `P1-24`).
 
 pub mod beat;
+pub mod diagnostics;
 pub mod pump;
 pub mod updates;
 pub mod windows;

@@ -26,6 +26,7 @@ import {
   useSource,
 } from '../bus';
 import { Icon } from '../ds/icons';
+import { DiagnosticButton, DiagnosticResult } from '../shell/DiagnosticExport';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { keyFromView } from '../ds/stateView';
 import { captionLanesFor, captionLimit, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
@@ -703,8 +704,9 @@ export function SettingsView({
             <h2 className="h">{t('settings.diagnostics')}</h2>
             <div className="line">
               <span className="grow k">{t('settings.diagnose_tip')}</span>
-              <Pill onClick={onDiagnose}>{t('diagnose')}</Pill>
+              <DiagnosticButton state={state.diagnostics} onExport={onDiagnose} />
             </div>
+            <DiagnosticResult state={state.diagnostics} />
             <div className="line">
               <span className="grow">{t('settings.overlay_toggle')}</span>
               <Pill active={overlayOpen} aria-pressed={overlayOpen} onClick={onToggleOverlay}>

@@ -72,15 +72,26 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 
 ## 自检包里有什么
 
-发 `Command::Diagnose` 后，desk 在 `<数据目录>/diagnose/<墙上时钟毫秒>/` 下原子写出一个只含代码、数字和布尔值的文件夹（最多保留最新 3 份），不含任何记录、音频、钥匙、DID、句柄、设备名或绝对路径：
+发 `Command::Diagnose` 后，desk 在 `<数据目录>/diagnose/<毫秒时间戳>/` 下原子写入一个 `ZuTalk-YYYYMMDD-HHMMSS-sssZ.zip`。文件名用 UTC，界面按本机时间显示。最多保留最近 3 份，另存的副本由用户管理。旧版散文件夹不自动转包。只将最近一次导出的文件名、大小、统计摘要和最近事件预览交给界面，文件拖放、复制和另存均由桌面端处理。
+
+- `timeline.json` 的 `entries` 按毫秒时间戳 `t_ms`、日志序号 `seq`、读取顺序升序排列。`utc` 便于直接阅读。仅收录应用启动、录音起止、字幕连接和缺口、精修状态及日志丢失。最多收录最近 512 条相关事件，`omitted` 说明更早的相关事件有多少条未收入时间线。`incomplete` 单独标记原始日志是否缺失。两者互不替代。
+- `report.json` 记录导出时间 `created_ms`、有效日志文件数 `log_files`、有效事件数 `events`、跳过行数 `skipped` 和不完整标记 `incomplete`。首末事件时间 `first_ms`、`last_ms` 是实际观察到的范围，不能保证中间全程有日志。没有可用行时二者为 `null`。
+- `report.json` 的 `timeline` 给出收录数 `included`、省略数 `omitted` 和最近 6 条异常或恢复记录 `recent`。界面按本地时间显示，不带录音 ID。旧版 ZIP 缺少此字段时仍能恢复文件卡片。
+- `link_changes` 统计全部 `lane.link`，包括恢复连接。`caption_gaps` 统计 `lane.gap`，`refine_failures` 只统计 `refine.state` 进入 `Failed`。`latest` 中的 `link_warning`、`caption_gap`、`refine_failure` 各取时间最近一条的 `t_ms` 和 `why`，未观察到事件或缺少原因时对应值为 `null`。
 
 - `about.json`：版本、系统、架构、日志级别、进程已运行毫秒数（`up_ms`）、谁在签（`who`：`nobody` / `local` / `person`）、下一场设置中的代码项（`spoken`、`shown`、`sound`、`captions`）以及各服务钥匙来源（`keys`）；
 - `water.json`：此刻整份水位（每格位置与健康判断）；
 - `stats.json`：此刻整份统计（计数、高水位、延迟分布、每条队列容量/深度/最深/满/丢弃）；
 - `tasks.json`：此刻核心根树上正在运行的全部任务和阻塞调用（含 `for_ms`）；
-- `logs/`：刷新日志后复制的最近最多 2 个 `*.jsonl` 文件（上限 16 MB）。
+- `logs/` 只收当前的 `zutalk.jsonl` 和上一份 `zutalk.1.jsonl`，每份最多读 8 MiB。逐行校验并重新编码通过检查的字段。刷新失败、文件读取异常、超长、残行、格式错误或 `log.lost` 都会标记为不完整。包内没有音频、对话文字或密钥。
 
-排查次序：先看 `about.json` 确认版本、身份、钥匙来源与语言；再看 `water.json` 哪一格非 `Live`、对照 `stats.json` 队列深度与 `tasks.json` 卡住的阻塞调用；最后在 `logs/` 里搜那一格的 `judge.verdict` 和对应 `snap` 号的快照。
+### 读故障时间线
+
+先核对 `report.json` 的日志范围和完整性，再看 `timeline.json`。同一通道发生异常后回到 `Live` 才标为 `Restored`，首次连接和 `Stopped(done)` 正常收尾只作为上下文。文件中的通道号 `lane` 从 0 开始，界面从 1 开始。录音切换会清空通道关联。应用重启、日志丢失或跳过损坏行后重新建立关联。只有同一条录音的精修先失败再完成，预览才显示精修恢复。
+
+`lane.gap` 的 `t0_ms`、`t1_ms` 是录音内的相对位置，二者之差表示字幕缺口长度。`t_ms` 是事件写入的时间。相邻事件只说明先后顺序，不能据此认定断线导致精修失败。用 `why` 查看原因码，`lane.open` 与 `recording.end` 的 `code` 也归入 `why`。如需核对原始行，结合 `event`、`t_ms` 和 `seq` 查找 `logs/`。
+
+排查卡顿时，先看 `about.json` 确认运行环境，再看 `water.json` 哪一格非 `Live`，对照 `stats.json` 队列深度与 `tasks.json` 卡住的阻塞调用，最后在 `logs/` 里搜那一格的 `judge.verdict` 和对应 `snap` 号的快照。
 
 ## 事件
 
@@ -152,7 +163,7 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `refine.state` | info；到 `Failed` 时 warn | 整场精修状态机 `RefineStatus` 切换时发出（`Draft` / `Refining` / `Refined` / `Failed`） | `rec` `from` `to` `why` `take` |
 | `migrate.helper.done` | info；失败时 warn | 一跳升级遇 0.8.5/0.8.6 未交接旧库时，后台调用随包内置 `zutalk-handover-08` 写出 `handover/` 结束时发出（绝不含路径或录音信息） | `code`（`ok` / `migrate.missing`） `exit`（仅失败时，子进程退出码） |
 | `migrate.done` | info；有跳过项或失败时 warn | 0.8 资料库后台搬运任务（`job.move`）结束时发出（绝不含录音标题、id、路径或 DID） | `moved`（本次新搬入条数） `already`（书架已存在含墓碑条数） `skipped`（失败跳过条数） `code`（`ok` 或失败码） `ms` |
-| `diagnose.wrote` | info | `desk` 原子写完一份自检包并清理超额旧包后发出 | `files`（包内文件总数） `bytes`（总字节数） |
+| `diagnose.wrote` | info | `desk` 原子写完一份自检包并清理超额旧包后发出 | `files`（包内文件总数） `bytes`（ZIP 文件字节数） |
 
 ### 投影索引与查询（view）
 

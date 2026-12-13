@@ -29,6 +29,7 @@ import {
   useSource,
   venueSelectedSource,
 } from '../bus';
+import { importableDrops } from '../bus/diagnostics';
 import { activeStyle, updateActiveStyle } from '../captions/style';
 import { Icon } from '../ds/icons';
 import { Pill } from '../ds/primitives';
@@ -102,6 +103,7 @@ export function Shell() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const venueSelected = useSource(venueSelectedSource);
   const inSettings = isSettingsRoute(route);
+  const diagnosticsVisible = overlayOpen || (route.page === 'settings' && route.section === 'system');
   const venueCapturing = state?.venue.phase === 'Capturing';
   const resetAt = state && captionLimit(state, nowMs) === 'daily' ? state.quota?.resets_at : null;
 
@@ -165,7 +167,8 @@ export function Shell() {
   }, [inSettings, paletteOpen]);
 
   useEffect(() => {
-    return listenFileDrop(setDropHover, (paths) => {
+    return listenFileDrop(setDropHover, (input) => {
+      const paths = importableDrops(input);
       if (paths.length > 0) void send({ do: 'Import', paths });
     });
   }, []);
@@ -198,7 +201,7 @@ export function Shell() {
       setDropHover(false);
       if (!hadFiles) return;
       e.preventDefault();
-      const paths = extractDroppedPaths(e.dataTransfer);
+      const paths = importableDrops(extractDroppedPaths(e.dataTransfer));
       if (paths.length > 0) {
         void send({ do: 'Import', paths });
       }
@@ -380,6 +383,7 @@ export function Shell() {
           notices={notices}
           liveStatus={route.page === 'live' ? session?.status : undefined}
           onDismiss={seen}
+          onShowDiagnostics={diagnosticsVisible ? undefined : () => go({ page: 'settings', section: 'system' })}
           onUndo={(item) => {
             if (item.undo) void send(item.undo);
           }}

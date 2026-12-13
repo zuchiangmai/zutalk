@@ -3,6 +3,7 @@
 //! P1-20 move out what the hub still does itself).
 
 pub mod core;
+pub mod diagnostics;
 pub mod hub;
 pub mod proto;
 pub mod recording;

@@ -227,6 +227,7 @@ pub(crate) struct SignedOut {
 pub(crate) struct BootOut {
     pub setup: Setup,
     pub signed: SignedOut,
+    pub diagnostics: crate::app::diagnostics::Diagnostics,
 }
 
 /// Result of updating an own service key on `desk`.
@@ -1186,8 +1187,8 @@ impl Work {
                         Ok(DeskOut::Copied) => {
                             let _ = results.send(Msg::Copied).await; // dropped: the hub has ended
                         }
-                        Ok(DeskOut::Diagnosed) => {
-                            let _ = results.send(Msg::Diagnosed).await; // dropped: the hub has ended
+                        Ok(DeskOut::Diagnosed(file)) => {
+                            let _ = results.send(Msg::Diagnosed(Ok(file))).await; // dropped: the hub has ended
                         }
                         Ok(DeskOut::RotationSaved) => {
                             let _ = results.send(Msg::RotationSaved).await; // dropped: the hub has ended
@@ -1448,6 +1449,7 @@ impl Work {
                         }
                         Err(code) => {
                             let msg = match kind {
+                                "diagnose" => Msg::Diagnosed(Err(code)),
                                 "refresh" => Msg::Refreshed(Err(code)),
                                 "sign" | "signout" => Msg::Signed(Err(code)),
                                 "confirm_signin" => Msg::SignInFailed {

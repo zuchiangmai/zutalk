@@ -55,12 +55,13 @@ pub enum UpdateStatus {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct State {
-    pub version: String,             // running app version (`CARGO_PKG_VERSION`)
-    pub me: Option<String>,          // the DID signed in on this device
-    pub auth: AuthFlow,              // explicit sign-in / create / recover state machine
+    pub version: String,        // running app version (`CARGO_PKG_VERSION`)
+    pub me: Option<String>,     // the DID signed in on this device
+    pub auth: AuthFlow,         // explicit sign-in / create / recover state machine
     pub handle: Option<String>, // primary Zu handle for `me`, cached offline and refreshed on sign-in
     pub rotation_unsaved: bool, // the identity made here has a rotation key not saved elsewhere
     pub update: Option<String>, // a newer version of the app, downloaded and ready to install
+    pub diagnostics: crate::app::diagnostics::Diagnostics,
     pub update_status: UpdateStatus, // explicit update check / download / ready state machine
     pub keys: Vec<(String, From)>,
     #[ts(type = "number | null")]

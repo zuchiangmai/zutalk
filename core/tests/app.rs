@@ -2890,7 +2890,8 @@ async fn a_diagnosis_says_who_signs_and_never_which_did() {
     let bundles: Vec<_> =
         std::fs::read_dir(&base).expect("read diagnose dir").flatten().map(|e| e.path()).collect();
     assert_eq!(bundles.len(), 1, "expected one diagnose bundle");
-    let bundle = &bundles[0];
+    let unpacked = hub::unpack_diagnostics(&bundles[0]);
+    let bundle = unpacked.path();
 
     let about: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(bundle.join("about.json")).expect("read about.json"),

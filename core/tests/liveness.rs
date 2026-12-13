@@ -2915,6 +2915,12 @@ async fn a_diagnosis_says_how_things_are() {
         "temp dir must be renamed: {bundle:?}"
     );
 
+    let unpacked = hub::unpack_diagnostics(bundle);
+    let bundle = unpacked.path();
+    let timeline: serde_json::Value =
+        serde_json::from_slice(&fs::read(bundle.join("timeline.json")).unwrap()).unwrap();
+    assert_eq!(timeline["entries"], serde_json::json!([]));
+    assert_eq!(timeline["omitted"], 0);
     let about_raw = fs::read_to_string(bundle.join("about.json")).expect("read about.json");
     let about: serde_json::Value = serde_json::from_str(&about_raw).expect("parse about.json");
     assert_eq!(about["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
@@ -3060,7 +3066,8 @@ async fn a_diagnosis_holds_nothing_that_was_said_and_no_secret() {
 
     let dirs = diagnose_dirs(data_dir.path());
     assert_eq!(dirs.len(), 1, "expected one diagnose bundle");
-    let bundle = &dirs[0];
+    let unpacked = hub::unpack_diagnostics(&dirs[0]);
+    let bundle = unpacked.path();
     let copied_logs = bundle.join("logs");
     assert!(copied_logs.is_dir(), "expected logs/ subdir copied into bundle");
     let copied_jsonl: Vec<_> = fs::read_dir(&copied_logs)
@@ -3130,7 +3137,8 @@ async fn what_goes_in_the_bundle_is_written_down_field_by_field() {
     bench.send(Command::Diagnose);
     bench.wait_notice("diagnose.done", Duration::from_secs(10)).await.expect("diagnose.done");
 
-    let bundle = &diagnose_dirs(bench.data())[0];
+    let unpacked = hub::unpack_diagnostics(&diagnose_dirs(bench.data())[0]);
+    let bundle = unpacked.path();
     let about: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(bundle.join("about.json")).unwrap()).unwrap();
     let mut actual_keys: Vec<&str> =
@@ -3426,10 +3434,10 @@ async fn log_tells_the_story_of_a_silent_service() {
 #[tokio::test(start_paused = true)]
 async fn log_tells_the_story_of_going_offline_and_reconnecting() {
     let _store = STORE.lock().await;
-    let log_dir = tempfile::tempdir().expect("log tempdir");
-    let (scope, guard) =
-        zutalk_log::files(log_dir.path(), "zutalk", Level::Info, Limits::default())
-            .expect("open file log");
+    let data = tempfile::tempdir().expect("isolated recording");
+    let log_dir = data.path().join("logs");
+    let (scope, guard) = zutalk_log::files(&log_dir, "zutalk", Level::Info, Limits::default())
+        .expect("open file log");
     let entered = scope.enter();
 
     let speech = Speech::build(SpeechSpec::standard(60_000));
@@ -3437,10 +3445,11 @@ async fn log_tells_the_story_of_going_offline_and_reconnecting() {
     opts.capture_log = false;
     opts.tape = TapeMode::Gated;
     opts.fault = Fault::Offline;
+    opts.data = Some(data.path().to_path_buf());
 
     let bench = Bench::start(opts).await;
     bench.setup(&["en", "zh"], &["en", "zh"]).await;
-    let _rec_id = bench.start_recording().await;
+    let rec_id = bench.start_recording().await;
 
     // 30 virtual seconds suffices for 8 failed dials, Stalled, gave_up, and Dead.
     tokio::time::sleep(Duration::from_millis(30_000)).await;
@@ -3450,12 +3459,27 @@ async fn log_tells_the_story_of_going_offline_and_reconnecting() {
 
     bench.stop_recording().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    bench.finish();
-
     drop(entered);
     drop(guard);
 
-    let entries = read_jsonl(log_dir.path());
+    bench.send(Command::Diagnose);
+    bench.wait_notice("diagnose.done", Duration::from_secs(10)).await.unwrap();
+    let unpacked = hub::unpack_diagnostics(&diagnose_dirs(bench.data())[0]);
+    let timeline: serde_json::Value =
+        serde_json::from_slice(&fs::read(unpacked.path().join("timeline.json")).unwrap()).unwrap();
+    let rows = timeline["entries"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().filter(|r| r["kind"] == "OpenFailed" && r["why"] == "connect").count(),
+        8
+    );
+    let retry = rows.iter().position(|r| r["event"] == "lane.reconnect").unwrap();
+    let restored = rows.iter().position(|r| r["kind"] == "Restored").unwrap();
+    assert!(retry < restored);
+    assert_eq!(rows[restored]["rec"], rec_id);
+    assert_eq!(rows[restored]["lane"], 0);
+    bench.finish();
+
+    let entries = read_jsonl(&log_dir);
     let connect_opens =
         entries.iter().filter(|(_, v)| v["event"] == "lane.open" && v["code"] == "connect").count();
     assert_eq!(connect_opens, 8, "expected 8 failed lane.open(connect) lines");
@@ -3686,5 +3710,225 @@ async fn two_minute_recording_tally_matches_the_table() {
     assert!(queue_names.contains(&"tape"));
     assert!(queue_names.contains(&"draft"));
 
+    bench.finish();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_diagnosis_reports_only_valid_log_rows_and_reopens_the_same_zip() {
+    use zutalk_core::app::diagnostics::Diagnostics;
+    let _store = STORE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let options = || {
+        let mut options = BenchOptions::new(Speech::build(SpeechSpec::standard(10_000)));
+        options.data = Some(dir.path().to_path_buf());
+        options
+    };
+    let bench = Bench::start(options()).await;
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let line = |ms: u64, event: &str, to: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "t_ms": ms, "seq": 1, "component":"test", "level":"warn", "event":event, "to":to, "why":"network.timeout"
+            })
+        )
+    };
+    fs::write(logs.join("zutalk.1.jsonl"), line(2000, "lane.link", "Connecting")).unwrap();
+    fs::write(
+        logs.join("zutalk.jsonl"),
+        [
+            line(1500, "lane.gap", "Live"),
+            line(3000, "refine.state", "Failed"),
+            line(3500, "refine.state", "Refined"),
+            line(3200, "lane.link", "Live")
+                .replace(r#""why":"#, r#""why":"private message","why":"#),
+            line(u64::MAX, "refine.state", "Failed"),
+            line(4000, "lane.link", "not a safe code"),
+            "broken\npartial".into(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(logs.join("extra.jsonl"), line(8000, "lane.gap", "private")).unwrap();
+    fs::write(logs.join("zutalk.2.jsonl"), line(9000, "lane.link", "private")).unwrap();
+    bench.send(Command::Diagnose);
+    bench.wait_notice("diagnose.done", Duration::from_secs(10)).await.unwrap();
+    let ready = |state: &zutalk_core::app::proto::State| {
+        matches!(state.diagnostics, Diagnostics::Ready { .. })
+    };
+    let state = bench.wait_state(ready, Duration::from_secs(10)).await.unwrap();
+    let Diagnostics::Ready { ref file } = state.diagnostics else { unreachable!() };
+    let report = &file.report;
+    assert_eq!((report.first_ms, report.last_ms), (Some(1500), Some(3500)));
+    assert_eq!((report.events, report.log_files, report.skipped), (5, 2, 4));
+    assert!(report.incomplete);
+    assert_eq!((report.link_changes, report.caption_gaps, report.refine_failures), (2, 1, 1));
+    let path = file.resolve(dir.path(), report.created_ms).unwrap();
+    assert!(file.resolve(dir.path(), report.created_ms + 1).is_err());
+    let unpacked = hub::unpack_diagnostics(path.parent().unwrap());
+    assert_eq!(check_bundle_dir(unpacked.path(), &["private".into(), "broken".into()]).unwrap(), 8);
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(unpacked.path().join("report.json")).unwrap()).unwrap();
+    let latest = saved.as_object_mut().unwrap().remove("latest").unwrap();
+    assert_eq!(latest["link_warning"]["t_ms"], 3200);
+    assert_eq!(latest["caption_gap"]["t_ms"], 1500);
+    assert_eq!(latest["refine_failure"]["t_ms"], 3000);
+    assert_eq!(latest["refine_failure"]["why"], "network.timeout");
+    assert_eq!(saved, serde_json::to_value(report).unwrap());
+    bench.finish();
+    let reopened = Bench::start(options()).await;
+    assert_eq!(
+        reopened.wait_state(ready, Duration::from_secs(10)).await.unwrap().diagnostics,
+        state.diagnostics
+    );
+    fs::rename(&path, path.with_extension("moved")).unwrap();
+    assert!(file.resolve(dir.path(), report.created_ms).is_err());
+    reopened.finish();
+
+    let mut legacy = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    legacy.start_file("report.json", zip::write::SimpleFileOptions::default()).unwrap();
+    saved.as_object_mut().unwrap().remove("timeline");
+    serde_json::to_writer(&mut legacy, &saved).unwrap();
+    legacy.finish().unwrap();
+    let older = Bench::start(options()).await;
+    let state = older.wait_state(ready, Duration::from_secs(10)).await.unwrap();
+    let Diagnostics::Ready { ref file } = state.diagnostics else { unreachable!() };
+    assert!(file.report.timeline.is_none());
+    assert_eq!(file.resolve(dir.path(), report.created_ms).unwrap(), path);
+    older.finish();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_diagnosis_orders_faults_across_rotations_without_inventing_recovery() {
+    use serde_json::{Value, json};
+    let _store = STORE.lock().await;
+    let bench = Bench::start(BenchOptions::new(Speech::build(SpeechSpec::standard(10_000)))).await;
+    let logs = bench.data().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let row = |ms: u64, seq: u32, event: &str, mut fields: Value| {
+        fields["component"] = json!("test");
+        fields["t_ms"] = json!(ms);
+        fields["seq"] = json!(seq);
+        fields["level"] = json!("info");
+        fields["event"] = json!(event);
+        format!("{fields}\n")
+    };
+    fs::write(
+        logs.join("zutalk.1.jsonl"),
+        [
+            row(1000, 1, "recording.start", json!({"rec":"rec-a"})),
+            row(1100, 2, "lane.link", json!({"lane":0,"from":"Connecting","to":"Live"})),
+            row(1400, 4, "lane.open", json!({"lane":0,"code":"connect"})),
+            row(
+                1300,
+                3,
+                "lane.link",
+                json!({"lane":0,"from":"Live","to":"Connecting","why":"offline"}),
+            ),
+            row(1500, 5, "lane.link", json!({"lane":1,"to":"Live"})),
+            row(1600, 7, "lane.link", json!({"lane":0,"from":"Connecting","to":"Live"})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(
+        logs.join("zutalk.jsonl"),
+        [
+            row(1600, 6, "lane.gap", json!({"lane":0,"t0_ms":500,"t1_ms":750,"why":"offline"})),
+            row(1800, 8, "lane.link", json!({"lane":0,"to":"Stopped","why":"done"})),
+            row(1900, 9, "recording.end", json!({"rec":"rec-a","code":"done"})),
+            row(
+                2000,
+                10,
+                "refine.state",
+                json!({"rec":"rec-a","to":"Failed","why":"keys.none","extra":"not_in_timeline"}),
+            ),
+            row(2100, 11, "refine.state", json!({"rec":"rec-b","to":"Refined"})),
+            row(2200, 12, "refine.state", json!({"rec":"rec-a","to":"Refined"})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    bench.send(Command::Diagnose);
+    bench.wait_notice("diagnose.done", Duration::from_secs(10)).await.unwrap();
+    let unpacked = hub::unpack_diagnostics(&diagnose_dirs(bench.data())[0]);
+    let read = |name: &str| {
+        serde_json::from_slice::<Value>(&fs::read(unpacked.path().join(name)).unwrap()).unwrap()
+    };
+    let timeline = read("timeline.json");
+    assert!(!timeline.to_string().contains("not_in_timeline"));
+    let entries = timeline["entries"].as_array().unwrap();
+    assert_eq!(
+        entries.iter().map(|v| v["seq"].as_u64().unwrap()).collect::<Vec<_>>(),
+        (1..=12).collect::<Vec<_>>()
+    );
+    assert_eq!(entries[5]["utc"], "1970-01-01T00:00:01.600Z");
+    assert_eq!(entries[5]["rec"], "rec-a");
+    assert_eq!(entries[5]["t0_ms"], 500);
+    assert_eq!(entries[5]["t1_ms"], 750);
+    assert_eq!(entries[9]["why"], "keys.none");
+    let report = read("report.json");
+    let preview = &report["timeline"];
+    assert_eq!(preview["included"], 12);
+    assert_eq!(preview["omitted"], 0);
+    assert!(!preview.to_string().contains("rec-a"));
+    let recent = preview["recent"].as_array().unwrap();
+    assert_eq!(
+        recent.iter().map(|v| v["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["Reconnecting", "OpenFailed", "Gap", "Restored", "RefineFailed", "Refined"]
+    );
+    assert_eq!(recent[1]["why"], "connect");
+    assert_eq!(recent[2]["gap_ms"], 250);
+    assert_eq!(recent[3]["lane"], 0);
+    assert_eq!(recent[5]["t_ms"], 2200);
+    bench.finish();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_diagnosis_bounds_the_index_and_breaks_correlations_at_session_and_log_boundaries() {
+    use serde_json::{Value, json};
+    let _store = STORE.lock().await;
+    let bench = Bench::start(BenchOptions::new(Speech::build(SpeechSpec::standard(10_000)))).await;
+    let logs = bench.data().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let row = |ms: u32, event: &str, to: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "t_ms": ms, "seq":ms, "component":"test", "level":"warn", "event":event,
+                "to":to, "lane":0, "why":"offline", "rec":"rec-b"
+            })
+        )
+    };
+    let mut rows: String = (1..=520).rev().map(|ms| row(ms, "lane.link", "Behind")).collect();
+    rows.push_str(&row(521, "recording.start", ""));
+    rows.push_str(&row(522, "lane.link", "Live"));
+    rows.push_str(&row(523, "lane.link", "Behind"));
+    rows.push_str(&row(524, "log.lost", ""));
+    rows.push_str(&row(525, "lane.link", "Live"));
+    rows.push_str(&row(526, "lane.link", "Behind"));
+    rows.push_str("bad line\n");
+    rows.push_str(&row(527, "lane.link", "Live"));
+    fs::write(logs.join("zutalk.jsonl"), rows).unwrap();
+    bench.send(Command::Diagnose);
+    bench.wait_notice("diagnose.done", Duration::from_secs(10)).await.unwrap();
+    let unpacked = hub::unpack_diagnostics(&diagnose_dirs(bench.data())[0]);
+    let read = |name: &str| {
+        serde_json::from_slice::<Value>(&fs::read(unpacked.path().join(name)).unwrap()).unwrap()
+    };
+    let timeline = read("timeline.json");
+    let report = read("report.json");
+    assert_eq!(report["events"], 527);
+    assert_eq!(report["skipped"], 1);
+    assert_eq!(timeline["incomplete"], true);
+    assert_eq!(timeline["omitted"], 15);
+    let entries = timeline["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 512);
+    assert_eq!(entries[0]["t_ms"], 16);
+    assert_eq!(entries[511]["t_ms"], 527);
+    assert!(!entries.iter().any(|r| r["kind"] == "Restored"));
+    assert_eq!(report["timeline"]["recent"].as_array().unwrap().len(), 6);
+    assert!(!report.to_string().contains("rec-b"));
     bench.finish();
 }

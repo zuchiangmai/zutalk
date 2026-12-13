@@ -456,3 +456,26 @@ pub async fn soniox(asked: &Asked) -> MockServer {
     Mock::given(method("DELETE")).and(path_regex("^/v1/")).respond_with(gone).mount(&server).await;
     server
 }
+
+pub fn unpack_diagnostics(dir: &Path) -> tempfile::TempDir {
+    let files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(files.len(), 1, "one ready-to-drag ZIP, no loose files");
+    assert_eq!(files[0].extension().unwrap(), "zip");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
+    let mut expected = std::collections::BTreeSet::from([
+        "about.json",
+        "stats.json",
+        "water.json",
+        "tasks.json",
+        "report.json",
+        "timeline.json",
+    ]);
+    let mut logs = std::collections::BTreeSet::from(["logs/zutalk.jsonl", "logs/zutalk.1.jsonl"]);
+    for entry in archive.file_names() {
+        assert!(expected.remove(entry) || logs.remove(entry), "unexpected entry {entry}");
+    }
+    assert!(expected.is_empty(), "missing {expected:?}");
+    let output = tempfile::tempdir().unwrap();
+    archive.extract(output.path()).unwrap();
+    output
+}
