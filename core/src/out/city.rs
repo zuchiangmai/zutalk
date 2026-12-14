@@ -312,13 +312,30 @@ fn json_file(json: &impl Serialize) -> Result<(TextFile, Fields), &'static str> 
     Ok(((file, bytes), entry))
 }
 
+/// A line's text in `lang`: as spoken when `line.language == lang`, else its translation.
+fn line_in<'a>(line: &'a crate::live::lines::Line, lang: &str) -> Option<&'a str> {
+    let said = if line.language == lang {
+        Some(line.text.as_str())
+    } else {
+        line.translations.get(lang).map(String::as_str)
+    };
+    said.filter(|s| !s.trim().is_empty())
+}
+
 /// The take's transcript and its translations, one file a language, from the lines of the
 /// recording's current take. Lines with no words make no sentence, and no lines no file.
 fn transcript(recording: &Recording) -> Result<Texts, &'static str> {
-    let lines: Vec<_> = recording.lines.iter().map(|(_, said)| &said.line).collect();
-    let segs: Vec<Seg> = lines
+    let spoken: Vec<_> = recording
+        .lines
         .iter()
+        .map(|(_, said)| &said.line)
         .filter(|line| !line.text.trim().is_empty())
+        .collect();
+    if spoken.is_empty() {
+        return Ok(Texts::default());
+    }
+    let segs: Vec<Seg> = spoken
+        .iter()
         .map(|line| Seg {
             t: line.t0,
             d: line.t1.saturating_sub(line.t0),
@@ -326,20 +343,38 @@ fn transcript(recording: &Recording) -> Result<Texts, &'static str> {
             text: &line.text,
         })
         .collect();
-    if segs.is_empty() {
-        return Ok(Texts::default());
-    }
     let (made, entry) = json_file(&Transcript { segs })?;
     let mut texts = Texts { text: Some(map(entry)), translations: Vec::new(), files: vec![made] };
-    let langs: BTreeSet<&String> = lines.iter().flat_map(|line| line.translations.keys()).collect();
+    let mut langs: BTreeSet<&str> = spoken
+        .iter()
+        .flat_map(|line| line.translations.iter())
+        .filter(|(_, said)| !said.trim().is_empty())
+        .map(|(lang, _)| lang.as_str())
+        .collect();
+    if !langs.is_empty() {
+        for shown in &recording.about.shown {
+            let code = shown.trim();
+            if !code.is_empty() && code != "und" {
+                langs.insert(code);
+            }
+        }
+        if recording.about.shown.is_empty() {
+            for candidate in spoken.iter().map(|line| line.language.trim()) {
+                if !candidate.is_empty()
+                    && candidate != "und"
+                    && spoken.iter().all(|line| line_in(line, candidate).is_some())
+                {
+                    langs.insert(candidate);
+                }
+            }
+        }
+    }
     fits(langs.len() <= TRANSLATIONS_MAX)?;
     for lang in langs {
         fits(units(lang) <= LANGUAGE_UNITS)?;
-        let segs: Vec<Translated> = lines
+        let segs: Vec<Translated> = spoken
             .iter()
-            .filter_map(|line| Some((line.t0, line.translations.get(lang)?)))
-            .filter(|(_, said)| !said.trim().is_empty())
-            .map(|(t, said)| Translated { t, text: said })
+            .filter_map(|line| Some(Translated { t: line.t0, text: line_in(line, lang)? }))
             .collect();
         if segs.is_empty() {
             continue;

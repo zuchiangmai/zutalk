@@ -328,7 +328,7 @@ fn what_goes_is_the_persons_own_records_meant_for_the_city_and_never_the_note() 
     let mut named = vec![file];
     named.extend(papers.texts.iter().map(|(blob, _)| blob.clone()));
     assert_eq!(zu::blob::refs(take), named, "{take:?}");
-    assert_eq!(papers.texts.len(), 2);
+    assert_eq!(papers.texts.len(), 3);
 }
 
 /// A line as these tests give it: when it starts and ends, who, what, and its translations.
@@ -423,6 +423,8 @@ fn the_take_names_its_event_parts_speakers_and_text_files_as_pol_reads_them() {
     );
 
     let transcript = r#"{"segs":[{"t":0,"d":900,"sp":"1","text":"Hello"},{"t":2000,"d":500,"sp":"2","text":"Ça va \"bien\""}]}"#;
+    let english =
+        r#"{"lang":"en","segs":[{"t":0,"text":"Hello"},{"t":2000,"text":"Ça va \"bien\""}]}"#;
     let thai = r#"{"lang":"th","segs":[{"t":0,"text":"สวัสดี"},{"t":2000,"text":"สบายดี"}]}"#;
     let chinese = r#"{"lang":"zh","segs":[{"t":2000,"text":"你好"}]}"#;
     let files: Vec<(&str, &[u8])> =
@@ -431,6 +433,7 @@ fn the_take_names_its_event_parts_speakers_and_text_files_as_pol_reads_them() {
         files,
         [
             ("application/json", transcript.as_bytes()),
+            ("application/json", english.as_bytes()),
             ("application/json", thai.as_bytes()),
             ("application/json", chinese.as_bytes())
         ]
@@ -440,11 +443,13 @@ fn the_take_names_its_event_parts_speakers_and_text_files_as_pol_reads_them() {
     }
     let entry = |(blob, _): &(Blob, Vec<u8>)| json!({ "file": blob.cid.to_string(), "size": blob.size, "blob": json_of(&blob.value()) });
     assert_eq!(take["text"], entry(&papers.texts[0]));
-    let mut th = entry(&papers.texts[1]);
+    let mut en = entry(&papers.texts[1]);
+    en["lang"] = json!("en");
+    let mut th = entry(&papers.texts[2]);
     th["lang"] = json!("th");
-    let mut zh = entry(&papers.texts[2]);
+    let mut zh = entry(&papers.texts[3]);
     zh["lang"] = json!("zh");
-    assert_eq!(take["translations"], json!([th, zh]));
+    assert_eq!(take["translations"], json!([en, th, zh]));
 
     assert_eq!(
         note,
@@ -454,6 +459,72 @@ fn the_take_names_its_event_parts_speakers_and_text_files_as_pol_reads_them() {
             "text": "时长 05:04",
             "event": format!("{ORGANIZER}~e1"),
             "tags": ["录制"]
+        })
+    );
+}
+
+#[test]
+fn bilingual_editions_combine_spoken_lines_with_cross_language_translations() {
+    let id = format!("{NOW:011x}00000043");
+    let entry = |n: usize, t0: u32, t1: u32, language: &str, text: &str, tr: &[(&str, &str)]| {
+        let translations = tr.iter().map(|(l, s)| ((*l).to_owned(), (*s).to_owned())).collect();
+        let line = Line {
+            t0,
+            t1,
+            speaker: "1".into(),
+            language: language.into(),
+            text: text.into(),
+            translations,
+            incomplete: false,
+        };
+        (format!("{id}.1.{n:05}"), Said { line, via: BTreeMap::new() })
+    };
+    let said = vec![
+        entry(0, 0, 900, "en", "Posture shapes the spine.", &[("zh", "体态塑造脊柱。")]),
+        entry(1, 1_000, 1_800, "zh", "大家能听到吗？", &[("en", "Can everyone hear me?")]),
+        entry(2, 2_000, 3_200, "en", "Ergonomics reduces strain.", &[("zh", "人体工学减少劳损。")]),
+        entry(3, 3_500, 4_100, "fr", "Merci.", &[("en", "Thank you."), ("zh", "谢谢。")]),
+    ];
+    let (filing, mut recording) = made("Day 1", "Ergonomics", 5_000, said, &[("1", "Speaker")]);
+    recording.about.shown = vec!["en".into(), "zh".into()];
+    let me = Me { did: ME.into(), key: Arc::new(key(ME)) };
+    let papers = city::records(&me, &filing, &recording, &[], NOW).unwrap();
+    let take = json_of(&papers.held.bodies[&papers.held.records[0].body.unwrap()]);
+    let trs = take["translations"].as_array().unwrap();
+    let langs: Vec<&str> = trs.iter().map(|x| x["lang"].as_str().unwrap()).collect();
+    assert_eq!(langs, ["en", "zh"]);
+
+    let by_cid: BTreeMap<String, String> = papers
+        .texts
+        .iter()
+        .map(|(blob, bytes)| (blob.cid.to_string(), String::from_utf8(bytes.clone()).unwrap()))
+        .collect();
+    let en: serde_json::Value =
+        serde_json::from_str(&by_cid[trs[0]["file"].as_str().unwrap()]).unwrap();
+    let zh: serde_json::Value =
+        serde_json::from_str(&by_cid[trs[1]["file"].as_str().unwrap()]).unwrap();
+    assert_eq!(
+        en,
+        json!({
+            "lang": "en",
+            "segs": [
+                { "t": 0, "text": "Posture shapes the spine." },
+                { "t": 1_000, "text": "Can everyone hear me?" },
+                { "t": 2_000, "text": "Ergonomics reduces strain." },
+                { "t": 3_500, "text": "Thank you." }
+            ]
+        })
+    );
+    assert_eq!(
+        zh,
+        json!({
+            "lang": "zh",
+            "segs": [
+                { "t": 0, "text": "体态塑造脊柱。" },
+                { "t": 1_000, "text": "大家能听到吗？" },
+                { "t": 2_000, "text": "人体工学减少劳损。" },
+                { "t": 3_500, "text": "谢谢。" }
+            ]
         })
     );
 }
@@ -557,7 +628,7 @@ async fn a_recording_goes_to_an_event_of_the_city_with_its_audio_and_again_witho
     let parts = take["parts"].as_array().unwrap();
     assert_eq!(parts.iter().map(|p| p["t0"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 300_000]);
     let files = city.0.lock().unwrap().files.clone();
-    assert_eq!(files.len(), 4);
+    assert_eq!(files.len(), 5);
     let named = |entry: &serde_json::Value| -> Vec<u8> {
         files[&entry["file"].as_str().unwrap().parse::<Cid>().unwrap()].clone()
     };
@@ -567,6 +638,10 @@ async fn a_recording_goes_to_an_event_of_the_city_with_its_audio_and_again_witho
     );
     assert_eq!(
         String::from_utf8(named(&take["translations"][0])).unwrap(),
+        r#"{"lang":"en","segs":[{"t":0,"text":"Hello"},{"t":1000,"text":"Thanks"}]}"#
+    );
+    assert_eq!(
+        String::from_utf8(named(&take["translations"][1])).unwrap(),
         r#"{"lang":"th","segs":[{"t":0,"text":"สวัสดี"},{"t":1000,"text":"ขอบคุณ"}]}"#
     );
     for (part, (t0, blocks)) in parts.iter().zip([(0, 3_000), (3_000, 40)]) {
@@ -644,7 +719,7 @@ async fn a_filing_a_restart_left_on_its_way_goes_on() {
     app.notice("city.filed").await;
     let bodies = city.bodies(&key);
     assert_eq!(bodies.len(), 2, "{:?}", bodies.keys());
-    assert_eq!(city.0.lock().unwrap().files.len(), 3);
+    assert_eq!(city.0.lock().unwrap().files.len(), 4);
     let rec = app.wait_recording(&id, |r| filed(r).is_some()).await;
     assert_eq!(filed(rec.as_ref()).unwrap().state, "city.filed");
 }
