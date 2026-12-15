@@ -3427,22 +3427,9 @@ mark.hl-noted:hover {
   border-radius: 14px;
   background: var(--sunk);
 }
-.slide {
-  position: absolute;
-  inset: 8% 10% 32%;
-  display: flex;
-  flex-direction: column;
-  gap: 6%;
-  padding: 6% 7%;
-  border-radius: 10px;
-  background: var(--raise);
-  box-shadow: var(--shadow-sm);
-}
-.slide i {
+.screen > svg {
   display: block;
-  height: 8%;
-  border-radius: 4px;
-  background: var(--line2);
+  width: 100%;
 }
 .capwin {
   position: absolute;
@@ -4431,4 +4418,178 @@ mark.hl-noted:hover {
   height: 14px;
   margin: 0 2px;
   background: var(--line2);
+}
+
+.output-settings {
+  container: outputs / inline-size;
+  background: var(--wash);
+}
+.output-settings .top {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--s-3);
+}
+.output-settings .scenes-layout {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-5);
+  padding: var(--s-5) clamp(14px, 3.5cqi, 32px) 40px;
+}
+.output-settings .scenes-preview {
+  gap: var(--s-4);
+}
+.output-settings .scenes-controls {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}
+.output-settings .scenes-row {
+  gap: var(--s-4);
+}
+.output-settings .scenes-row > div {
+  min-width: 0;
+  max-width: 100%;
+}
+.output-settings input[type='range'] {
+  width: 100%;
+  min-width: 0;
+  margin-inline: 0;
+  accent-color: var(--accent);
+}
+.output-settings .seg {
+  max-width: 100%;
+}
+.output-settings .seg-i {
+  min-width: 0;
+  padding-inline: var(--s-3);
+  overflow-wrap: anywhere;
+}
+.output-settings :is(.pill, .btn) {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.output-settings .h {
+  margin-bottom: var(--s-2);
+}
+.output-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-4);
+}
+.output-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+.output-actions .field {
+  flex: 1 1 140px;
+  width: 100%;
+  background: var(--raise);
+  border-color: var(--line2);
+  text-overflow: ellipsis;
+}
+.output-actions.presenting {
+  padding: var(--s-3);
+  background: var(--soft2);
+  border-radius: var(--r-md);
+}
+.output-actions [role='status'] {
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+  color: var(--accent);
+}
+.output-warning {
+  font-size: 13px;
+  color: var(--warn);
+}
+.output-defaults {
+  padding-top: var(--s-3);
+  border-top: 1px solid var(--line);
+}
+.output-defaults summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--ink2);
+}
+.output-defaults[open] summary {
+  margin-bottom: var(--s-4);
+}
+.output-settings .screen {
+  background: linear-gradient(135deg, var(--soft2), var(--sunk));
+  container-type: inline-size;
+}
+.output-settings .capwin {
+  container-type: normal;
+  padding: 3%;
+  gap: 6%;
+}
+.output-settings .capwin.sc-self {
+  bottom: 6%;
+  left: 7%;
+  width: 86%;
+  height: auto;
+  max-height: 80%;
+  gap: 1.25cqi;
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow);
+}
+.output-settings .capwin.sc-self .col {
+  flex: 0 1 auto;
+}
+.output-settings .capwin.sc-band {
+  height: 30%;
+}
+.output-settings .capwin.sc-stage {
+  justify-content: center;
+  padding: 5%;
+}
+.output-settings .capwin.tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.output-settings .capwin .col {
+  min-height: 0;
+  justify-content: center;
+  font-family: var(--f-read);
+  font-size: clamp(9px, calc(3.4cqi * var(--k)), 5cqi);
+}
+.output-settings .capwin.sans .col {
+  font-family: var(--f-ui);
+}
+.output-settings .capwin.sc-stage .col {
+  font-size: clamp(10px, calc(4.8cqi * var(--k)), 6cqi);
+}
+.output-settings .capwin.sc-band .col {
+  font-size: clamp(9px, calc(3.3cqi * var(--k)), 4.8cqi);
+}
+.output-settings .capwin .lg {
+  display: none;
+}
+.output-settings .capwin .col:not(:first-child) {
+  opacity: .86;
+}
+.output-settings .capwin .roll {
+  overflow-wrap: anywhere;
+  height: auto;
+  max-height: calc(var(--l) * 1.4em);
+}
+.output-settings .capwin .roll > span {
+  width: 100%;
+}
+.output-settings .capwin.sc-self .roll {
+  height: calc(var(--l) * 1.4em);
+}
+@container outputs (min-width: 660px) {
+  .output-settings .scenes-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(306px, 44%);
+  }
+  .output-settings .scenes-preview {
+    position: sticky;
+    top: var(--s-5);
+  }
 }

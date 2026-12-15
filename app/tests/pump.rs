@@ -585,7 +585,13 @@ async fn a_channel_that_panics_does_not_end_the_pump() {
     let (joins_tx, joins_rx) =
         queue::bounded::<(String, Boxed)>(&stats, "shell.joins", SHELL_JOINS_MSGS, Full::Wait);
 
-    let _kept = pump::start(&shell, outlet, joins_rx, |_| {}, |_| CaptionWindow::Ok);
+    let _kept = pump::start(
+        &shell,
+        outlet,
+        joins_rx,
+        |_| {},
+        pump::CaptionOutput::Web(Box::new(|_| CaptionWindow::Ok)),
+    );
     tokio::time::sleep(Duration::from_millis(10)).await;
     let states_after_open = seen.of("part.state").len();
 
@@ -643,12 +649,12 @@ async fn a_pump_that_dies_is_started_again_and_no_window_has_to_join_again() {
         outlet,
         joins_rx,
         |_| {},
-        move |_show| {
+        pump::CaptionOutput::Web(Box::new(move |_show| {
             if panic_flag.swap(false, Ordering::SeqCst) {
                 panic!("test injected pump panic in captions callback");
             }
             CaptionWindow::Ok
-        },
+        })),
     );
 
     let main = RecordingSink::new();

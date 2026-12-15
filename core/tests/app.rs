@@ -154,6 +154,7 @@ fn commands_that_need_a_person_are_listed_in_one_table() {
         (Command::Update, false),
         (Command::OwnKey { service: "soniox".into(), key: None }, false),
         (Command::Captions { show: true }, false),
+        (Command::CaptionLock { locked: true }, false),
         (
             Command::CaptionGeometry {
                 scene: CaptionScene::Band,
@@ -3001,6 +3002,28 @@ async fn a_diagnosis_says_who_signs_and_never_which_did() {
         assert!(!raw.contains("did:key:"), "did:key leaked into {}", file.display());
     }
     assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn locking_personal_captions_preserves_the_projector_and_recent_drag() {
+    let _store = STORE.lock().await;
+    store(false);
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut app = App::start(dir.path());
+    let mut setup = app.until(|_| true).await.setup.clone();
+    setup.caption.scene = CaptionScene::Stage;
+    app.send(Command::Setup { setup });
+    let rect = WindowRect { x: -320, y: 300, width: 800, height: 180 };
+    app.send(Command::CaptionGeometry { scene: CaptionScene::SelfView, rect });
+    app.send(Command::CaptionLock { locked: true });
+    let locked = app.until(|s| s.setup.caption.scenes.self_view.click_through).await;
+    assert!(!locked.captions);
+    assert_eq!(locked.setup.caption.scene, CaptionScene::Stage);
+    assert_eq!(locked.setup.caption.scenes.self_view.geometry, Some(rect));
+    assert!(!locked.setup.caption.scenes.stage.click_through);
+    app.send(Command::CaptionLock { locked: false });
+    let unlocked = app.until(|s| !s.setup.caption.scenes.self_view.click_through).await;
+    assert_eq!(unlocked.setup.caption.scenes.self_view.geometry, Some(rect));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -70,7 +70,7 @@ ZuTalk 的毛病从来不是「数据错」，而是「流动停了」：录得�
 - `settings.json`：
   - 下一场录音的设置（说的语言、字幕语言、声源、选中的主题）；
   - 界面语言、明暗、音频留多久；
-  - 字幕窗在每种场合下的样式：行数、字号、背景、字体、位置、置顶、锁定、自动隐去。（**P5-03 已做**：`Setup.caption: CaptionPrefs` 固定 4 场合 `self_view`/`band`/`stage`/`facing` 与 `Setup.city` 落盘 `settings.json`，旧配置向后兼容。）
+  - 字幕窗按场合保存行数、字号、背景、字体、位置、置顶、锁定与自动隐去偏好。**P5-03 已做**。`Setup.caption` 的三套样式 `self_view`、`band`、`stage` 与 `Setup.city` 存入 `settings.json`。macOS 的个人窗与观众投屏可独立使用，投屏须每场手动开始。
 - 秘密：照旧放在一处。macOS 上是 `Secrets/secrets.json`。
 
 ### 2.3 信号（只留最新值；重新订阅时立即拿到当前值）
@@ -169,7 +169,7 @@ ZuTalk 的毛病从来不是「数据错」，而是「流动停了」：录得�
 | 身份 · 需要时才问 / 扫码 / 核对数字 / 新建身份 | 命令 SignIn、Create、Recover；状态里的登录进度。只在按下要登录的功能时弹出（§2.7），录音不要登录 | id | P4（不登录也能录：P1） |
 | 状态一览 | 每个状态都是数据，不是临时提示（§4.3） | 全部 | 贯穿 |
 | 设计语言 | 白纸表示只在本机，色带表示对外；颜色、字体、动效 | ui/ds | P3 |
-| 字幕窗 · 近看 / 场合与设置 | 信号 `Frame`；设备偏好里的样式；窗口的大小、位置、穿透点击、全屏 | shell/windows、ui/captions | P3 + P5 |
+| 字幕窗 · 自己看 / 观众 | 最新 `Frame`、样式、位置、穿透点击、投屏目标与显示语言 | macOS 用 app/src/native.rs、app/native，其他桌面用 shell/windows、ui/captions | P3 + P5 |
 | 观众手机 · 现场字幕 / 字幕结束 | 房间槽里的 `Frame`（密文）、`gone` | ui/viewer、server | P5 |
 
 ---
@@ -345,7 +345,7 @@ core/src/
     hub.rs              命令 → 小状态 + 副作用（交给工作线程）
     proto.rs            Command / Query / Event / Shell 状态 / 信号类型（ts-rs 生成）
 app/src/                外壳
-  main.rs  pump.rs（信号 → Channel）  windows.rs（字幕窗的大小、位置、穿透点击、舞台全屏）
+  main.rs  pump.rs（信号 → Channel 与原生字幕输出）  native.rs（macOS 字幕桥接）  windows.rs（其他桌面的字幕窗与共用窗口逻辑）
   updates.rs
 ui/                     见 §6
 server/src/

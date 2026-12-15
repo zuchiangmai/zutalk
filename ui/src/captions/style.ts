@@ -274,9 +274,10 @@ export function reconcileFollowing(
   previous: ScrollMetrics,
   current: ScrollMetrics,
 ): boolean {
-  if (current.distanceFromBottom <= LIVE_EDGE_DISTANCE_PX) return true;
   if (current.contentHeight < previous.contentHeight - 1) return wasFollowing;
-  if (current.offsetY < previous.offsetY - 1) return false;
+  if (current.offsetY < previous.offsetY - 1 && current.distanceFromBottom > 1) return false;
+  if (current.distanceFromBottom <= 1 ||
+      (current.offsetY > previous.offsetY && current.distanceFromBottom <= LIVE_EDGE_DISTANCE_PX)) return true;
   return wasFollowing;
 }
 

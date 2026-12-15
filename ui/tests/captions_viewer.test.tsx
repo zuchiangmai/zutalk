@@ -825,11 +825,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
       const { container, rerender } = render(
         <LiveCaptions columns={[col28]} layout="Audience" />,
       );
-      expect(rafQueue.size).toBe(1);
-
-      act(() => {
-        stepFrame(2_000);
-      });
+      expect(rafQueue.size).toBe(0);
       const shownBeforeRoll = container.querySelector('.cap-tail')!.textContent!;
       expect(shownBeforeRoll).toContain('w15');
       expect(shownBeforeRoll).toContain('w26');
@@ -840,6 +836,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
       };
       rerender(<LiveCaptions columns={[col29]} layout="Audience" />);
 
+      expect(rafQueue.size).toBe(1);
       const shownImmediatelyAfterRoll = container.querySelector('.cap-tail')!.textContent!;
       expect(shownImmediatelyAfterRoll).toContain('w15');
       expect(shownImmediatelyAfterRoll).toContain('w26');
@@ -970,4 +967,49 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
       localStorage.removeItem('zutalk.viewer.theme');
     }
   });
+});
+
+it('holds a short upward scroll until the user returns to live captions', () => {
+  const props = {
+    outbound: false, onToggleMode: vi.fn(),
+    onClose: vi.fn(), onReconnect: vi.fn(), session: makeSession(),
+  };
+  const first = { t_audio: 100, columns: makeColumns() };
+  const next = { t_audio: 200, columns: [{ ...makeColumns()[1], tail: { speaker: '', text: 'Back live', units: [] } }] };
+  const { container, rerender } = render(<CaptionsWindowView mode="Audience" {...props} frame={first} />);
+  const canvas = container.querySelector('.cap-canvas')!;
+  Object.defineProperties(canvas, { scrollHeight: { value: 500 }, clientHeight: { value: 300 } });
+  fireEvent.scroll(canvas, { target: { scrollTop: 200 } });
+  fireEvent.scroll(canvas, { target: { scrollTop: 168 } });
+  rerender(<CaptionsWindowView mode="Audience" {...props} frame={next} />);
+  expect(canvas.textContent).toContain('city in memory');
+  expect(canvas.textContent).not.toContain('Back live');
+  fireEvent.click(screen.getByText('Jump to latest'));
+  expect(canvas.textContent).toContain('Back live');
+});
+
+it('does not keep the window awake for identical words at a later audio time', () => {
+  vi.useFakeTimers();
+  const prefs = updateActiveStyle(structuredClone(DEFAULT_CAPTION_PREFS), { auto_hide: true });
+  const view = (t_audio: number) => <CaptionsWindowView prefs={prefs} mode="Audience"
+    frame={{ t_audio, columns: makeColumns() }} outbound={false} onToggleMode={vi.fn()}
+    onClose={vi.fn()} onReconnect={vi.fn()} />;
+  const { container, rerender } = render(view(100));
+  act(() => vi.advanceTimersByTime(9000));
+  rerender(view(9100));
+  act(() => vi.advanceTimersByTime(1500));
+  expect(container.querySelector('[data-window="captions"]')?.getAttribute('data-quiet')).toBe('true');
+});
+
+it('shows the current text immediately on reopen and on a first-word correction', () => {
+  restoreDom();
+  restoreDom = installDomMocks({ reducedMotion: false });
+  const view = (text: string) => <LiveCaptions layout="Reading" columns={[{
+    language: 'zh', rate: 5, health: { is: 'Live' }, lines: [],
+    tail: { speaker: '', text, units: Array.from(text, (_, i) => i + 1) },
+  }]} />;
+  const { container, rerender } = render(view('他刚刚走到了河边'));
+  expect(container.textContent).toContain('他刚刚走到了河边');
+  rerender(view('她刚刚走到了河边'));
+  expect(container.textContent).toContain('她刚刚走到了河边');
 });

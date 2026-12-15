@@ -26,6 +26,8 @@ export const KEEP_LINES_BY_LAYOUT = {
 
 export type CaptionLayout = keyof typeof KEEP_LINES_BY_LAYOUT;
 
+const MAX_ANIMATED_UNITS = 3;
+
 type RevealMark = {
   rawTail: Caption;
   tail: Caption;
@@ -196,7 +198,10 @@ export function LiveCaptions({
               col.tail,
             )
           : 0;
-      const from = Math.min(col.tail.units.length, Math.max(rawFrom, tailFrom));
+      const end = col.tail.units.length;
+      const appended = prev && rawCol.tail.text.startsWith(prev.rawTail.text);
+      const progress = Math.max(rawFrom, tailFrom);
+      const from = !appended || end - progress > MAX_ANIMATED_UNITS ? end : Math.min(end, progress);
       next.set(col.language, {
         rawTail: rawCol.tail,
         tail: col.tail,

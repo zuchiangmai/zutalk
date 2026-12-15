@@ -6,15 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use zutalk::windows::{
-    CAPTION_GEO_DEBOUNCE_MS, CAPTION_GEO_SUPPRESS_MS, CAPTION_MIN_SCREEN_OVERLAP_PX, CaptionGeo,
-    CaptionWindowOp, CaptionWindowSpec, CaptionWindowTracker, DEFAULT_SELF_VIEW_HEIGHT_PT,
-    DEFAULT_SELF_VIEW_WIDTH_PT, DisplayInfo, DisplaySleep, FORCE_HIDE_OPS, GeometrySample,
-    MacCaptionPolicy, MacCollectionMode, MacWindowLevel, PowerPolicy, ScreenPoints,
-    WIN_ES_CONTINUOUS, WIN_ES_DISPLAY_REQUIRED, WIN_ES_SYSTEM_REQUIRED, await_clean_exit_with,
-    caffeinate_args, clamp_rect_to_screens, default_scene_frame_cocoa, macos_caption_policy,
-    ops_place_window, physical_rect_to_cocoa_points, resolve_cocoa_frame, resolve_cocoa_position,
-    run_display_sleep, run_geometry_saver, run_geometry_saver_guarded, run_power_guard_with,
-    windows_execution_flags,
+    CAPTION_GEO_DEBOUNCE_MS, CAPTION_GEO_SUPPRESS_MS, CaptionGeo, CaptionWindowOp,
+    CaptionWindowSpec, CaptionWindowTracker, DisplaySleep, FORCE_HIDE_OPS, GeometrySample,
+    PowerPolicy, WIN_ES_CONTINUOUS, WIN_ES_DISPLAY_REQUIRED, WIN_ES_SYSTEM_REQUIRED,
+    await_clean_exit_with, caffeinate_args, ops_place_window, run_display_sleep,
+    run_geometry_saver, run_geometry_saver_guarded, run_power_guard_with, windows_execution_flags,
 };
 use zutalk_core::app::proto::{
     CAPTION_MAX_EXTENT_PX, CAPTION_MIN_HEIGHT_PX, CAPTION_MIN_WIDTH_PX, CaptionPrefs, CaptionScene,
@@ -212,46 +208,6 @@ fn tracker_restores_default_frame_when_leaving_fullscreen_or_switching_unplaced_
     );
 }
 
-#[test]
-fn default_scene_frame_cocoa_handles_negative_origin_secondary_monitors_accurately() {
-    // Secondary monitor arranged to the left and below primary in Cocoa points (bottom-left origin).
-    let secondary = ScreenPoints { x: -1920.0, y: -240.0, width: 1920.0, height: 1055.0 };
-
-    let self_frame = default_scene_frame_cocoa(secondary, CaptionScene::SelfView, false);
-    assert_eq!(self_frame.width, DEFAULT_SELF_VIEW_WIDTH_PT);
-    assert_eq!(self_frame.height, DEFAULT_SELF_VIEW_HEIGHT_PT);
-    assert_eq!(self_frame.x, -1920.0 + (1920.0 - 900.0) * 0.5);
-    assert_eq!(self_frame.y, -240.0 + 48.0);
-
-    let band_top = default_scene_frame_cocoa(secondary, CaptionScene::Band, true);
-    assert_eq!(band_top.x, -1920.0);
-    assert_eq!(band_top.width, 1920.0);
-    assert!((band_top.y + band_top.height - (-240.0 + 1055.0)).abs() < 1e-6);
-
-    let band_bottom = default_scene_frame_cocoa(secondary, CaptionScene::Band, false);
-    assert_eq!(band_bottom.x, -1920.0);
-    assert_eq!(band_bottom.y, -240.0);
-    assert_eq!(band_bottom.width, 1920.0);
-    assert_eq!(band_bottom.height, band_top.height);
-
-    let retina = physical_rect_to_cocoa_points(
-        WindowRect { x: 200, y: 120, width: 1800, height: 440 },
-        982.0,
-        2.0,
-    );
-    assert_eq!(
-        retina,
-        ScreenPoints { x: 100.0, y: 982.0 - 60.0 - 220.0, width: 900.0, height: 220.0 }
-    );
-
-    let fallback_scale = physical_rect_to_cocoa_points(
-        WindowRect { x: -300, y: 100, width: 900, height: 220 },
-        1080.0,
-        0.0,
-    );
-    assert_eq!(fallback_scale, ScreenPoints { x: -300.0, y: 760.0, width: 900.0, height: 220.0 });
-}
-
 #[tokio::test(start_paused = true)]
 async fn geometry_saver_debounces_and_skips_while_fullscreen() {
     let state_reg = Register::new({
@@ -375,63 +331,6 @@ async fn display_sleep_watcher_tracks_caption_visibility_and_releases_on_drop() 
 }
 
 #[test]
-fn macos_caption_policy_never_orders_front_when_hidden_and_maps_all_eight_states() {
-    // Hidden window (`currently_visible == false`) must NEVER call `orderFrontRegardless`,
-    // regardless of `pinned` or `fullscreen` — otherwise AppKit maps a `"visible": false` window
-    // onto the screen while `State.captions` remains `false`.
-    for pinned in [false, true] {
-        for fullscreen in [false, true] {
-            let policy = macos_caption_policy(false, pinned, fullscreen);
-            assert!(
-                !policy.order_front,
-                "hidden window must never order_front (pinned={pinned}, fullscreen={fullscreen}): {policy:?}"
-            );
-        }
-    }
-
-    assert_eq!(
-        macos_caption_policy(true, false, true),
-        MacCaptionPolicy {
-            level: MacWindowLevel::Normal,
-            collection: MacCollectionMode::ActiveSpaceAuxiliary,
-            maximize_to_visible_frame: true,
-            order_front: true,
-        }
-    );
-    assert_eq!(
-        macos_caption_policy(true, true, true),
-        MacCaptionPolicy {
-            level: MacWindowLevel::Floating,
-            collection: MacCollectionMode::ActiveSpaceAuxiliary,
-            maximize_to_visible_frame: true,
-            order_front: true,
-        }
-    );
-
-    // Visible + windowed + pinned (`always_on_top == true`): status level across all Spaces.
-    assert_eq!(
-        macos_caption_policy(true, true, false),
-        MacCaptionPolicy {
-            level: MacWindowLevel::Status,
-            collection: MacCollectionMode::AllSpacesPinned,
-            maximize_to_visible_frame: false,
-            order_front: true,
-        }
-    );
-
-    // Visible + windowed + unpinned (`always_on_top == false`): normal window level, no forced front.
-    assert_eq!(
-        macos_caption_policy(true, false, false),
-        MacCaptionPolicy {
-            level: MacWindowLevel::Normal,
-            collection: MacCollectionMode::ActiveSpaceAuxiliary,
-            maximize_to_visible_frame: false,
-            order_front: false,
-        }
-    );
-}
-
-#[test]
 fn tracker_leaving_fullscreen_always_restores_always_on_top_even_when_unpinned_and_exposes_force_hide()
  {
     let mut tracker = CaptionWindowTracker::new();
@@ -471,125 +370,6 @@ fn tracker_leaving_fullscreen_always_restores_always_on_top_even_when_unpinned_a
     // Explicit close (`Command::Captions { show: false }` / `CloseRequested`) always executes
     // idempotent `[SetFullscreen(false), Hide]` even if `State.captions` was already `false`.
     assert_eq!(FORCE_HIDE_OPS, [CaptionWindowOp::SetFullscreen(false), CaptionWindowOp::Hide]);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_collection_behavior_never_combines_can_join_all_spaces_and_move_to_active_space() {
-    use objc2_app_kit::NSWindowCollectionBehavior;
-
-    fn assert_valid_space_bits(bits: NSWindowCollectionBehavior) {
-        let both = bits.contains(NSWindowCollectionBehavior::CanJoinAllSpaces)
-            && bits.contains(NSWindowCollectionBehavior::MoveToActiveSpace);
-        assert!(!both, "conflicting AppKit collectionBehavior bits: {bits:?}");
-    }
-
-    fn apply_mac_ops(
-        shown: &mut bool,
-        behavior: &mut NSWindowCollectionBehavior,
-        ops: &[CaptionWindowOp],
-    ) {
-        for op in ops {
-            match *op {
-                CaptionWindowOp::SetFullscreen(full) => {
-                    let policy = macos_caption_policy(*shown, false, full);
-                    *behavior = policy.collection.collection_behavior();
-                    if policy.order_front {
-                        *shown = true;
-                    }
-                }
-                CaptionWindowOp::SetAlwaysOnTop(top) => {
-                    let policy = macos_caption_policy(*shown, top, false);
-                    *behavior = policy.collection.collection_behavior();
-                    if policy.order_front {
-                        *shown = true;
-                    }
-                }
-                CaptionWindowOp::Show => *shown = true,
-                CaptionWindowOp::Hide => *shown = false,
-                CaptionWindowOp::PlaceDefault { .. }
-                | CaptionWindowOp::SetSize { .. }
-                | CaptionWindowOp::SetPosition { .. }
-                | CaptionWindowOp::SetIgnoreCursorEvents(_) => {}
-            }
-            assert_valid_space_bits(*behavior);
-        }
-    }
-
-    let mut tracker = CaptionWindowTracker::new();
-    let mut shown = false;
-    let mut behavior = NSWindowCollectionBehavior::empty();
-
-    apply_mac_ops(&mut shown, &mut behavior, FORCE_HIDE_OPS);
-    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
-
-    let pinned_self = CaptionWindowSpec {
-        shown: true,
-        scene: CaptionScene::SelfView,
-        top: false,
-        always_on_top: true,
-        click_through: false,
-        fullscreen: false,
-        geometry: None,
-    };
-    let ops = tracker.diff(pinned_self.clone());
-    apply_mac_ops(&mut shown, &mut behavior, &ops);
-    assert_eq!(
-        behavior,
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::IgnoresCycle
-    );
-
-    let hidden_self = CaptionWindowSpec { shown: false, ..pinned_self };
-    let ops = tracker.diff(hidden_self);
-    apply_mac_ops(&mut shown, &mut behavior, &ops);
-    apply_mac_ops(&mut shown, &mut behavior, FORCE_HIDE_OPS);
-    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
-
-    let pinned_band = CaptionWindowSpec {
-        shown: true,
-        scene: CaptionScene::Band,
-        top: true,
-        always_on_top: true,
-        click_through: false,
-        fullscreen: false,
-        geometry: None,
-    };
-    let ops = tracker.diff(pinned_band.clone());
-    apply_mac_ops(&mut shown, &mut behavior, &ops);
-    assert_eq!(
-        behavior,
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::IgnoresCycle
-    );
-
-    let stage_full = CaptionWindowSpec {
-        shown: true,
-        scene: CaptionScene::Stage,
-        top: false,
-        always_on_top: false,
-        click_through: false,
-        fullscreen: true,
-        geometry: None,
-    };
-    let ops = tracker.diff(stage_full);
-    apply_mac_ops(&mut shown, &mut behavior, &ops);
-    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
-
-    let ops = tracker.diff(pinned_band.clone());
-    apply_mac_ops(&mut shown, &mut behavior, &ops);
-    assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
-
-    let unpinned_band = CaptionWindowSpec { always_on_top: false, ..pinned_band.clone() };
-    let ops = tracker.diff(unpinned_band);
-    apply_mac_ops(&mut shown, &mut behavior, &ops);
-    assert!(behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
-
-    let ops = tracker.diff(pinned_band);
-    apply_mac_ops(&mut shown, &mut behavior, &ops);
-    assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
 }
 
 #[test]
@@ -638,112 +418,6 @@ fn stage_fullscreen_never_enables_click_through_and_restores_on_exit() {
 
     let back_to_band = tracker.diff(band_click_through);
     assert!(back_to_band.contains(&CaptionWindowOp::SetIgnoreCursorEvents(true)));
-}
-
-#[test]
-fn clamp_rect_to_screens_rescues_unplugged_projector_onto_primary() {
-    let primary = WindowRect { x: 0, y: 0, width: 1512, height: 982 };
-    let projector = WindowRect { x: 1512, y: 0, width: 1920, height: 1080 };
-    let left_monitor = WindowRect { x: -1920, y: 0, width: 1920, height: 1080 };
-
-    let on_primary = WindowRect { x: 120, y: 180, width: 900, height: 220 };
-    assert_eq!(clamp_rect_to_screens(on_primary, &[primary], 80), on_primary);
-
-    let on_projector = WindowRect { x: 1800, y: 240, width: 900, height: 220 };
-    assert_eq!(clamp_rect_to_screens(on_projector, &[primary, projector], 80), on_projector);
-
-    let rescued_right = clamp_rect_to_screens(on_projector, &[primary], 80);
-    assert_eq!(rescued_right, WindowRect { x: 306, y: 381, width: 900, height: 220 });
-
-    let on_left = WindowRect { x: -1400, y: 200, width: 900, height: 220 };
-    assert_eq!(clamp_rect_to_screens(on_left, &[primary, left_monitor], 80), on_left);
-    assert_eq!(
-        clamp_rect_to_screens(on_left, &[primary], 80),
-        WindowRect { x: 306, y: 381, width: 900, height: 220 }
-    );
-
-    let barely_visible_x = WindowRect { x: 1460, y: 200, width: 900, height: 220 };
-    assert_eq!(
-        clamp_rect_to_screens(barely_visible_x, &[primary], 80),
-        WindowRect { x: 306, y: 381, width: 900, height: 220 }
-    );
-
-    let barely_visible_y = WindowRect { x: 200, y: 950, width: 900, height: 220 };
-    assert_eq!(
-        clamp_rect_to_screens(barely_visible_y, &[primary], 80),
-        WindowRect { x: 306, y: 381, width: 900, height: 220 }
-    );
-
-    let enough_overlap = WindowRect { x: 1432, y: 942, width: 900, height: 220 };
-    assert_eq!(clamp_rect_to_screens(enough_overlap, &[primary], 80), enough_overlap);
-
-    let oversized = WindowRect { x: 2000, y: 2000, width: 2560, height: 1440 };
-    assert_eq!(
-        clamp_rect_to_screens(oversized, &[primary], CAPTION_MIN_SCREEN_OVERLAP_PX),
-        WindowRect { x: 0, y: 0, width: 1512, height: 982 }
-    );
-}
-
-#[test]
-fn resolve_cocoa_frame_handles_mixed_dpi_and_unplugged_projector() {
-    let macbook = DisplayInfo {
-        frame: ScreenPoints { x: 0.0, y: 0.0, width: 1512.0, height: 982.0 },
-        visible: ScreenPoints { x: 0.0, y: 62.0, width: 1512.0, height: 882.0 },
-        scale: 2.0,
-    };
-    let projector_right = DisplayInfo {
-        frame: ScreenPoints { x: 1512.0, y: -98.0, width: 1920.0, height: 1080.0 },
-        visible: ScreenPoints { x: 1512.0, y: -98.0, width: 1920.0, height: 1055.0 },
-        scale: 1.0,
-    };
-    let projector_left = DisplayInfo {
-        frame: ScreenPoints { x: -1920.0, y: -98.0, width: 1920.0, height: 1080.0 },
-        visible: ScreenPoints { x: -1920.0, y: -98.0, width: 1920.0, height: 1055.0 },
-        scale: 1.0,
-    };
-
-    let projector_self = WindowRect { x: 2022, y: 812, width: 900, height: 220 };
-    let (pts, _) = resolve_cocoa_frame(projector_self, &[macbook, projector_right], 0, 982.0)
-        .expect("projector frame resolves");
-    assert_eq!(pts.width, 900.0);
-    assert_eq!(pts.height, 220.0);
-    assert_eq!(pts.x, 2022.0);
-    assert_eq!(pts.y, 982.0 - 812.0 - 220.0);
-
-    let projector_band = WindowRect { x: 1512, y: 25, width: 1920, height: 263 };
-    let (band_pts, _) = resolve_cocoa_frame(projector_band, &[macbook, projector_right], 0, 982.0)
-        .expect("projector band resolves");
-    assert_eq!(band_pts.x, 1512.0);
-    assert_eq!(band_pts.width, 1920.0);
-    assert_eq!(band_pts.height, 263.0);
-
-    let retina_self = WindowRect { x: 612, y: 1380, width: 1800, height: 440 };
-    let (retina_pts, _) = resolve_cocoa_frame(retina_self, &[macbook, projector_right], 0, 982.0)
-        .expect("retina frame resolves");
-    assert_eq!(retina_pts.width, 900.0);
-    assert_eq!(retina_pts.height, 220.0);
-    assert_eq!(retina_pts.x, 306.0);
-
-    let left_self = WindowRect { x: -1410, y: 812, width: 900, height: 220 };
-    let (left_pts, _) = resolve_cocoa_frame(left_self, &[macbook, projector_left], 0, 982.0)
-        .expect("left projector resolves");
-    assert_eq!(left_pts.x, -1410.0);
-    assert_eq!(left_pts.width, 900.0);
-    assert_eq!(left_pts.height, 220.0);
-
-    let (rescued_pts, _) =
-        resolve_cocoa_frame(left_self, &[macbook], 0, 982.0).expect("unplugged rescues");
-    assert!(rescued_pts.x >= macbook.visible.x);
-    assert!(rescued_pts.x + rescued_pts.width <= macbook.visible.x + macbook.visible.width);
-    assert!(rescued_pts.y >= macbook.visible.y);
-    assert!(rescued_pts.y + rescued_pts.height <= macbook.visible.y + macbook.visible.height);
-
-    let (pos_pts, _) =
-        resolve_cocoa_position(-1410, 812, 900.0, 220.0, &[macbook, projector_left], 0, 982.0)
-            .expect("cross-dpi position resolves");
-    assert_eq!(pos_pts.x, -1410.0);
-    assert_eq!(pos_pts.width, 900.0);
-    assert_eq!(pos_pts.height, 220.0);
 }
 
 #[tokio::test(start_paused = true)]

@@ -4,6 +4,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod native;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -58,12 +61,27 @@ async fn dispatch(
     app: tauri::AppHandle,
     core: State<'_, Core>,
 ) -> Result<(), String> {
-    let force_hide = matches!(command, Command::Captions { show: false });
-    let res = core.send(command).map_err(str::to_owned);
-    if force_hide {
-        let _ = windows::hide_captions(&app); // dropped: idempotent OS hide reconciles desynced window when state.captions is already false
+    #[cfg(not(target_os = "macos"))]
+    if matches!(command, Command::Captions { show: false }) {
+        let _ = windows::hide_captions(&app); // dropped: the webview may already be gone
     }
-    res
+    #[cfg(target_os = "macos")]
+    let _ = app; // dropped: native panels observe the resulting application state
+    core.send(command).map_err(str::to_owned)
+}
+
+#[tauri::command]
+async fn caption_output(
+    window: WebviewWindow,
+    action: serde_json::Value,
+) -> Result<(), &'static str> {
+    #[cfg(target_os = "macos")]
+    if window.label() == "main" {
+        return native::output(window.app_handle().clone(), action).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, action); // dropped: only the native Mac presenter accepts this control
+    Err("captions.output")
 }
 
 #[tauri::command]
@@ -95,6 +113,13 @@ async fn drawn(
 }
 
 fn main() {
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = {
+        let mut native = context;
+        native.config_mut().app.windows.retain(|window| window.label != "captions");
+        native
+    };
     let built = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init()) // the paths of an import and an export
         // For the core alone: the page has no permission to the clipboard through it.
@@ -169,18 +194,25 @@ fn main() {
             app.manage(core);
             app.manage(ui_vitals);
             app.manage(outlet.state.clone());
+            #[cfg(not(target_os = "macos"))]
             let state_reading = outlet.state.clone();
             let sleep_reading = outlet.state.clone();
             let sleep_session = outlet.session.clone();
             let _ = app.manage(outlet.session.clone()); // dropped: `false` only if one was managed already
             let handle_pushed = app.handle().clone();
-            let handle_captions = app.handle().clone();
+            #[cfg(target_os = "macos")]
+            let output = native::install(app.handle(), &outlet)?;
+            #[cfg(not(target_os = "macos"))]
+            let output = {
+                let handle = app.handle().clone();
+                pump::CaptionOutput::Web(Box::new(move |ops| windows::apply_captions(&handle, ops)))
+            };
             let _kept = pump::start(
                 &shell,
                 outlet,
                 joins_rx,
                 move |seq| handle_pushed.state::<Core>().pushed(seq),
-                move |ops| windows::apply_captions(&handle_captions, ops),
+                output,
             );
             if let Some(main_win) = app.get_webview_window("main") {
                 windows::sync_macos_webview_bounds(&main_win);
@@ -192,11 +224,6 @@ fn main() {
                         windows::sync_macos_webview_bounds(&main_win_resize);
                     }
                     WindowEvent::CloseRequested { api, .. } => {
-                        let _ = windows::hide_captions(&main_close_handle); // dropped: immediate idempotent OS hide when main window closes
-                        let sent = main_close_handle
-                            .state::<Core>()
-                            .send(Command::Captions { show: false });
-                        let _ = sent; // dropped: core closed on exit
                         #[cfg(target_os = "macos")]
                         {
                             api.prevent_close();
@@ -204,6 +231,11 @@ fn main() {
                         }
                         #[cfg(not(target_os = "macos"))]
                         {
+                            let _ = windows::hide_captions(&main_close_handle); // dropped: immediate idempotent OS hide when main window closes
+                            let sent = main_close_handle
+                                .state::<Core>()
+                                .send(Command::Captions { show: false });
+                            let _ = sent; // dropped: core closed on exit
                             let recording_active = main_close_handle
                                 .try_state::<Reading<Option<Session>>>()
                                 .is_some_and(|s| s.now().1.is_some());
@@ -218,6 +250,7 @@ fn main() {
                         }
                     }
                     WindowEvent::Destroyed => {
+                        #[cfg(not(target_os = "macos"))]
                         let _ = windows::hide_captions(&main_close_handle); // dropped: hide captions if main window is destroyed
                         let sent = main_close_handle
                             .state::<Core>()
@@ -227,8 +260,8 @@ fn main() {
                     _ => {}
                 });
             }
+            #[cfg(not(target_os = "macos"))]
             if let Some(cap_win) = app.get_webview_window("captions") {
-                windows::prepare_captions_window(&cap_win);
                 let (geo, geo_rx) = windows::CaptionGeo::new();
                 let _ = app.manage(geo.clone()); // dropped: `false` only if one was managed already
                 let close_handle = app.handle().clone();
@@ -306,12 +339,13 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             dispatch,
+            caption_output,
             subscribe,
             drawn,
             query,
             zutalk::diagnostics::diagnostic_file
         ])
-        .build(tauri::generate_context!());
+        .build(context);
     match built {
         // On clean exit while recording or hosting, stop cleanly before exiting; always flush logs.
         Ok(app) => {
@@ -340,6 +374,9 @@ fn main() {
                                 )
                                 .is_ok()
                             {
+                                #[cfg(target_os = "macos")]
+                                native::shutdown();
+                                #[cfg(not(target_os = "macos"))]
                                 let _ = windows::hide_captions(handle); // dropped: ensure captions overlay hides on app exit
                                 let core = handle.state::<Core>();
                                 let mut session = handle

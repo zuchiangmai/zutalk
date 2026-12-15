@@ -8,6 +8,8 @@ import {
   langName,
   langSource,
   send,
+  sessionSource,
+  useQuery,
   stateSource,
   t,
   useSource,
@@ -27,39 +29,41 @@ import {
   sizeScale,
   updateActiveStyle,
 } from '../captions/style';
+import { captionOutput, captionOutputsSource } from '../bus/captionOutputs';
+import { OutputControls, OutputStatus, selectedLanguages, type NativeCaptions } from './CaptionOutputs';
 import { Icon } from '../ds/icons';
 import { Button, Card, LanguagePickerMenu, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { MAX_CAPTION_COLUMNS } from './HomePage';
 
 const PREVIEW_SAMPLE: Record<string, { old: string; tail: string }> = {
-  zh: {
-    old: '下个月，共享厨房想从每周三天开到五天。',
-    tail: '需要再多四位愿意排班的人。',
-  },
-  en: {
-    old: 'Next month, the shared kitchen hopes to open five days a week. ',
-    tail: 'We need four more people willing to take shifts.',
-  },
-  th: {
-    old: 'เดือนหน้า ครัวรวมอยากเปิดสัปดาห์ละห้าวัน ',
-    tail: 'เราต้องการคนเข้าเวรเพิ่มอีกสี่คน',
-  },
-  ja: {
-    old: '来月から共有キッチンを週五日開けたいです。',
-    tail: 'シフトに入れる人があと四人必要です。',
-  },
-  ko: {
-    old: '다음 달부터 공유 주방을 주 5일로 운영하려고 합니다. ',
-    tail: '당번을 맡아 줄 네 분이 더 필요합니다.',
-  },
-  ar: {
-    old: 'في الشهر القادم نأمل فتح المطبخ المشترك خمسة أيام. ',
-    tail: 'نحتاج إلى أربعة أشخاص إضافيين للمناوبات.',
-  },
+  en: { old: 'We set out at dawn.', tail: 'A boat glides by.' },
+  zh: { old: '天刚亮，我们就出发了。', tail: '一艘小船缓缓驶过。' },
+  ja: { old: '夜明けに出発した。', tail: '小舟がゆっくりと通る。' },
+  th: { old: 'เราออกเดินทางตอนรุ่งเช้า', tail: 'เรือลำเล็กแล่นผ่านไป' },
+  ko: { old: '새벽에 출발했어요.', tail: '작은 배가 지나가요.' },
+  fr: { old: 'Nous partons à l’aube.', tail: 'Une barque passe.' },
+  de: { old: 'Wir starten im Morgengrauen.', tail: 'Ein Boot gleitet vorbei.' },
+  es: { old: 'Salimos al amanecer.', tail: 'Pasa una barca.' },
+  ar: { old: 'انطلقنا عند الفجر.', tail: 'يمر قارب صغير.' },
 };
 
 function previewFor(lang: string): { old: string; tail: string } {
-  return PREVIEW_SAMPLE[lang] ?? PREVIEW_SAMPLE.en;
+  return PREVIEW_SAMPLE[lang.split('-')[0]] ?? { old: '', tail: langName(lang, lang) };
+}
+
+function Landscape() {
+  return (
+    <svg viewBox="0 0 640 400" aria-hidden="true">
+      <circle cx="470" cy="102" r="49" fill="var(--live)" opacity=".67" />
+      <path fill="var(--accent)" opacity=".20" d="M0 156Q70 130 145 159T266 157T395 150T514 136T640 98V242H0Z" />
+      <path fill="var(--accent)" opacity=".38" d="M0 109Q99 120 187 172T335 191T462 178T640 144V245H0Z" />
+      <path fill="var(--mint)" d="M0 200H640V400H0Z" />
+      <path fill="var(--c-forest-600)" d="M0 157Q88 160 151 185T307 209Q93 238 368 270T372 400H0ZM640 140Q610 151 570 180T389 211Q604 220 640 304Z" />
+      <path fill="var(--c-forest-900)" d="M0 224Q43 268 198 283T234 400H0ZM640 216Q562 226 481 246T517 321T550 400H640Z" />
+      <path fill="var(--c-forest-900)" d="M315 230h49l-8 5h-33Z" />
+      <path fill="var(--c-paper)" d="M343 193v34h-19Zm3 7v27h11Z" />
+    </svg>
+  );
 }
 
 export type CaptionScenesViewProps = {
@@ -69,9 +73,10 @@ export type CaptionScenesViewProps = {
   onSetup: (setup: Setup) => void;
   onToggleWindow: () => void;
   onBack?: () => void;
+  native?: NativeCaptions;
 };
 
-/** Pure props 4-scene caption settings panel with 16:10 live desktop preview (`CaptionScenes.dc.html`). */
+/** Native outputs share style presets with the standalone caption window on other desktops. */
 export function CaptionScenesView({
   setup,
   languages,
@@ -79,11 +84,20 @@ export function CaptionScenesView({
   onSetup,
   onToggleWindow,
   onBack,
+  native,
 }: CaptionScenesViewProps) {
-  const prefs = setup.caption;
-  const style = activeStyle(prefs);
+  const [role, setRole] = useState<'personal' | 'audience'>('personal');
+  const [presentation, setPresentation] = useState<'Band' | 'Stage'>('Band');
+  const audience = role === 'audience';
+  const scene = audience ? native?.outputs.audience?.scene ?? presentation : 'SelfView';
+  const prefs: Setup['caption'] = native ? { ...setup.caption, scene } : setup.caption;
+  const savedStyle = activeStyle(prefs);
+  const style = native ? { ...savedStyle, fullscreen: scene === 'Stage' } : savedStyle;
   const summary = sceneSummary(prefs.scene, style);
-  const previewLangs = setup.shown.length > 0 ? setup.shown : ['zh', 'en'];
+  const stacked = native ? scene !== 'Band' : summary.stacked;
+  const previewLangs = native
+    ? selectedLanguages(native, audience)
+    : setup.shown.length > 0 ? setup.shown : ['zh', 'en'];
 
   const sceneOptions: SegOption<CaptionScene>[] = [
     { value: 'SelfView', label: t('captions.scene.SelfView') },
@@ -150,10 +164,14 @@ export function CaptionScenesView({
   };
 
   const patchStyle = (patch: Partial<typeof style>) => {
+    if (native && !audience && patch.click_through !== undefined) {
+      void send({ do: 'CaptionLock', locked: patch.click_through });
+      return;
+    }
     const normalized = patch.fullscreen ? { ...patch, click_through: false } : patch;
     onSetup({
       ...setup,
-      caption: updateActiveStyle(prefs, normalized),
+      caption: { ...setup.caption, scenes: updateActiveStyle(prefs, normalized).scenes },
     });
   };
 
@@ -174,21 +192,22 @@ export function CaptionScenesView({
     'capwin',
     style.fullscreen ? 'sc-stage' : sceneClassName(prefs.scene),
     !style.fullscreen && prefs.scene === 'Band' && style.top ? 'top' : '',
-    summary.stacked ? 'rows' : '',
+    stacked ? 'rows' : '',
+    native && stacked && previewLangs.length > 2 ? 'tiles' : '',
     style.light ? 'light' : '',
     style.sans ? 'sans' : '',
   ]
     .filter(Boolean)
     .join(' ');
 
-  const previewStyle = {
-    '--a': String(effectiveBgAlpha(style)),
+  const previewStyle: CSSProperties & Record<string, string> = {
+    '--a': native && scene === 'Stage' ? '1' : String(effectiveBgAlpha(style)),
     '--k': String(
       style.font_px != null ? style.font_px / CAPTION_FONT_DEFAULT_PX : sizeScale(style.size),
     ),
     '--l': String(summary.lines),
-    '--cnt': String(previewLangs.length),
-  } as CSSProperties;
+    '--cnt': String(Math.max(1, previewLangs.length)),
+  };
   const opacityPct = opacityPercent(style);
   const sliderFontPx = style.font_px ?? CAPTION_FONT_DEFAULT_PX;
 
@@ -201,42 +220,91 @@ export function CaptionScenesView({
   }
   const extraLangs = allLangs.filter((code) => !displayedLangs.includes(code));
 
+  const languagePicker = (
+    <div>
+      <h2 className="h">{t('s.language')}</h2>
+      <div className="set-v" role="group" aria-label={t('s.language')}>
+        {displayedLangs.map((lang) => {
+          const isOn = setup.shown.includes(lang);
+          const isLast = isOn && setup.shown.length <= 1;
+          const atCap = !isOn && setup.shown.length >= MAX_CAPTION_COLUMNS;
+          return (
+            <Pill
+              key={lang}
+              active={isOn}
+              aria-pressed={isOn}
+              disabled={isLast || atCap}
+              onClick={() => toggleLanguage(lang)}
+            >
+              {langName(lang, lang)}
+            </Pill>
+          );
+        })}
+        {extraLangs.length > 0 && setup.shown.length < MAX_CAPTION_COLUMNS && (
+          <Pill
+            add
+            aria-label={t('lang.add', t('s.language'))}
+            onClick={() => setMoreOpen((prev) => !prev)}
+          >
+            <Icon name="plus" size="s" />
+          </Pill>
+        )}
+        {moreOpen && extraLangs.length > 0 && setup.shown.length < MAX_CAPTION_COLUMNS && (
+          <LanguagePickerMenu
+            items={extraLangs.map((code) => ({
+              code,
+              nativeName: langName(code, code),
+              localizedName: langName(code),
+            }))}
+            searchLabel={t('s.language')}
+            onSelect={(code) => {
+              toggleLanguage(code);
+              setMoreOpen(false);
+            }}
+            onClose={() => setMoreOpen(false)}
+          />
+        )}
+      </div>
+    </div>
+  );
+
   return (
-    <div className="main" style={{ flex: 1 }}>
-      {onBack ? (
-        <header className="top">
+    <div className={native ? 'output-settings' : 'main'} style={{ flex: 1 }}>
+      <header className="top" style={onBack ? undefined : { padding: '16px 28px 0' }}>
+        {onBack ? (
           <Pill quiet onClick={onBack}>
             <Icon name="chevron-left" size="s" />
             {t('nav.settings')}
           </Pill>
-          <span className="spacer" />
-          <Button size="sm" variant={captionsOpen ? 'ghost' : 'primary'} onClick={onToggleWindow}>
-            <Icon name="captions" size="s" />
-            {captionsOpen ? t('captions.close') : t('captions.open')}
-          </Button>
-        </header>
-      ) : (
-        <header className="top" style={{ padding: '16px 28px 0' }}>
+        ) : (
           <h1 className="page-t" style={{ margin: 0 }}>
-            {t('captions.settings')}
+            {native ? t('live.display') : t('captions.settings')}
           </h1>
-          <span className="spacer" />
+        )}
+        <span className="spacer" />
+        {native ? (
+          <Seg
+            ariaLabel={t('live.display')}
+            options={[
+              { value: 'personal', label: t('captions.personal') },
+              { value: 'audience', label: t('host.audience') },
+            ]}
+            value={role}
+            onChange={setRole}
+          />
+        ) : (
           <Button size="sm" variant={captionsOpen ? 'ghost' : 'primary'} onClick={onToggleWindow}>
             <Icon name="captions" size="s" />
             {captionsOpen ? t('captions.close') : t('captions.open')}
           </Button>
-        </header>
-      )}
+        )}
+      </header>
 
       <div className="scenes-layout">
         <section className="scenes-preview">
+          {native && <OutputStatus {...native} />}
           <div className="screen" aria-label={t('captions.settings')}>
-            <div className="slide" aria-hidden="true">
-              <i style={{ width: '52%', height: '13%' }} />
-              <i style={{ width: '86%' }} />
-              <i style={{ width: '78%' }} />
-              <i style={{ width: '61%' }} />
-            </div>
+            <Landscape />
 
             <div className={capwinClasses} style={previewStyle} data-scene={prefs.scene}>
               {previewLangs.slice(0, MAX_CAPTION_COLUMNS).map((lang) => {
@@ -244,9 +312,9 @@ export function CaptionScenesView({
                 return (
                   <div key={lang} className="col" lang={lang}>
                     <span className="lg">{langName(lang, lang)}</span>
-                    <p className="roll">
+                    <p className="roll" dir="auto">
                       <span>
-                        <span className="o">{sample.old}</span>
+                        {summary.lines > 1 && sample.old && <span className="o">{sample.old}<br /></span>}
                         {sample.tail}
                       </span>
                     </p>
@@ -256,76 +324,45 @@ export function CaptionScenesView({
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-            <Tag>
-              {summary.stacked ? t('captions.arrange.stacked') : t('captions.arrange.side')}
-            </Tag>
-            <Tag>{t('captions.lines_badge', summary.lines)}</Tag>
-            <Tag>{t('captions.size_follows')}</Tag>
-            <span className="spacer" />
-            <span className="private">
-              <Icon name="lock" size="s" />
-              {t('captions.saved_local')}
-            </span>
-          </div>
+          {native ? (
+            <OutputControls
+              native={native}
+              scene={scene}
+              onScene={setPresentation}
+              personalOpen={captionsOpen}
+              onToggleWindow={onToggleWindow}
+            />
+          ) : (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <Tag>
+                {summary.stacked ? t('captions.arrange.stacked') : t('captions.arrange.side')}
+              </Tag>
+              <Tag>{t('captions.lines_badge', summary.lines)}</Tag>
+              <Tag>{t('captions.size_follows')}</Tag>
+              <span className="spacer" />
+              <span className="private">
+                <Icon name="lock" size="s" />
+                {t('captions.saved_local')}
+              </span>
+            </div>
+          )}
         </section>
 
         <Card className="scenes-controls">
-          <div>
-            <h2 className="h">{t('captions.scene')}</h2>
-            <Seg
-              options={sceneOptions}
-              value={prefs.scene}
-              ariaLabel={t('captions.scene')}
-              onChange={selectScene}
-            />
-          </div>
-
-          <div>
-            <h2 className="h">{t('s.language')}</h2>
-            <div className="set-v" role="group" aria-label={t('s.language')}>
-              {displayedLangs.map((lang) => {
-                const isOn = setup.shown.includes(lang);
-                const isLast = isOn && setup.shown.length <= 1;
-                const atCap = !isOn && setup.shown.length >= MAX_CAPTION_COLUMNS;
-                return (
-                  <Pill
-                    key={lang}
-                    active={isOn}
-                    aria-pressed={isOn}
-                    disabled={isLast || atCap}
-                    onClick={() => toggleLanguage(lang)}
-                  >
-                    {langName(lang, lang)}
-                  </Pill>
-                );
-              })}
-              {extraLangs.length > 0 && setup.shown.length < MAX_CAPTION_COLUMNS && (
-                <Pill
-                  add
-                  aria-label={t('lang.add', t('s.language'))}
-                  onClick={() => setMoreOpen((prev) => !prev)}
-                >
-                  <Icon name="plus" size="s" />
-                </Pill>
-              )}
-              {moreOpen && extraLangs.length > 0 && setup.shown.length < MAX_CAPTION_COLUMNS && (
-                <LanguagePickerMenu
-                  items={extraLangs.map((code) => ({
-                    code,
-                    nativeName: langName(code, code),
-                    localizedName: langName(code),
-                  }))}
-                  searchLabel={t('s.language')}
-                  onSelect={(code) => {
-                    toggleLanguage(code);
-                    setMoreOpen(false);
-                  }}
-                  onClose={() => setMoreOpen(false)}
+          {!native && (
+            <>
+              <div>
+                <h2 className="h">{t('captions.scene')}</h2>
+                <Seg
+                  options={sceneOptions}
+                  value={prefs.scene}
+                  ariaLabel={t('captions.scene')}
+                  onChange={selectScene}
                 />
-              )}
-            </div>
-          </div>
+              </div>
+              {languagePicker}
+            </>
+          )}
 
           <div className="scenes-row">
             <div>
@@ -349,7 +386,7 @@ export function CaptionScenesView({
           </div>
 
           <div className="scenes-row">
-            <div style={{ flex: 1 }}>
+            <div style={{ flex: '1 1 120px' }}>
               <h2 className="h">
                 {t('captions.size')} · {style.font_px == null ? t('captions.size.Auto') : `${sliderFontPx}px`}
               </h2>
@@ -370,32 +407,36 @@ export function CaptionScenesView({
                 )}
               </div>
             </div>
-            <div style={{ flex: 1 }}>
-              <h2 className="h">
-                {t('captions.bg_opacity')} · {opacityPct}%
-              </h2>
-              <input
-                type="range"
-                min={CAPTION_OPACITY_MIN_PCT}
-                max={CAPTION_OPACITY_MAX_PCT}
-                step={2}
-                value={opacityPct}
-                aria-label={t('captions.bg_opacity')}
-                onChange={(e) => patchStyle({ opacity: Number(e.target.value) })}
-              />
-            </div>
+            {(!native || scene !== 'Stage') && (
+              <div style={{ flex: '1 1 120px' }}>
+                <h2 className="h">
+                  {t('captions.bg_opacity')} · {opacityPct}%
+                </h2>
+                <input
+                  type="range"
+                  min={CAPTION_OPACITY_MIN_PCT}
+                  max={CAPTION_OPACITY_MAX_PCT}
+                  step={2}
+                  value={opacityPct}
+                  aria-label={t('captions.bg_opacity')}
+                  onChange={(e) => patchStyle({ opacity: Number(e.target.value) })}
+                />
+              </div>
+            )}
           </div>
 
           <div className="scenes-row">
-            <div>
-              <h2 className="h">{t('captions.bg')}</h2>
-              <Seg
-                options={bgOptions}
-                value={style.bg}
-                ariaLabel={t('captions.bg')}
-                onChange={(v) => patchStyle({ bg: v, opacity: null })}
-              />
-            </div>
+            {(!native || scene !== 'Stage') && (
+              <div>
+                <h2 className="h">{t('captions.bg')}</h2>
+                <Seg
+                  options={bgOptions}
+                  value={style.bg}
+                  ariaLabel={t('captions.bg')}
+                  onChange={(v) => patchStyle({ bg: v, opacity: null })}
+                />
+              </div>
+            )}
             <div>
               <h2 className="h">{t('captions.surface')}</h2>
               <Seg
@@ -435,21 +476,25 @@ export function CaptionScenesView({
             className="set-v"
             style={{ paddingTop: 14, borderTop: '1px solid var(--line)' }}
           >
-            <Pill
-              active={style.always_on_top}
-              aria-pressed={style.always_on_top}
-              onClick={() => patchStyle({ always_on_top: !style.always_on_top })}
-            >
-              {t('captions.flag.top')}
-            </Pill>
-            {prefs.scene !== 'Stage' && !style.fullscreen && (
-              <Pill
-                active={style.click_through}
-                aria-pressed={style.click_through}
-                onClick={() => patchStyle({ click_through: !style.click_through })}
-              >
-                {t('captions.flag.pass')}
-              </Pill>
+            {(!native || !audience) && (
+              <>
+                <Pill
+                  active={style.always_on_top}
+                  aria-pressed={style.always_on_top}
+                  onClick={() => patchStyle({ always_on_top: !style.always_on_top })}
+                >
+                  {t('captions.flag.top')}
+                </Pill>
+                {prefs.scene !== 'Stage' && !style.fullscreen && (
+                  <Pill
+                    active={style.click_through}
+                    aria-pressed={style.click_through}
+                    onClick={() => patchStyle({ click_through: !style.click_through })}
+                  >
+                    {t('captions.flag.pass')}
+                  </Pill>
+                )}
+              </>
             )}
             <Pill
               active={style.auto_hide}
@@ -458,40 +503,51 @@ export function CaptionScenesView({
             >
               {t('captions.flag.auto_hide')}
             </Pill>
-            <Pill
-              active={style.fullscreen}
-              aria-pressed={style.fullscreen}
-              onClick={() => patchStyle({ fullscreen: !style.fullscreen })}
-            >
-              {t('captions.flag.fullscreen')}
-            </Pill>
+            {!native && (
+              <Pill
+                active={style.fullscreen}
+                aria-pressed={style.fullscreen}
+                onClick={() => patchStyle({ fullscreen: !style.fullscreen })}
+              >
+                {t('captions.flag.fullscreen')}
+              </Pill>
+            )}
           </div>
 
-          {style.click_through && prefs.scene !== 'Stage' && !style.fullscreen && (
-            <div className="banner" role="status">
-              <Icon name="info" size="s" />
-              <span>{t('captions.pass_hint')}</span>
-            </div>
+          {native ? (
+            <details className="output-defaults">
+              <summary>{t('captions.next_languages')}</summary>
+              {languagePicker}
+            </details>
+          ) : (
+            <>
+              {style.click_through && prefs.scene !== 'Stage' && !style.fullscreen && (
+                <div className="banner" role="status">
+                  <Icon name="info" size="s" />
+                  <span>{t('captions.pass_hint')}</span>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 8,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--line)',
+                }}
+              >
+                <Pill onClick={onToggleWindow}>
+                  <Icon name="captions" size="s" />
+                  {captionsOpen ? t('captions.close') : t('captions.open')}
+                </Pill>
+                <Pill quiet onClick={() => patchStyle({ geometry: null })}>
+                  {t('captions.reset_geo')}
+                </Pill>
+              </div>
+            </>
           )}
-
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              gap: 8,
-              paddingTop: 10,
-              borderTop: '1px solid var(--line)',
-            }}
-          >
-            <Pill onClick={onToggleWindow}>
-              <Icon name="captions" size="s" />
-              {captionsOpen ? t('captions.close') : t('captions.open')}
-            </Pill>
-            <Pill quiet onClick={() => patchStyle({ geometry: null })}>
-              {t('captions.reset_geo')}
-            </Pill>
-          </div>
         </Card>
       </div>
     </div>
@@ -502,6 +558,10 @@ export function CaptionScenesView({
 export function CaptionScenesPage({ embedded = false }: { embedded?: boolean } = {}) {
   const state = useSource(stateSource);
   useSource(langSource);
+  const outputs = useSource(captionOutputsSource);
+  const session = useSource(sessionSource);
+  const recording = useQuery(outputs && session ? { view: 'Recording', id: session.id } : null);
+  const shown = session && recording.data?.row?.id === session.id ? recording.data.shown : null;
 
   if (!state) {
     return (
@@ -513,6 +573,11 @@ export function CaptionScenesPage({ embedded = false }: { embedded?: boolean } =
 
   return (
     <CaptionScenesView
+      native={outputs ? {
+        outputs,
+        dispatch: captionOutput,
+        liveLanguages: shown ?? state.setup.shown,
+      } : undefined}
       setup={state.setup}
       languages={state.languages}
       captionsOpen={state.captions}

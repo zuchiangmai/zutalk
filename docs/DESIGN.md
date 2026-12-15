@@ -306,14 +306,16 @@ P5 零新增外部依赖，把「离开设备」彻底收拢为无盘只留槽�
 - **核心 `out/host.rs` 两道保险与 `out/city.rs` 归档表集中（`core/src/out/{host,city}.rs`、`core/src/app/{proto,hub,work}.rs`）**：
   - 删除 `out/room.rs`、`talk/share`、`State.rooms`、`Command::Share`/`Unshare`；`out/host.rs`（零 `crate::app::proto` 依赖）实现 `HostState`/`host_step` 状态机、内存 `Zeroizing` 随机密钥、`host.lock`（只写 32 位房间 id）启动恢复与 `Command::StopOutbound`（本机录音不停）；
   - `out/city.rs` 集中 `ARCHIVE_TYPES` 常量表（`DECISIONS.md` #6），并以本地 `FilingStep` 解除对 `crate::app::proto` 的反向依赖，全仓 `layers.sh` 欠账归零。
-- **桌面外壳无锁 4 场合字幕窗与退出收尾（`core/src/app/proto.rs`、`app/src/{windows,pump,main}.rs`）**：
-  - `Setup` 增补定界 4 场合 `CaptionPrefs`（`SelfView`/`Band`/`Stage`/`Facing`）与 `city` 记忆地址并落盘 `settings.json`；
-  - `app/src/windows.rs` 以纯状态机 `CaptionWindowTracker::diff` 驱动置顶、穿透点击、舞台全屏与几何恢复，经 `WindowEvent::Moved`/`Resized` + 无锁 `watch` + `CAPTION_GEO_DEBOUNCE_MS = 400` 防抖回写 `Command::CaptionGeometry`（零阻塞窗口查询、零锁）；`RunEvent::ExitRequested` 异步等待 `gone`（上限 `HOST_EXIT_WAIT_MS = 1_500`，零 `block_on`）。
+- **桌面字幕输出与退出收尾**
+  - `Setup.caption` 保存自己看、字幕带和舞台全屏三套样式。当前投屏目标和两端各自的语言选择只在本场有效。改变显示语言不会增减语音识别任务。
+  - macOS 由 `app/src/native.rs` 合并刷新请求，主线程读最新的状态和 `Frame`。`app/native/` 持有不抢焦点的 `NSPanel`，翻页和隐藏主窗口不影响字幕。切换应用、桌面、显示器或唤醒后重新定位并检查可见性。个人窗可拖动、缩放、穿透点击，菜单栏的“找回字幕”能解除穿透并移回屏内。回看只冻结最近一屏，观众继续看实时字幕。
+  - 开始投屏前须选定屏幕。字幕带允许穿透，舞台全屏保持不透明。个人窗避开投屏屏幕，单屏时暂时收起。目标屏断开即停止投屏，重新连接后需手动开启。字幕开启时，菜单栏显示可用操作。若快捷键注册成功，`⌃⌥⌘C` 找回字幕，单屏投屏时用于停止投屏。
+  - 其他桌面平台沿用 `app/src/windows.rs` 的 `CaptionWindowTracker::diff` 和 `CaptionsWindow`。两条路径都经 `Command::CaptionGeometry` 回写窗口位置和尺寸。`RunEvent::ExitRequested` 异步等待 `gone`，上限由 `HOST_EXIT_WAIT_MS` 限制。
 - **界面主持流、按住交城、字幕窗场合与手机观众页（`ui/src/`）**：
   - `HostPage`（开场前色带/白纸切换、记忆城日历、最近活动、纯 JSX SVG 二维码与放大弹窗、离页自动 `HostCancel`）、`LivePage` 色带与一键 `StopOutbound`、`FileArchiveCard`（`filePhaseStep` 1.4 s 按住 + 8 s 可撤销倒数环后再发 `Command::File`）、`OutboundPage`（现场对外状态 + `Query::Outbound` 列表）；
-  - `CaptionScenesPanel`（16:10 实时桌面预览 + 全部场合/语言防删空/窗口开关）、4 场合零查询 `CaptionsWindow`（含 `Facing` 180° 旋转与 10 s `auto_hide`）及只留槽手机 `ViewerPage`（`viewerStatusStep`、单语聚焦渐隐、收到 `gone` 即刻清屏），8 语字典同步齐备。
+  - `CaptionScenesPanel` 提供桌面预览和样式设置。macOS 的 `CaptionOutputs` 管理个人与观众的显示语言、目标屏幕和投屏开关。手机 `ViewerPage` 保留单语聚焦渐隐与收到 `gone` 即刻清屏的行为。界面支持 8 种语言。
 
-测试：`server/tests/rooms.rs`、`core/tests/host.rs`（含双保险崩溃恢复 `host_crash_recovery_double_insurance_leaves_nothing_outside` 与全链路落盘隐私字节审计 `host_city_and_caption_secrets_never_reach_logs_diagnose_lock_or_settings`）、`core/tests/city.rs`、`app/tests/windows.rs`、`ui/tests/host_outbound.test.tsx`、`ui/tests/captions_viewer.test.tsx`、`ui/tests/room.test.ts`。
+测试包括 `server/tests/rooms.rs`、`core/tests/host.rs`（含双保险崩溃恢复 `host_crash_recovery_double_insurance_leaves_nothing_outside` 与全链路落盘隐私字节审计 `host_city_and_caption_secrets_never_reach_logs_diagnose_lock_or_settings`）、`core/tests/city.rs`、`app/tests/windows.rs`、`app/tests/native_panels.rs`、`ui/tests/host_outbound.test.tsx`、`ui/tests/captions_viewer.test.tsx`、`ui/tests/room.test.ts`。
 
 ### 5.19 录音音质（2026-12-05）
 

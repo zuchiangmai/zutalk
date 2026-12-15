@@ -29,6 +29,7 @@ import {
   useSource,
   venueSelectedSource,
 } from '../bus';
+import { captionOutputsSource } from '../bus/captionOutputs';
 import { importableDrops } from '../bus/diagnostics';
 import { activeStyle, updateActiveStyle } from '../captions/style';
 import { Icon } from '../ds/icons';
@@ -218,9 +219,11 @@ export function Shell() {
     };
   }, []);
 
-  const captionsClickThrough = Boolean(
-    state?.captions && activeStyle(state.setup.caption).click_through,
-  );
+  const nativeCaptions = useSource(captionOutputsSource);
+  const windowStyle = state && (nativeCaptions
+    ? state.setup.caption.scenes.self_view
+    : activeStyle(state.setup.caption));
+  const captionsClickThrough = state?.captions && windowStyle?.click_through;
   const host = state?.host ?? { is: 'Idle' };
   const liveOutbound = Boolean(
     session?.outbound ||
@@ -233,11 +236,16 @@ export function Shell() {
 
   const unlockCaptionsClickThrough = () => {
     if (!state) return;
+    const caption = state.setup.caption;
+    if (nativeCaptions) {
+      void send({ do: 'CaptionLock', locked: false });
+      return;
+    }
     void send({
       do: 'Setup',
       setup: {
         ...state.setup,
-        caption: updateActiveStyle(state.setup.caption, { click_through: false }),
+        caption: updateActiveStyle(caption, { click_through: false }),
       },
     });
   };

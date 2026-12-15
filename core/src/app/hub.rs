@@ -1139,6 +1139,13 @@ impl Hub {
                 self.work.own_key(service, key, self.busy_ids())?;
             }
             Command::Captions { show } => self.state.captions = show,
+            Command::CaptionLock { locked } => {
+                let personal = &mut self.state.setup.caption.scenes.self_view;
+                if personal.click_through != locked {
+                    personal.click_through = locked;
+                    self.work.save_setup(self.state.setup.clone())?;
+                }
+            }
             Command::CaptionGeometry { scene, rect } => {
                 let clamped = rect.clamp();
                 let style = self.state.setup.caption.style_mut(scene);

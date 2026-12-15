@@ -1087,6 +1087,9 @@ export function mockBus(recording = false, preview = false): Bus {
         globalThis.window.open('/captions.html', 'captions', 'width=960,height=280');
       }
     },
+    CaptionLock: (c) => {
+      s.setup.caption.scenes.self_view.click_through = c.locked;
+    },
     CaptionGeometry: (c) => {
       const key =
         c.scene === 'SelfView' ? 'self_view' : c.scene === 'Band' ? 'band' : 'stage';

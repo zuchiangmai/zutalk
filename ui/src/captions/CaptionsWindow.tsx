@@ -78,11 +78,9 @@ const MARK_FLASH_MS = 2_500;
 const DRAG_EXCLUDE_SELECTOR =
   'button, input, select, textarea, a, label, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="slider"], [data-no-drag]';
 
-function hasLiveText(frame: Frame | null): boolean {
-  if (!frame || frame.columns.length === 0) return false;
-  return frame.columns.some(
-    (col) => Boolean(col.tail?.text) || col.lines.some((line) => Boolean(line.text)),
-  );
+function latestWords(frame: Frame | null) {
+  const words = frame?.columns.map(col => col.tail?.text || col.lines.at(-1)?.text || '');
+  return words?.some(Boolean) ? JSON.stringify(words) : null;
 }
 
 function trimColumnLines(col: Column, maxLines: number): Column {
@@ -163,20 +161,23 @@ export function CaptionsWindowView({
   const [markedFlash, setMarkedFlash] = useState(false);
   const [stopArmed, setStopArmed] = useState(false);
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [following, setFollowing] = useState(true);
+  const [review, setReview] = useState<Frame | null>(null);
+  const following = review === null;
+  const words = latestWords(frame);
+  useEffect(() => setReview(null), [session?.id, scene, style.click_through]);
 
   const [lastFrameAtMs, setLastFrameAtMs] = useState<number | null>(() =>
-    hasLiveText(frame) ? Date.now() : null,
+    words ? Date.now() : null,
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    if (hasLiveText(frame)) {
+    if (words) {
       const now = Date.now();
       setLastFrameAtMs(now);
       setNowMs(now);
     }
-  }, [frame]);
+  }, [words, session?.id]);
 
   useEffect(() => {
     if (!style.auto_hide) return;
@@ -221,13 +222,14 @@ export function CaptionsWindowView({
       distanceFromBottom: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
       contentHeight: el.scrollHeight,
     };
-    setFollowing((prev) => reconcileFollowing(prev, scrollMetricsRef.current, current));
+    const follow = reconcileFollowing(following, scrollMetricsRef.current, current);
+    if (follow !== following) setReview(follow ? null : frame);
     scrollMetricsRef.current = current;
-  }, []);
+  }, [following, frame]);
 
   const jumpToBottom = useCallback(() => {
     const el = canvasRef.current;
-    setFollowing(true);
+    setReview(null);
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
@@ -310,7 +312,8 @@ export function CaptionsWindowView({
   }, [isPresentation, menuOpen, onClose, restoreWindow, toggleBanner, toggleFilled]);
 
   const columns = frame?.columns ?? [];
-  const langCount = Math.max(columns.length, 1);
+  const visible = review?.columns ?? columns;
+  const langCount = Math.max(visible.length, 1);
 
   const fontPx = effectiveFontPx(style, canvasSize.width, canvasSize.height, langCount, mode);
   const fontIsAuto = style.font_px == null;
@@ -320,14 +323,14 @@ export function CaptionsWindowView({
   const maxLines = effectiveVisibleLines(style, scene, canvasSize.height, fontPx, mode, lanesPerRow);
 
   const trimmedColumns = useMemo(
-    () => columns.map((col) => trimColumnLines(col, maxLines)),
-    [columns, maxLines],
+    () => visible.map((col) => trimColumnLines(col, maxLines)),
+    [visible, maxLines],
   );
 
   const isPaused = session?.status.is === 'Paused';
   const inactive = isPaused || (session?.status.is === 'AudioOnly' && captionsDisabled(session.status.why));
   const showAlerts = !inactive && columns.some(c => c.health.is !== 'Live');
-  const quiet = !showAlerts && !chromeVisible && isCaptionQuiet(lastFrameAtMs, nowMs, style.auto_hide);
+  const quiet = following && !inactive && !showAlerts && !chromeVisible && isCaptionQuiet(lastFrameAtMs, nowMs, style.auto_hide);
 
   const alpha = effectiveBgAlpha(style);
   const opacityPct = opacityPercent(style);
@@ -679,6 +682,7 @@ export function CaptionsWindowView({
         onScroll={handleCanvasScroll}
       >
         <LiveCaptions
+          key={following ? "live" : "review"}
           columns={trimmedColumns}
           layout={mode}
           keepLines={maxLines}

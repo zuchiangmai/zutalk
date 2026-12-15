@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { emit } from '@tauri-apps/api/event';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import type { Command } from '$proto/Command';
 import type { From } from '$proto/From';
 import type { Health } from '$proto/Health';
@@ -9,6 +11,7 @@ import type { LibrarySummary } from '$proto/LibrarySummary';
 import type { Query } from '$proto/Query';
 import type { QueryReply } from '$proto/QueryReply';
 import type { RefineStatus } from '$proto/RefineStatus';
+import type { Setup } from '$proto/Setup';
 import type { Status } from '$proto/Status';
 import type { Tally } from '$proto/Tally';
 import type { Water } from '$proto/Water';
@@ -21,11 +24,13 @@ import {
   startBus,
   type NoticeItem,
 } from '../src/bus/channel';
+import { captionOutputsSource, connectCaptionOutputs } from '../src/bus/captionOutputs';
 import { go, routeSource, type Route } from '../src/bus/route';
 import { ui } from '../src/bus/words';
 import { CONFIRM_ARM_TIMEOUT_MS, confirmStep, InlineConfirm } from '../src/ds/primitives';
 import { healthView, keyFromView, refineStatusView, sessionStatusView } from '../src/ds/stateView';
 import { SEARCH_DEBOUNCE_MS } from '../src/shell/CommandPalette';
+import { CaptionScenesView } from '../src/pages/CaptionScenesPanel';
 import { HealthOverlay } from '../src/shell/HealthOverlay';
 import { NoticeToast } from '../src/shell/NoticeToast';
 import { Shell } from '../src/shell/Shell';
@@ -930,5 +935,119 @@ describe('Standalone Settings workspace inside Shell', () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe('Independent caption outputs', () => {
+  const setup: Setup = {
+    ...EMPTY.setup,
+    shown: ['zh', 'en'],
+    caption: { ...DEFAULT_CAPTION_PREFS, scene: 'Stage' },
+  };
+
+  function props() {
+    return {
+      setup,
+      languages: ['en', 'zh', 'ja'],
+      captionsOpen: true,
+      onSetup: vi.fn(),
+      onToggleWindow: vi.fn(),
+      native: {
+        outputs: {
+          screens: [{ id: 1, name: 'Desk' }, { id: 2, name: 'Projector' }],
+          audience: null,
+          suspended: false,
+          personalLanguages: ['en'],
+          audienceLanguages: ['zh'],
+        },
+        liveLanguages: ['en', 'zh', 'ja'],
+        dispatch: vi.fn(),
+      },
+    };
+  }
+
+  const button = (name: string) => screen.getByRole('button', { name });
+  const languages = () => within(screen.getByRole('group', { name: 'Display Languages' }));
+
+  it('keeps the personal window independent of the saved projection scene and live language filters', () => {
+    const settings = props();
+    const { container } = render(<CaptionScenesView {...settings} />);
+    expect(container.querySelector('.capwin')?.getAttribute('data-scene')).toBe('SelfView');
+    fireEvent.click(button('Find Captions'));
+    expect(settings.native.dispatch).toHaveBeenCalledWith({ op: 'recover' });
+    fireEvent.click(languages().getByRole('button', { name: '日本語' }));
+    expect(settings.native.dispatch).toHaveBeenCalledWith({
+      op: 'languages', audience: false, languages: ['en', 'ja'],
+    });
+    expect(settings.onSetup).not.toHaveBeenCalled();
+    fireEvent.click(button('Always on top'));
+    const updated = settings.onSetup.mock.calls[0][0];
+    expect(updated.caption.scene).toBe('Stage');
+    expect(updated.caption.scenes.self_view.always_on_top).toBe(!setup.caption.scenes.self_view.always_on_top);
+    expect(updated.caption.scenes.stage).toEqual(setup.caption.scenes.stage);
+    expect(updated.shown).toEqual(setup.shown);
+  });
+
+  it('only presents on an explicitly chosen display and never switches the personal window', () => {
+    const settings = props();
+    render(<CaptionScenesView {...settings} />);
+    fireEvent.click(button('Audience'));
+    fireEvent.click(button('Full Screen'));
+    expect(button('Start Presenting').hasAttribute('disabled')).toBe(true);
+    fireEvent.change(screen.getByRole('combobox', { name: 'Display' }), { target: { value: '2' } });
+    expect(settings.onSetup).not.toHaveBeenCalled();
+    expect(settings.native.dispatch).not.toHaveBeenCalled();
+    fireEvent.click(button('Start Presenting'));
+    expect(settings.native.dispatch).toHaveBeenCalledWith({
+      op: 'present', screen: 2, scene: 'Stage', languages: ['zh'],
+    });
+    expect(settings.onToggleWindow).not.toHaveBeenCalled();
+  });
+
+  it('shows the active output across roles, separates filters, and requires restarting after disconnect', () => {
+    const settings = props();
+    const native = settings.native;
+    const projector = { screen: 2, scene: 'Band' } satisfies { screen: number; scene: 'Band' };
+    const { rerender } = render(<CaptionScenesView {...settings}
+      native={{ ...native, outputs: { ...native.outputs, audience: projector } }}
+    />);
+    fireEvent.click(button('Stop Presenting'));
+    expect(native.dispatch).toHaveBeenCalledWith({ op: 'stop' });
+    fireEvent.click(button('Audience'));
+    fireEvent.click(languages().getByRole('button', { name: '日本語' }));
+    expect(native.dispatch).toHaveBeenLastCalledWith({
+      op: 'languages', audience: true, languages: ['zh', 'ja'],
+    });
+    rerender(<CaptionScenesView {...settings}
+      native={{ ...native, outputs: { ...native.outputs, suspended: true, screens: [{ id: 1, name: 'Desk' }] } }}
+    />);
+    expect(screen.getByText(/disconnected/)).toBeTruthy();
+    expect(button('Start Presenting').hasAttribute('disabled')).toBe(true);
+    expect(native.dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('observes AppKit changes and opens settings even if the settings page is not mounted', async () => {
+    const bridge = vi.fn();
+    mockIPC(bridge, { shouldMockEvents: true });
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    vi.stubGlobal('isTauri', true);
+    const disconnect = connectCaptionOutputs();
+    try {
+      await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('caption_output', { action: { op: 'inspect' } }));
+      const { outputs } = props().native;
+      await emit('caption-outputs', outputs);
+      expect(captionOutputsSource.getSnapshot()).toEqual(outputs);
+      await emit('caption-settings');
+      expect(routeSource.getSnapshot()).toEqual({ page: 'captions' });
+      await emit('caption-outputs', { ...outputs, screens: [null] });
+      expect(captionOutputsSource.getSnapshot()).toEqual(outputs);
+    } finally {
+      disconnect();
+      await Promise.resolve();
+      platform.mockRestore();
+      vi.unstubAllGlobals();
+      clearMocks();
+    }
+    expect(captionOutputsSource.getSnapshot()).toBeNull();
   });
 });

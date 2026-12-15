@@ -4,15 +4,18 @@ import type { Event } from '$proto/Event';
 import type { Query } from '$proto/Query';
 import type { QueryReply } from '$proto/QueryReply';
 import type { Bus } from './channel';
+import { connectCaptionOutputs } from './captionOutputs';
 
 /** The live Tauri core bus; uses Channel for 10 Hz signals instead of plain window events. */
 export const tauri: Bus = {
   send: (command: Command) => invoke('dispatch', { command }),
   query: (query: Query) => invoke<QueryReply>('query', { query }),
   listen(on: (event: Event) => void) {
+    const disconnect = connectCaptionOutputs();
     const channel = new Channel<Event>(on);
     void invoke('subscribe', { channel });
     return () => {
+      disconnect();
       channel.onmessage = () => {};
     };
   },

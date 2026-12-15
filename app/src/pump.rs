@@ -165,7 +165,18 @@ impl<S: Sink> Fan<S> {
     }
 }
 
+/// A webview applies window operations on its OS thread.
+pub type WebOperations = Box<dyn Fn(&[CaptionWindowOp]) -> CaptionWindow + Send>;
+
+/// The shell owns exactly one caption presenter. Native panels consume the latest
+/// state, frame and session together. The web window accepts incremental operations.
+pub enum CaptionOutput {
+    Web(WebOperations),
+    Native(Box<dyn Fn() + Send>),
+}
+
 struct PumpState<S> {
+    output: CaptionOutput,
     fan: Fan<S>,
     joins: Rx<(String, S)>,
     outlet: Outlet,
@@ -185,8 +196,9 @@ struct PumpState<S> {
 }
 
 impl<S: Sink> PumpState<S> {
-    fn new(outlet: Outlet, joins: Rx<(String, S)>, stats: &Stats) -> Self {
+    fn new(outlet: Outlet, joins: Rx<(String, S)>, stats: &Stats, output: CaptionOutput) -> Self {
         Self {
+            output,
             fan: Fan::new(),
             joins,
             outlet,
@@ -214,22 +226,27 @@ impl<S: Sink> PumpState<S> {
     }
 
     fn push_event(&mut self, event: Event) {
+        if let CaptionOutput::Native(refresh) = &self.output
+            && matches!(
+                &event,
+                Event::State(_)
+                    | Event::Signal(Stamped { signal: Signal::Frame(_) | Signal::Session(_), .. })
+            )
+        {
+            refresh();
+        }
         let gone = self.fan.push(event);
         self.note_gone(gone);
     }
 
-    fn handle_state<C: Fn(&[CaptionWindowOp]) -> CaptionWindow>(
-        &mut self,
-        seq: u64,
-        state: Arc<State>,
-        on_captions: &C,
-    ) {
+    fn handle_state(&mut self, seq: u64, state: Arc<State>) {
         if seq <= self.state_seq {
             return;
         }
         self.state_seq = seq;
+        self.push_event(Event::State(state.clone()));
+        let CaptionOutput::Web(on_captions) = &self.output else { return };
         let spec = CaptionWindowSpec::from_state(&state);
-        self.push_event(Event::State(state));
         let ops = self.caption_tracker.diff(spec.clone());
         if !ops.is_empty() {
             let outcome = on_captions(&ops);
@@ -356,18 +373,14 @@ impl<S: Sink> PumpState<S> {
         }
     }
 
-    fn seed<P: Fn(u64), C: Fn(&[CaptionWindowOp]) -> CaptionWindow>(
-        &mut self,
-        on_pushed: &P,
-        on_captions: &C,
-    ) {
+    fn seed<P: Fn(u64)>(&mut self, on_pushed: &P) {
         if self.seeded {
             return;
         }
         self.seeded = true;
         let (seq, state) = self.outlet.state.now();
         if seq > 0 {
-            self.handle_state(seq, state, on_captions);
+            self.handle_state(seq, state);
         }
         let (seq, frame) = self.outlet.frame.now();
         if seq > 0 {
@@ -399,12 +412,8 @@ impl<S: Sink> PumpState<S> {
         self.handle_notices(&notices);
     }
 
-    async fn step_loop<P: Fn(u64), C: Fn(&[CaptionWindowOp]) -> CaptionWindow>(
-        &mut self,
-        on_pushed: &P,
-        on_captions: &C,
-    ) -> End {
-        self.seed(on_pushed, on_captions);
+    async fn step_loop<P: Fn(u64)>(&mut self, on_pushed: &P) -> End {
+        self.seed(on_pushed);
         loop {
             tokio::select! {
                 join = self.joins.recv() => match join {
@@ -419,7 +428,7 @@ impl<S: Sink> PumpState<S> {
                     None => return End::Done,
                 },
                 next = self.outlet.state.next() => match next {
-                    Some((seq, state)) => self.handle_state(seq, state, on_captions),
+                    Some((seq, state)) => self.handle_state(seq, state),
                     None => return End::Done,
                 },
                 next = self.outlet.frame.next() => match next {
@@ -468,18 +477,18 @@ pub async fn run<S: Sink>(
     on_pushed: impl Fn(u64) + Send + 'static,
     on_captions: impl Fn(&[CaptionWindowOp]) -> CaptionWindow + Send + 'static,
 ) {
-    let mut state = PumpState::new(outlet, joins, &stats);
-    let _ = state.step_loop(&on_pushed, &on_captions).await; // dropped: End::Done marks normal shutdown
+    let mut state =
+        PumpState::new(outlet, joins, &stats, CaptionOutput::Web(Box::new(on_captions)));
+    let _ = state.step_loop(&on_pushed).await; // dropped: End::Done marks normal shutdown
 }
 
-struct PumpPart<S, P, C> {
+struct PumpPart<S, P> {
     state: Option<PumpState<S>>,
     give_back: Option<oneshot::Sender<PumpState<S>>>,
     on_pushed: Arc<P>,
-    on_captions: Arc<C>,
 }
 
-impl<S, P, C> Drop for PumpPart<S, P, C> {
+impl<S, P> Drop for PumpPart<S, P> {
     fn drop(&mut self) {
         if let (Some(state), Some(tx)) = (self.state.take(), self.give_back.take()) {
             let _ = tx.send(state); // dropped: supervisor ended or tree was cancelled
@@ -487,17 +496,16 @@ impl<S, P, C> Drop for PumpPart<S, P, C> {
     }
 }
 
-impl<S, P, C> Part for PumpPart<S, P, C>
+impl<S, P> Part for PumpPart<S, P>
 where
     S: Sink,
     P: Fn(u64) + Send + Sync + 'static,
-    C: Fn(&[CaptionWindowOp]) -> CaptionWindow + Send + Sync + 'static,
 {
     async fn run(&mut self) -> End {
         let Some(state) = self.state.as_mut() else {
             return End::Fatal("panic");
         };
-        state.step_loop(self.on_pushed.as_ref(), self.on_captions.as_ref()).await
+        state.step_loop(self.on_pushed.as_ref()).await
     }
 }
 
@@ -506,23 +514,21 @@ where
 /// `Fan` and the `joins` receiver survive panics inside the inner pump loop via a lock-free
 /// oneshot handoff on drop, so subscribed windows keep receiving events after a restart without
 /// re-subscribing (`P1-23`).
-pub fn start<S, P, C>(
+pub fn start<S, P>(
     shell: &Tree,
     outlet: Outlet,
     joins: Rx<(String, S)>,
     on_pushed: P,
-    on_captions: C,
+    output: CaptionOutput,
 ) -> Kept
 where
     S: Sink,
     P: Fn(u64) + Send + Sync + 'static,
-    C: Fn(&[CaptionWindowOp]) -> CaptionWindow + Send + Sync + 'static,
 {
-    let initial = PumpState::new(outlet, joins, shell.stats());
+    let initial = PumpState::new(outlet, joins, shell.stats(), output);
     let mut initial = Some(initial);
     let mut returned: Option<oneshot::Receiver<PumpState<S>>> = None;
     let on_pushed = Arc::new(on_pushed);
-    let on_captions = Arc::new(on_captions);
 
     shell.keep(
         "shell.pump",
@@ -530,11 +536,10 @@ where
             let state =
                 initial.take().or_else(|| returned.take().and_then(|mut rx| rx.try_recv().ok()));
             let on_pushed = on_pushed.clone();
-            let on_captions = on_captions.clone();
             let next = state.map(|state| {
                 let (tx, rx) = oneshot::channel();
                 returned = Some(rx);
-                PumpPart { state: Some(state), give_back: Some(tx), on_pushed, on_captions }
+                PumpPart { state: Some(state), give_back: Some(tx), on_pushed }
             });
             async move { next.ok_or(End::Fatal("panic")) }
         },

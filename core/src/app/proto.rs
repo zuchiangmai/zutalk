@@ -698,6 +698,9 @@ pub enum Command {
     Captions {
         show: bool,
     },
+    CaptionLock {
+        locked: bool,
+    },
     CaptionGeometry {
         scene: CaptionScene,
         rect: WindowRect,
@@ -821,6 +824,9 @@ impl std::fmt::Debug for Command {
                 .field("key", &key.as_ref().map(|_| "…"))
                 .finish(),
             Command::Captions { show } => f.debug_struct("Captions").field("show", show).finish(),
+            Command::CaptionLock { locked } => {
+                f.debug_struct("CaptionLock").field("locked", locked).finish()
+            }
             Command::CaptionGeometry { scene, rect } => {
                 f.debug_struct("CaptionGeometry").field("scene", scene).field("rect", rect).finish()
             }
@@ -916,6 +922,7 @@ impl Command {
             Command::Update => "Update",
             Command::OwnKey { .. } => "OwnKey",
             Command::Captions { .. } => "Captions",
+            Command::CaptionLock { .. } => "CaptionLock",
             Command::CaptionGeometry { .. } => "CaptionGeometry",
             Command::DestroyAudio { .. } => "DestroyAudio",
             Command::Term { .. } => "Term",
@@ -976,6 +983,7 @@ impl Command {
             | Command::Update
             | Command::OwnKey { .. }
             | Command::Captions { .. }
+            | Command::CaptionLock { .. }
             | Command::CaptionGeometry { .. }
             | Command::DestroyAudio { .. }
             | Command::Term { .. }
