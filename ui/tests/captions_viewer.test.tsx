@@ -456,6 +456,57 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     expect(sent).toContainEqual({ do: 'Captions', show: false });
   });
 
+  it.each(['Audience', 'Conversation'] as const)('keeps affected languages and one recovery outside %s scroll and hover controls', mode => {
+    const columns = makeColumns(true);
+    columns[0].health = { is: 'Slow' };
+    columns[2].health = { is: 'Stalled', why: 'silent' };
+    const props = { mode, session: makeSession(), onReconnect: vi.fn(), outbound: false,
+      onToggleMode: vi.fn(), onClose: vi.fn() };
+    const { rerender } = render(<CaptionsWindowView {...props} frame={{ t_audio: 1000, columns }} />);
+    const alerts = () => screen.getAllByRole('status').find(el => !el.closest('.cap-canvas, .cap-bar-wrap'));
+    expect(alerts()).toBeDefined();
+    expect(alerts()?.textContent).toContain('English');
+    expect(alerts()?.textContent).toContain('Disconnected');
+    expect(alerts()?.textContent).toContain('中文');
+    expect(alerts()?.textContent).toContain('Slow');
+    expect(alerts()?.textContent).toContain('ไทย');
+    expect(alerts()?.textContent).toContain('Stalled');
+    const all = columns.map(col => ({ ...col, health: columns[1].health }));
+    rerender(<CaptionsWindowView {...props} frame={{ t_audio: 2000, columns: all }} />);
+    const action = screen.getByRole('button', { name: 'Reconnect' });
+    expect(action.closest('.cap-canvas, .cap-bar-wrap')).toBeNull();
+    fireEvent.click(action);
+    expect(props.onReconnect).toHaveBeenCalledOnce();
+    rerender(<CaptionsWindowView {...props} frame={{ t_audio: 3000, columns: makeColumns() }} />);
+    expect(alerts()).toBeUndefined();
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
+
+  it('does not offer a stale reconnect after captions are disabled or paused', () => {
+    const props = { onReconnect: vi.fn(), outbound: false, onToggleMode: vi.fn(), onClose: vi.fn(),
+      frame: { t_audio: 1000, columns: makeColumns(true) } };
+    const { rerender } = render(<CaptionsWindowView {...props} mode="Audience" session={makeSession(true)} />);
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+    rerender(<CaptionsWindowView {...props} mode="Audience"
+      session={{ ...makeSession(), status: { is: 'AudioOnly', why: 'captions.off' } }} />);
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
+
+  it('does not fade away a caption failure when auto-hide is enabled', () => {
+    vi.useFakeTimers();
+    try {
+      const prefs = structuredClone(DEFAULT_CAPTION_PREFS);
+      prefs.scenes.self_view.auto_hide = true;
+      const { container } = render(<CaptionsWindowView mode="Audience" prefs={prefs} session={makeSession()}
+        frame={{ t_audio: 1000, columns: makeColumns(true) }} outbound={false}
+        onToggleMode={vi.fn()} onClose={vi.fn()} onReconnect={vi.fn()} />);
+      act(() => { vi.advanceTimersByTime(CAPTION_AUTO_HIDE_MS + 1000); });
+      expect(container.querySelector('[data-window="captions"]')?.getAttribute('data-quiet')).toBe('false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('CaptionsWindow_reveals_chrome_on_mousemove_supports_cmd_w_close_and_scopes_drag_to_self_view', () => {
     const onClose = vi.fn();
     const selfPrefs: CaptionPrefs = structuredClone(DEFAULT_CAPTION_PREFS);

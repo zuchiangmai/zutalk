@@ -27,7 +27,8 @@ export function RecordingMonitor({ status, input, inputStopped, device, system, 
   const state = captionState(status, input);
   const sampled = !inputStopped && state !== 'paused' && (input.sampled ?? input.at > 0);
   const level = sampled ? Math.round(dbfs(input.rms)) : null;
-  const problems = state === 'lost' ? columns.filter(c => c.health.is === 'Dead' || c.health.is === 'Stalled') : [];
+  const problems = state === 'lost' || state === 'behind'
+    ? columns.filter(c => c.health.is !== 'Live') : [];
   const captionTip = problems.length ? t('live.details')
     : state === 'review' ? t(system ? 'meter.system' : 'meter.review')
     : state === 'connecting' || state === 'behind' ? t(`meter.${state}`) : null;

@@ -413,11 +413,16 @@ async fn book_club_end_to_end_topics_context_titles_tags_and_search() {
         }
     });
 
-    // 4. Wait for tape persistence, stop recording, and wait for refine + automatic AI titles/tags.
     wait_for_tape(dir.path(), &rec_id).await;
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
-
+    app.wait_library(|rows| {
+        rows.iter().any(|r| r.id == rec_id && r.length_ms > 0 && r.draft && r.audio)
+    })
+    .await;
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    assert!(!app.seen.of("job.start").iter().any(|l| l.text("kind") == Some("write")));
+    app.send(Command::Refine { id: rec_id.clone() });
     let titled = app
         .wait_recording(&rec_id, |v| {
             v.is_some_and(|r| {

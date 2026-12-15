@@ -210,6 +210,56 @@ describe('Just-saved reader refine states', () => {
     onAddNote: vi.fn(),
   });
 
+  it.each(['mic', 'file'])('waits for an explicit Transcribe command on a textless %s recording', async source => {
+    const recording = makeRecording({
+      source, row: { ...makeRecording().row, draft: true, preview: '' }, take: 0, takes: [],
+      refine: { is: 'Draft', why: null },
+    });
+    const harness = createTestBus({ recording, totalLines: 0 });
+    stopBus = startBus(harness.bus);
+    render(<ReaderPage id={recording.row.id} justSaved={source === 'mic'} />);
+    await screen.findByText('No transcript yet');
+    expect(screen.queryByText('Live version')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refine' })).toBeNull();
+    expect(harness.sent).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Transcribe' }));
+    expect(harness.sent).toEqual([{ do: 'Refine', id: recording.row.id }]);
+  });
+
+  it('chooses Transcribe for gaps alone and Refine for actual speech, even without a preview', () => {
+    const recording = makeRecording({
+      row: { ...makeRecording().row, draft: true, preview: '' }, take: 0,
+      takes: [{ take: 0, lines: 1, is_live: true, is_current: true, written_at: null }],
+      refine: { is: 'Draft', why: 'keys.none' },
+    });
+    const props = { recording, isRecordingThis: false, exporters: EMPTY.exporters, ...baseHandlers() };
+    const { rerender } = render(<ReaderView {...props} />);
+    expect(screen.getByRole('button', { name: 'Refine' })).toBeTruthy();
+    const overview = { id: recording.row.id, take: 0, duration: 1000, width: 1000, last_text_ms: null,
+      bins: [{ words: false, lost: true, review: false, rms: 0, seen: false }] };
+    rerender(<ReaderView {...props} overview={overview} />);
+    expect(screen.getByRole('button', { name: 'Transcribe' })).toBeTruthy();
+    rerender(<ReaderView {...props} overview={overview} isRecordingThis />);
+    expect(screen.queryByRole('button', { name: 'Transcribe' })).toBeNull();
+  });
+
+  it.each([
+    { code: 'transcription.uncertain', action: 'Check Status', message: /without resubmitting it/ },
+    { code: 'transcription.failed', action: 'Try Again', message: /may be charged again/ },
+  ])('explains what retrying $code does before sending a command', ({ code, action, message }) => {
+    const recording = makeRecording({
+      row: { ...makeRecording().row, draft: true, refine_failed: code }, take: 0, takes: [],
+      refine: { is: 'Failed', code, at: 1_760_002_700_000 },
+    });
+    const handlers = baseHandlers();
+    render(<ReaderView recording={recording} isRecordingThis={false} exporters={EMPTY.exporters} {...handlers} />);
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.queryByText('Refine failed')).toBeNull();
+    expect(handlers.onRefine).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: action }));
+    expect(handlers.onRefine).toHaveBeenCalledOnce();
+  });
+
   it('renders Refining progress steps, Draft with/without audio, Failed async_refused, and Refined', () => {
     const rec = makeRecording({ refine: { is: 'Refining', step: 'translating', done: 3, of: 5 } });
     const work: Writing = { id: rec.row.id, step: 'translating', done: 3, of: 5 };
@@ -313,6 +363,25 @@ describe('Just-saved reader refine states', () => {
     expect(!!screen.queryByRole('button', { name: 'Refine' })).toBe(audio);
     expect(!!screen.queryByText('Audio destroyed · cannot refine')).toBe(!audio);
     expect(screen.getByRole('button', { name: 'File this recording' })).toBeTruthy();
+  });
+
+  it('shows sound without text on a blank live draft without creating a transcript or timestamp', () => {
+    const recording = makeRecording({
+      row: { ...makeRecording().row, draft: true, audio: true, preview: '' },
+      take: 0, takes: [], refine: { is: 'Draft', why: null },
+    });
+    const props = { recording, isRecordingThis: false, exporters: EMPTY.exporters, ...baseHandlers() };
+    const data = { id: recording.row.id, take: 0, duration: 20_000, width: 20_000,
+      last_text_ms: null, tail_needs_review: false,
+      bins: [{ words: false, seen: true, rms: 900, review: true, lost: false }] };
+    const { rerender } = render(<ReaderView {...props} overview={data} />);
+    expect(screen.getByText('Sound without text')).toBeTruthy();
+    expect(screen.queryByText(/Last caption/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Transcribe' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Next interval to review' }));
+    expect(props.onRefine).not.toHaveBeenCalled();
+    rerender(<ReaderView {...props} overview={{ ...data, bins: [{ ...data.bins[0], review: false }] }} />);
+    expect(screen.queryByText('Sound without text')).toBeNull();
   });
 
   it('labels the last actual live caption only when the saved timeline warrants review', () => {

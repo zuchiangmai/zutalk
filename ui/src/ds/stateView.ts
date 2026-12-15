@@ -4,6 +4,7 @@ import type { RefineStatus } from '$proto/RefineStatus';
 import type { Status } from '$proto/Status';
 import type { Writing } from '$proto/Writing';
 import type { Key } from '../bus/words';
+import { quotaLimit } from '../bus/quota';
 
 /** Finds active `Writing` work for `id` in a multi-slot lane array, falling back to a single slot. */
 export function findWriting(
@@ -63,6 +64,14 @@ export function healthView(health: Health): HealthPresentation {
     default:
       return exhaustive(health);
   }
+}
+
+/** Shared recording list labels for unconfirmed, unavailable and quota-limited transcripts. */
+export function recordingIssueLabel(code: string): Key {
+  if (quotaLimit(code)) return 'quota.reached';
+  if (code === 'transcription.uncertain') return 'transcription.unconfirmed';
+  if (code === 'transcription.failed' || code === 'city.transcription.failed') return 'transcription.unavailable';
+  return 'refine.failed';
 }
 
 export type RefinePresentation = {

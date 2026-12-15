@@ -72,6 +72,8 @@ pub enum Fault {
     HangUpAt { at_ms: u32, fired: Arc<AtomicBool> },
     /// Emits a Soniox error frame once capture clock reaches `at_ms` (once).
     ErrorAt { at_ms: u32, code: u16, error_type: &'static str, fired: Arc<AtomicBool> },
+    /// Drops translation or all word tokens while continuing to acknowledge audio.
+    Omit { target: &'static str, originals: bool },
     /// Adds extra virtual delay to every response.
     Slow { extra_ms: u64 },
     /// Ignores the empty end-of-stream frame so `lane::seam` freezes unsettled guesses as incomplete.
@@ -562,6 +564,11 @@ async fn serve_conn(
 
                 if !tokens.is_empty() || progress_due {
                     last_sent_at = now;
+                    if let Fault::Omit { target, originals } = *inner.fault.lock().expect("service fault lock")
+                        && matches!(&translation, Translation::OneWay(language) if language == target)
+                    {
+                        tokens.retain(|t| originals && t.translation_status != Some("translation"));
+                    }
                     let frame = WireFrame {
                         tokens,
                         total_audio_proc_ms: last_proc_ms,

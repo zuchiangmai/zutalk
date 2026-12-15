@@ -18,7 +18,6 @@ import type { VenuePhase } from '$proto/VenuePhase';
 import type { WindowRect } from '$proto/WindowRect';
 import {
   frameSource,
-  langName,
   langSource,
   resolvedThemeSource,
   send,
@@ -29,10 +28,11 @@ import {
   useSource,
   word,
 } from '../bus';
+import { captionsDisabled } from '../bus/monitor';
 import { Icon } from '../ds/icons';
 import { Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { sessionStatusView } from '../ds/stateView';
-import { LiveCaptions } from '../pages/LiveCaptions';
+import { CaptionAlerts, LiveCaptions } from '../pages/LiveCaptions';
 import './live100x.css';
 import {
   activeStyle,
@@ -159,6 +159,7 @@ export function CaptionsWindowView({
   const [hovering, setHovering] = useState(false);
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const chromeVisible = hovering || focused || menuOpen;
   const [markedFlash, setMarkedFlash] = useState(false);
   const [stopArmed, setStopArmed] = useState(false);
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -210,7 +211,7 @@ export function CaptionsWindowView({
       distanceFromBottom: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
       contentHeight: el.scrollHeight,
     };
-  }, [frame, following, canvasSize.width, canvasSize.height]);
+  }, [frame, following, chromeVisible, canvasSize.width, canvasSize.height]);
 
   const handleCanvasScroll = useCallback(() => {
     const el = canvasRef.current;
@@ -308,8 +309,6 @@ export function CaptionsWindowView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isPresentation, menuOpen, onClose, restoreWindow, toggleBanner, toggleFilled]);
 
-  const chromeVisible = hovering || focused || menuOpen;
-  const quiet = !chromeVisible && isCaptionQuiet(lastFrameAtMs, nowMs, style.auto_hide);
   const columns = frame?.columns ?? [];
   const langCount = Math.max(columns.length, 1);
 
@@ -325,10 +324,10 @@ export function CaptionsWindowView({
     [columns, maxLines],
   );
 
-  const degradedLangs = useMemo(
-    () => columns.filter((c) => c.health.is !== 'Live').map((c) => langName(c.language, c.language)),
-    [columns],
-  );
+  const isPaused = session?.status.is === 'Paused';
+  const inactive = isPaused || (session?.status.is === 'AudioOnly' && captionsDisabled(session.status.why));
+  const showAlerts = !inactive && columns.some(c => c.health.is !== 'Live');
+  const quiet = !showAlerts && !chromeVisible && isCaptionQuiet(lastFrameAtMs, nowMs, style.auto_hide);
 
   const alpha = effectiveBgAlpha(style);
   const opacityPct = opacityPercent(style);
@@ -401,7 +400,6 @@ export function CaptionsWindowView({
   };
 
   const sView = session ? sessionStatusView(session.status) : null;
-  const isPaused = session?.status.is === 'Paused';
   const venueRunning = !session && venuePhase !== 'Off';
   const statusText = sView
     ? sView.detailCode
@@ -412,13 +410,13 @@ export function CaptionsWindowView({
       : t('code.recording.none');
   const statusDotTone = !session
     ? venueRunning
-      ? degradedLangs.length > 0 || venuePhase === 'Paused'
+      ? showAlerts || venuePhase === 'Paused'
         ? 'warn'
         : venuePhase === 'Capturing'
           ? 'live'
           : 'idle'
       : 'idle'
-    : degradedLangs.length > 0 || isPaused || session.status.is === 'Behind' || session.status.is === 'AudioOnly'
+    : showAlerts || isPaused || session.status.is === 'Behind' || session.status.is === 'AudioOnly'
       ? 'warn'
       : 'live';
 
@@ -462,6 +460,7 @@ export function CaptionsWindowView({
         }
       }}
     >
+      {showAlerts && <CaptionAlerts columns={columns} onReconnect={session ? onReconnect : undefined} />}
       <div className="cap-bar-wrap">
         <div className="cap-bar" role="toolbar" aria-label={t('captions.settings')}>
           <div className="cap-bar-row">
@@ -490,12 +489,6 @@ export function CaptionsWindowView({
               <Tag tone="out">
                 <Icon name="arrow-up-right" size="s" />
                 {t('outbound.live')}
-              </Tag>
-            )}
-
-            {degradedLangs.length > 0 && (
-              <Tag tone="warn" title={t('captions.degraded')}>
-                {degradedLangs.join(' · ')}
               </Tag>
             )}
 
@@ -696,7 +689,8 @@ export function CaptionsWindowView({
                 ? t(`venue.phase.${venuePhase}`)
                 : t('code.recording.none')
           }
-          onReconnect={onReconnect}
+          externalAlerts
+          inactive={inactive}
         />
       </div>
 

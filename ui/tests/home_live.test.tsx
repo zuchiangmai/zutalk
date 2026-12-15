@@ -532,7 +532,38 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     partial.columns[0].health = { is: 'Live' };
     rerender(<LiveView {...props} session={makeSession({ is: 'Recording' })} frame={partial} />);
     expect(screen.queryByText('Captions disconnected')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Reconnect' }).closest('.cap-col')?.getAttribute('lang')).toBe('zh');
+    const reconnect = screen.getByRole('button', { name: 'Reconnect' });
+    expect(reconnect.closest('.live-scroll')).toBeNull();
+    const alert = screen.getByRole('status');
+    expect(alert.textContent).toContain('中文');
+    expect(alert.textContent).toContain('Disconnected');
+    expect(alert.textContent).not.toContain('English');
+    const details = screen.getByRole('button', { name: 'Caption Details' });
+    fireEvent.click(details);
+    expect(screen.getByRole('group', { name: 'Caption Details' }).textContent).toContain('Disconnected');
+    fireEvent.click(details);
+    fireEvent.click(reconnect);
+    expect(props.onReconnect).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an empty delayed or stalled language visible outside the scrolling history until recovery', () => {
+    const props = liveProps();
+    const frame = cut('offline');
+    frame.columns[0].health = { is: 'Live' };
+    frame.columns[1].health = { is: 'Slow' };
+    frame.columns[1].lines = [];
+    const session = makeSession({ is: 'Behind' });
+    const { rerender } = render(<LiveView {...props} session={session} frame={frame} />);
+    const warning = screen.getByRole('status');
+    expect(warning.closest('.live-scroll, [role=tooltip], .record-sr')).toBeNull();
+    expect(warning.textContent).toContain('中文');
+    expect(warning.textContent).toContain('Slow');
+    const interrupted = { ...frame, columns: [frame.columns[0], cut('offline', 'Stalled').columns[1]] };
+    rerender(<LiveView {...props} session={session} frame={interrupted} />);
+    expect(screen.getByRole('status').textContent).toContain('Stalled');
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+    rerender(<LiveView {...props} session={makeSession({ is: 'Recording' })} frame={makeFrame(5_000, 'Back')} />);
+    expect(screen.getByRole('status').textContent).toBe('Recording');
   });
 
   it('keeps the actionable failure when another language is reconnecting', () => {

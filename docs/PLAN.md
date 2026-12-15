@@ -26,7 +26,7 @@ ZuTalk 的毛病从来不是「数据错」，而是「流动停了」：录得�
 `CLAUDE.md` 的七条不变，改其中两条的措辞，再加两条。
 
 **原则 2：两种速度 → 每条路有自己的时间预算。**
-- 现场字幕给眼睛看，散场以后写记录。这一条照旧。
+- 现场字幕逐行保存。录音结束或导入完成后，无论有没有现场文字，整场转写都由本人手动发起。
 - 推广成：采集、现场、记录、查询、后台、界面各有预算，**快的路永远不等慢的路**。
 
 **原则 3 中的「一个状态整份发给界面」改为：**
@@ -96,6 +96,7 @@ ZuTalk 的毛病从来不是「数据错」，而是「流动停了」：录得�
 | `library` | 按月分组的计数；某个月的行；最近 N 条（给侧栏用） | 本机的 SQLite 索引，从 pack 重建；写入事实时同步更新（**P2-03/05 已做**：`LibrarySummary` / `LibraryMonth` / `LibraryRecent`） |
 | `search` | 关键词 → 命中的录音和行，范围是标题、话题、正文、译文、笔记 | SQLite FTS5 的 `trigram` 分词器，中文、泰文、英文都能搜，不需要分词库（**P2-03 + P6-03 已做**：含 1–2 字短词归一化子串回退、SARA AM 统一及 `INDEX_SCHEMA_VERSION = 2` `SearchHitKind::Tag` / `LibraryFilter.tag`） |
 | `recording` | 抬头 + 有哪几版 + 笔记 + 交城状态 + 主题与标题候选 | 读 `about.jsonl` 和笔记（**P2-04 + P6-03 已做**：`Query::Recording` 另带 `RefineStatus`、`topics`、`title_candidates`） |
+| `overview` | 一场录音的波形、原文覆盖和待回看时段 | 最近 8 场共用一个有上限的内存缓存。每场只存音量统计，切换文字版本时重新计算原文覆盖和标记。音频变动或资料库切换后失效。 |
 | `transcript` | `(id, take, chunk)` → 64 行一块，每块带版本号 | 按块缓存，一块不变就不重读、不重画（**P2-04 已做**：`Query::Transcript`，从 SQLite `take_lines` 按块切取，录音中直读草稿 pack） |
 | `compare` | `(id, take a, take b, chunk)` → 逐行的差别 | 纯函数，按块算（**P2-04 已做**：`Query::Compare`，时间重叠对齐 + 1024 B 封顶字符级 LCS `DiffOp`） |
 | `knowledge` | 主题列表；一个主题的详情 | 读 `topics.jsonl`（**P6-01 已做**：`ViewKind::Knowledge`、`Query::Topics` / `Query::Topic { id }`，并保持 `Query::Glossary` 指向固定 `always` 主题） |
@@ -108,7 +109,7 @@ ZuTalk 的毛病从来不是「数据错」，而是「流动停了」：录得�
 
 ```text
             采集块(t) ──► tape（事实）──────────────────────────────┐
-                │                                                    │ 散场
+                │                                                    │ 本人点「转写」或「精修」
                 ▼                                                    ▼
    lanes ─► tokens ─► 断句 ─┬─► 说完的行 ─► talk/line take 0（事实）  精修 ─► talk/line take n
                              │                                       标题/话题 ─► talk/recording
@@ -132,7 +133,7 @@ ZuTalk 的毛病从来不是「数据错」，而是「流动停了」：录得�
 - **不登录能做的**：
   - 录音、导入；（P1-06 已做：不再回 `sign_in.first`。）
   - 现场字幕：设置里填了自己的 Soniox 钥匙就有；没有钥匙就是「正在录音 · 只录音」，代码 `captions.no_key`，声音照录；（P1-07 已做：`lane::captions`。）
-  - 精修：要自己的钥匙；（P1-07 做到有钥匙就写、没有就静候发 `write.skipped`；**P2-01 已补齐** `RefineStatus` 状态机、`Journal.failed` 持久化（含 `keys.async_refused`）与 `Command::Refine` 手动触发/重试/再精修。）
+  - 精修可用个人钥匙或城提供的转写服务。本人用 `Command::Refine` 发起转写、重试或再精修。无钥匙时返回 `keys.none`，登录或补填钥匙后仍需手动发起。（P2-01 已补齐 `RefineStatus` 与 `Journal.failed`。）
   - 笔记、标题、说话人、知识库、导出、字幕窗、音频留多久。（P1-06 已做：变更/搜索/导出/词表/销毁音频/字幕窗均不需登录。）
 - **要登录的**：
   - 主持和对外（直播房间）；
@@ -154,8 +155,8 @@ ZuTalk 的毛病从来不是「数据错」，而是「流动停了」：录得�
 | 首页 · 开始录音 | 状态里的下一场设置；视图 `library`（侧栏）；主题选择 | ui/home，core/app | P3 |
 | 录音中 · 只在本机 | 信号 `Frame`、`Session`、`Level`；命令 Pause / Stop | live、ui/live | P1 + P3 |
 | 录音中 · 边录边记 | 同上，加命令 `Note{at, anchor}`；视图 `recording.notes` | record/notes | P2 + P3 |
-| 停止以后 | 信号 `Progress(refine)`；视图 `transcript(take 0)` | write、view | P2 + P3 |
-| 精修稿（写好 / 精修中 / 没精修 / 没写成） | 视图 `recording.takes`、`transcript`、`compare`；命令 `Refine{id}`、`Retry` | write、view/compare | P2 + P6 |
+| 停止或导入以后 | 视图 `recording`、`transcript(take 0)`，保留本机音频和已有的现场稿 | recording、view | P2 + P3 |
+| 精修稿（写好 / 精修中 / 没精修 / 没写成） | 命令 `Refine{id}`，信号 `Progress(refine)`，视图 `recording.takes`、`transcript`、`compare` | write、view/compare | P2 + P6 |
 | 读一场录音 | 视图 `transcript`（虚拟列表）；命令 Change、Note；「记进知识库」 | view、knowledge | P3 + P6 |
 | 全部录音（录音很多时） | 视图 `library`（按月）、`search`；⌘K 快捷键 | view/index | P2 + P3 |
 | 标题与话题 | `talk/recording` 的 title、tags 及其来源；后台任务 | ai/titles | P6 |
@@ -224,13 +225,17 @@ judge(&Water, now, &Budgets) -> Vec<(Stage, Health, Action)>
 - `Health` 有四种：`Live`、`Slow`、`Stalled`、`Dead(code)`。
 - `Action` 有：`None`、`Reopen(lane)`、`Tell(code)`、`EndRecording(code)`。
 
-状态一览里的「正在录音 · 只录音」「文字慢了一点」「没联网」「没有麦克风权限」，都是 `judge` 的输出，有固定的代码。0.8 那次「取钥匙卡了 14 分钟」在这里会表现为：`Stalled(keys)` 超过 T，界面显示原因，并且换一条路取钥匙或者重开连接，不再静默重试 39 次。
+录音时，`Composer` 将传输判断与每栏的出字进度合并。现场已有新文字，而某栏的目标语言落后至少 20 秒时，该栏显示 `Slow`，不据此重连。临时显示外语原文不代表译文已到。暂停、进入或退出静音时重新计时。全部栏都没有新文字时，界面另按持续收音时间提示。连接意外中断时，重试等待期也要显示状态。
+
+部分栏延迟、停滞或断开时，全局保留异常提示。全部停滞或断开才退到仅录音。主窗和字幕窗把受影响的语言及可用的重连操作放在字幕滚动区之外。
+
+例如 0.8 曾出现取钥匙卡了 14 分钟的情况。现在 `Stalled(keys)` 超过预算时，界面显示原因，服务换一条路取钥匙或者重开连接。
 
 ### 4.4 恢复
 
 - **监督树**：录音任务管 lane、帧任务、写 tape、写草稿；hub 管录音任务和后台任务；外壳管推送任务。都用 `tokio-util` 的 `TaskTracker` 加 `CancellationToken`，配合现有的 `supervise.rs`。
 - **页面重新加载零成本**：订阅 = 一份小状态 + 每个信号的当前值；视图让界面重新拉。
-- **崩溃之后**：tape 截掉残尾；草稿已经逐行落盘；上次留下的主持房间在下次启动时删掉（§5.5）；中断的精修和交城继续。
+- **崩溃之后**，下次启动在本机截掉 tape 残尾并封口，保留已落盘的草稿，删除遗留的主持房间（§5.5），接着交城。有个人钥匙时，先尝试取回原任务已有的结果，再清扫远端遗留的上传和任务。中断的转写须本人手动恢复。
 
 ---
 

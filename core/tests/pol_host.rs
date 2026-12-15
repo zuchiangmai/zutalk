@@ -604,7 +604,7 @@ async fn caption_recovery_leaves_the_other_two_languages_connected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pol_host_imported_audio_file_transcribes_and_translates_automatically() {
+async fn pol_host_import_waits_for_manual_transcription_even_after_restart() {
     let _store = STORE.lock().await;
     store(true);
     let calls = Arc::new(Mutex::new(PolCalls::default()));
@@ -625,6 +625,20 @@ async fn pol_host_imported_audio_file_transcribes_and_translates_automatically()
     wav(&audio_file, 1_200);
     app.send(Command::Import { paths: vec![audio_file.to_string_lossy().into()] });
 
+    let imported = app.wait_library(|rows| rows.iter().any(|r| r.audio && r.length_ms > 0)).await;
+    app.wait_progress(|p| p.imports.is_empty()).await;
+    let id = imported[0].id.clone();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(calls.lock().unwrap().uploads.is_empty(), "import submitted audio");
+    assert!(app.recording(&id).await.unwrap().row.draft);
+    drop(app);
+
+    let mut app = App::with(config_on(dir.path(), &pol.uri()));
+    app.until(|s| s.left == Some(720_000)).await;
+    app.wait_library(|rows| rows.iter().any(|r| r.id == id && r.audio && r.draft)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(calls.lock().unwrap().uploads.is_empty(), "restart submitted audio");
+    app.send(Command::Refine { id: id.clone() });
     let rows = app.wait_library(|rows| rows.iter().any(|r| !r.draft && !r.tags.is_empty())).await;
     let rec_id = rows[0].id.clone();
     let imported_view = app.recording(&rec_id).await.expect("imported recording view");
@@ -644,6 +658,46 @@ async fn pol_host_imported_audio_file_transcribes_and_translates_automatically()
     assert!(snap.jobs >= 1);
     assert!(snap.translates >= 1);
     assert!(snap.titles >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connected_caption_stream_without_words_never_submits_audio_on_stop() {
+    let _store = STORE.lock().await;
+    store(true);
+    let calls = Arc::new(Mutex::new(PolCalls::default()));
+    let pol = mock_pol_host(calls.clone()).await;
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let realtime = format!("ws://{}", source.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::with(Config { realtime, ..config_on(dir.path(), &pol.uri()) });
+    app.until(|s| s.left == Some(720_000)).await;
+    app.send(Command::Setup {
+        setup: Setup { spoken: vec!["en".into()], shown: vec!["en".into()], ..Setup::default() },
+    });
+    app.send(Command::Start);
+    let id = app.session(|s| s.is_some()).await.unwrap().id;
+    let mut ws = accept_async(source.accept().await.unwrap().0).await.unwrap();
+    assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+    for n in 1..=5 {
+        assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+        ws.send(Message::text(json!({"tokens":[],"total_audio_proc_ms":n*100}).to_string()))
+            .await
+            .unwrap();
+    }
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    ws.send(Message::text(json!({"tokens":[],"finished":true}).to_string())).await.unwrap();
+    app.wait_library(|rows| rows.iter().any(|r| r.id == id && r.audio && r.length_ms > 0)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    {
+        let snap = calls.lock().unwrap();
+        assert_eq!(snap.settled.len(), 1);
+        assert!(snap.uploads.is_empty(), "stop submitted audio");
+    }
+    assert!(app.recording(&id).await.unwrap().row.draft);
+    app.send(Command::Refine { id: id.clone() });
+    app.wait_recording(&id, |v| v.is_some_and(|r| r.take == 1)).await;
+    assert_eq!(calls.lock().unwrap().uploads.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

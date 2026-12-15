@@ -249,6 +249,27 @@ describe('Sidebar', () => {
     expect(screen.getByText('Closing session').closest('button')?.textContent).not.toContain('0:00');
   });
 
+  it('labels saved audio and distinguishes an unconfirmed submission from a failed one', () => {
+    const recent = [
+      { ...makeRow('plain', now, 'Audio'), draft: true, preview: '' },
+      { ...makeRow('check', now, 'Unresolved'), draft: true, refine_failed: 'transcription.uncertain' },
+      { ...makeRow('failed', now, 'Other audio'), draft: true, refine_failed: 'transcription.failed' },
+    ];
+    render(<Sidebar recent={recent} summary={null} session={null} me={null} route={{ page: 'home' }}
+      nowMs={now} onGo={vi.fn()} onOpenSearch={vi.fn()} />);
+    expect(screen.getByText('Draft').closest('button')?.textContent).toContain('Audio');
+    expect(screen.getByText('Unconfirmed').closest('button')?.textContent).toContain('Unresolved');
+    expect(screen.getByText('Couldn’t transcribe').closest('button')?.textContent).toContain('Other audio');
+  });
+
+  it('keeps the retry explanation available on a compact transcription status', () => {
+    const row = makeRow('pending', now, 'Still waiting');
+    render(<Sidebar recent={[row]} summary={null} session={null} me={null} route={{ page: 'home' }}
+      progress={{ ...EMPTY_PROGRESS, refines: [{ id: row.id, step: 'transcription-timeout', done: 0, of: 1 }] }}
+      nowMs={now} onGo={vi.fn()} onOpenSearch={vi.fn()} />);
+    expect(screen.getByText('Checking status').title).toContain('Checking the same transcription');
+  });
+
   it('keeps a temporary reservation distinct from a quota interruption in the recording list', () => {
     const rows = [
       { ...makeRow('wait', now - 1_000, 'Pending session'), draft: true },

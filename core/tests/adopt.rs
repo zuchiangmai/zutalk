@@ -517,9 +517,13 @@ async fn in_progress_local_recording_adopted_on_seal_refines_into_person_shelf()
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
 
-    // Recording seals under local did:key, adopts into Person A, and refines directly onto
-    // Person A's shelf (take == 1, draft == false). Wait for SQLite library sync so both
-    // `recordings` and `take_lines` reflect take 1 atomically before reading `Query::Transcript`.
+    app.wait_library(|rows| {
+        rows.iter().any(|r| r.id == rec_id && r.length_ms > 0 && r.draft && r.audio)
+    })
+    .await;
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    assert!(!app.seen.of("job.start").iter().any(|l| l.text("kind") == Some("write")));
+    app.send(Command::Refine { id: rec_id.clone() });
     app.wait_library(|rows| rows.iter().any(|r| r.id == rec_id && !r.draft)).await;
     let view = app
         .wait_recording(&rec_id, |v| v.is_some_and(|r| r.take == 1 && !r.row.draft))

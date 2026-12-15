@@ -463,6 +463,40 @@ fn unit_contracts_for_quota_polling_serde_and_refine_limit() {
     assert_eq!(batch, Command::Import { paths: vec!["/tmp/a.wav".into(), "/tmp/b.wav".into()] });
 }
 
+async fn wait_sealed(app: &App, task: &str, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while app
+            .seen
+            .of("task.end")
+            .iter()
+            .filter(|e| e.text("task") == Some(task) && e.text("code") == Some("done"))
+            .count()
+            < expected
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sealing finished");
+}
+
+async fn refine_imports(app: &App, count: usize) {
+    wait_sealed(app, "job.import", count).await;
+    let rows = app
+        .wait_library(|rows| {
+            rows.iter().filter(|r| r.title_by == TitleBy::File && r.length_ms > 0).count() == count
+        })
+        .await;
+    for row in rows.into_iter().filter(|r| r.title_by == TitleBy::File) {
+        assert!(row.draft && row.audio);
+        assert!(matches!(
+            app.recording(&row.id).await.expect("imported").refine,
+            zutalk_core::app::proto::RefineStatus::Draft { why: None }
+        ));
+        app.send(Command::Refine { id: row.id });
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_recording_three_parallel_imports_and_two_filings_run_concurrently() {
     let _store = STORE.lock().await;
@@ -584,6 +618,7 @@ async fn live_recording_three_parallel_imports_and_two_filings_run_concurrently(
     });
     app.send(Command::File { id: f_seed_a.clone(), event: event.clone(), audio: true });
     app.send(Command::File { id: f_seed_b.clone(), event, audio: true });
+    refine_imports(&app, 3).await;
 
     let rows = app
         .wait_library(|rows| {
@@ -632,7 +667,13 @@ async fn live_recording_three_parallel_imports_and_two_filings_run_concurrently(
 
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
+    wait_sealed(&app, "recording", 1).await;
+    let live = app.recording(&live_session.id).await.expect("sealed recording");
+    assert!(live.row.draft && live.row.audio && live.row.length_ms > 0);
+    assert_eq!(tr_seq.load(Ordering::SeqCst), 3);
+    app.send(Command::Refine { id: live_session.id.clone() });
     app.wait_library(|rows| rows.iter().any(|r| r.id == live_session.id && !r.draft)).await;
+    assert_eq!(tr_seq.load(Ordering::SeqCst), 4);
     assert_eq!(app.seen.refused(), 0);
 }
 
@@ -858,6 +899,7 @@ async fn granted_quota_scales_refine_concurrency_and_releases_slot_on_retry() {
     app_1.send(Command::Import {
         paths: vec![w1a.to_string_lossy().into(), w1b.to_string_lossy().into()],
     });
+    refine_imports(&app_1, 2).await;
     app_1.wait_library(|rows| rows.iter().filter(|r| !r.draft).count() == 2).await;
     assert_eq!(peak_1.load(Ordering::SeqCst), 1, "maxAsyncPerUser=1 must serialize uploads");
     drop(app_1);
@@ -879,6 +921,7 @@ async fn granted_quota_scales_refine_concurrency_and_releases_slot_on_retry() {
             w3c.to_string_lossy().into(),
         ],
     });
+    refine_imports(&app_3, 3).await;
     app_3.wait_library(|rows| rows.iter().filter(|r| !r.draft).count() == 3).await;
     let observed = peak_3.load(Ordering::SeqCst);
     assert!(
@@ -956,6 +999,7 @@ async fn granted_quota_scales_refine_concurrency_and_releases_slot_on_retry() {
     app_retry.send(Command::Import {
         paths: vec![r1.to_string_lossy().into(), r2.to_string_lossy().into()],
     });
+    refine_imports(&app_retry, 2).await;
     app_retry.wait_library(|rows| rows.iter().any(|r| !r.draft)).await;
     assert!(
         started.elapsed() < Duration::from_millis(AGAIN_MS / 2),
@@ -1033,6 +1077,11 @@ async fn single_writer_commit_take_preserves_concurrent_about_edits() {
         ..config(data)
     });
     app.until(|s| s.me.as_deref() == Some(ME)).await;
+
+    let original = app.recording(&rec_id).await.expect("original draft");
+    assert!(original.row.draft && original.row.audio);
+    assert!(!poll_entered.load(Ordering::Acquire));
+    app.send(Command::Refine { id: rec_id.clone() });
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !poll_entered.load(Ordering::Acquire) {
@@ -1389,6 +1438,7 @@ async fn full_64_file_import_batch_completes_without_stats_full_task_overflow() 
     }
 
     app.send(Command::Import { paths });
+    refine_imports(&app, IMPORT_BATCH_MAX_FILES).await;
     app.wait_library(|rows| {
         rows.len() == IMPORT_BATCH_MAX_FILES && rows.iter().all(|r| !r.draft && r.length_ms == 300)
     })
@@ -1402,6 +1452,8 @@ async fn full_64_file_import_batch_completes_without_stats_full_task_overflow() 
     })
     .await;
 
+    assert_eq!(file_seq.load(Ordering::SeqCst), IMPORT_BATCH_MAX_FILES);
+    assert_eq!(tr_seq.load(Ordering::SeqCst), IMPORT_BATCH_MAX_FILES);
     let full_events = app.seen.of("stats.full");
     assert!(
         full_events.is_empty(),
@@ -1412,11 +1464,21 @@ async fn full_64_file_import_batch_completes_without_stats_full_task_overflow() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_mid_refine_deletes_remote_soniox_transcription_and_file_and_clears_journal() {
+    remove_during_transcription(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_before_creation_reply_only_deletes_the_matching_remote_job() {
+    remove_during_transcription(true).await;
+}
+
+async fn remove_during_transcription(before_reply: bool) {
     let _store = STORE.lock().await;
     signed_in();
 
     let stt = MockServer::start().await;
-    let poll_entered = Arc::new(AtomicBool::new(false));
+    let rec_id = format!("{NOW:011x}0000aa01");
+    let ready_to_cancel = Arc::new(AtomicBool::new(false));
     let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
 
     Mock::given(method("POST"))
@@ -1424,13 +1486,22 @@ async fn remove_mid_refine_deletes_remote_soniox_transcription_and_file_and_clea
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "file-orphan-1" })))
         .mount(&stt)
         .await;
+    let entered = ready_to_cancel.clone();
     Mock::given(method("POST"))
         .and(path("/v1/transcriptions"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "tr-orphan-1" })))
+        .respond_with(move |_req: &Request| {
+            let reply = ResponseTemplate::new(201).set_body_json(json!({ "id": "tr-orphan-1" }));
+            if before_reply {
+                entered.store(true, Ordering::Release);
+                reply.set_delay(Duration::from_secs(30))
+            } else {
+                reply
+            }
+        })
         .mount(&stt)
         .await;
     {
-        let entered = poll_entered.clone();
+        let entered = ready_to_cancel.clone();
         Mock::given(method("GET"))
             .and(path("/v1/transcriptions/tr-orphan-1"))
             .respond_with(move |_req: &Request| {
@@ -1440,13 +1511,20 @@ async fn remove_mid_refine_deletes_remote_soniox_transcription_and_file_and_clea
             .mount(&stt)
             .await;
     }
+    let name = format!("zutalk-{rec_id}.ogg");
+    let jobs = if before_reply {
+        json!([
+            {"id":"tr-orphan-1", "client_reference_id":name, "file_id":"file-orphan-1"},
+            {"id":"unrelated", "client_reference_id":name, "file_id":"other-file"}
+        ])
+    } else {
+        json!([])
+    };
     Mock::given(method("GET"))
         .and(path_regex("^/v1/(files|transcriptions)$"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(
-                json!({ "files": [], "transcriptions": [], "next_page_cursor": null }),
-            ),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({ "files": [], "transcriptions": jobs, "next_page_cursor": null }),
+        ))
         .mount(&stt)
         .await;
     {
@@ -1467,7 +1545,6 @@ async fn remove_mid_refine_deletes_remote_soniox_transcription_and_file_and_clea
 
     let dir = tempfile::tempdir().expect("dir");
     let data = dir.path();
-    let rec_id = format!("{NOW:011x}0000aa01");
     seed_finished_recording(data, &rec_id, "Cancel Remote Cleanup", 1_000);
 
     let mut cfg = config(data);
@@ -1478,8 +1555,8 @@ async fn remove_mid_refine_deletes_remote_soniox_transcription_and_file_and_clea
 
     app.send(Command::Refine { id: rec_id.clone() });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !poll_entered.load(Ordering::Acquire) {
-        assert!(tokio::time::Instant::now() < deadline, "refine did not reach Soniox poll");
+    while !ready_to_cancel.load(Ordering::Acquire) {
+        assert!(tokio::time::Instant::now() < deadline, "refine did not reach cancellation point");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -1637,6 +1714,7 @@ async fn destroy_audio_and_zero_day_retain_protect_in_flight_refining_and_filing
     let trigger_wav = data.join("SweepTrigger.wav");
     wav(&trigger_wav, 600);
     app.send(Command::Import { paths: vec![trigger_wav.to_string_lossy().into()] });
+    refine_imports(&app, 1).await;
     let rows = app
         .wait_library(|rows| rows.iter().any(|r| r.title == "SweepTrigger" && !r.draft && !r.audio))
         .await;

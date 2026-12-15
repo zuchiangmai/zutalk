@@ -558,10 +558,14 @@ async fn a_recording_is_signed_to_its_end_by_whoever_signed_its_start() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
-    // The task started under the person's shelf and keys: once `progress.refine` reports "offline",
-    // `seal()` has already written the sealed length record to that shelf.
-    app.wait_progress(|p| p.refine.as_ref().is_some_and(|w| w.id == id && w.step == "offline"))
-        .await;
+    let shelf = hub::shelf(dir.path());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while shelf.about(&id).expect("person shelf").is_none_or(|r| r.about.length_ms == 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recording sealed on the original shelf");
     assert!(app.library().await.is_empty(), "the local shelf must not hold the person's recording");
 
     let person_dir = dir.path().join("records").join(ME.replace(':', "-"));
@@ -769,18 +773,44 @@ async fn a_recording_stops_at_once_and_is_kept_whole() {
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
-    let prog = app.wait_progress(|p| p.refine.is_some()).await;
-    assert!(
-        matches!(prog.refine.as_ref().map(|w| w.step.as_str()), Some("closing" | "offline")),
-        "{prog:?}"
-    );
-    // The tape is sealed behind the stop, and the transcript waits for a key.
-    app.wait_progress(|p| p.refine.as_ref().is_some_and(|w| w.step == "offline")).await;
-    let row = app.wait_library(|rows| !rows.is_empty()).await[0].clone();
+    let row =
+        app.wait_library(|rows| rows.iter().any(|r| r.audio && r.length_ms > 0)).await[0].clone();
     assert!((900..2_000).contains(&row.length_ms) && row.draft, "{row:?}");
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    assert!(app.seen.of("write.skipped").is_empty());
+    assert!(!app.seen.of("job.start").iter().any(|l| l.text("kind") == Some("write")));
     // What the person chose for the next recording is still there after a restart.
     let mut again = App::start(dir.path());
     assert_eq!(again.until(|_| true).await.setup, setup);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_manual_request_during_sealing_survives_rapid_clicks() {
+    let _store = STORE.lock().await;
+    hub::nobody();
+    let dir = tempfile::tempdir().unwrap();
+    let asked = hub::Asked::default();
+    let stt = hub::soniox(&asked).await;
+    let mut app =
+        App::with(Config { soniox: format!("{}/v1", stt.uri()), ..config(dir.path(), NOWHERE) });
+    app.until(|_| true).await;
+    app.send(Command::Setup {
+        setup: Setup { spoken: vec!["en".into()], shown: vec!["en".into()], ..Setup::default() },
+    });
+    app.send(Command::Start);
+    let id = app.session(|s| s.is_some()).await.unwrap().id;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    app.send(Command::Stop);
+    for _ in 0..5 {
+        app.send(Command::Refine { id: id.clone() });
+    }
+    app.wait_recording(&id, |r| r.is_some_and(|r| r.take == 1)).await;
+    app.wait_progress(|p| p.refines.is_empty() && p.queued_refines == 0).await;
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert_eq!(
+        app.seen.of("job.start").iter().filter(|e| e.text("kind") == Some("write")).count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -807,7 +837,9 @@ async fn an_imported_file_is_a_recording_and_a_change_is_one_more_record() {
         .await
         .expect("it is open");
     assert_eq!((open.row.title.as_str(), open.speakers["1"].as_str()), ("Budget", "Chair"));
-    // A line is corrected on the record, not on a draft that is about to be replaced.
+    app.send(Command::Refine { id: id.clone() });
+    app.wait_progress(|p| p.refine.as_ref().is_some_and(|w| w.id == id && w.step == "offline"))
+        .await;
     let key = format!("{id}.0.00000");
     app.send(change(Change::Line { key, language: "en".into(), text: "Hello".into() }));
     app.notice("recording.writing").await;
@@ -943,7 +975,9 @@ async fn a_change_is_one_more_record() {
         .await
         .expect("it is open");
     assert_eq!((open.row.title.as_str(), open.speakers["1"].as_str()), ("Budget", "Chair"));
-    // A line is corrected on the record, not on a draft that is about to be replaced.
+    app.send(Command::Refine { id: id.clone() });
+    app.wait_progress(|p| p.refine.as_ref().is_some_and(|w| w.id == id && w.step == "offline"))
+        .await;
     let key = format!("{id}.0.00000");
     app.send(change(Change::Line { key, language: "en".into(), text: "Hello".into() }));
     app.notice("recording.writing").await;
@@ -1258,11 +1292,8 @@ async fn without_a_key_sound_is_kept_and_the_status_says_why() {
     assert_eq!(connections.load(SeqCst), 0, "no realtime lane may dial without a key");
     soniox.verify().await;
 
-    let skipped = app.seen.of("write.skipped");
-    assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert_eq!(skipped[0].level, zutalk_log::Level::Info);
-    assert_eq!(skipped[0].u64("n"), Some(1));
-    assert_eq!(skipped[0].text("why"), Some("keys.none"));
+    assert!(app.seen.of("write.skipped").is_empty());
+    assert!(!app.seen.of("job.start").iter().any(|l| l.text("kind") == Some("write")));
     assert_eq!(app.seen.refused(), 0);
 }
 
@@ -1382,7 +1413,7 @@ async fn with_their_own_key_captions_come_without_signing_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn drafts_without_a_key_wait_quietly_and_are_written_once_there_is_one() {
+async fn adding_a_key_and_restarting_leave_drafts_idle_until_explicit_refine() {
     use zutalk_core::record::shelf::{About, RECORDING};
 
     let _store = STORE.lock().await;
@@ -1419,19 +1450,67 @@ async fn drafts_without_a_key_wait_quietly_and_are_written_once_there_is_one() {
     assert!(latest.refine.is_none());
     assert!(stt.received_requests().await.expect("requests").is_empty());
 
-    let skipped = app.seen.of("write.skipped");
-    assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert_eq!(skipped[0].level, zutalk_log::Level::Info);
-    assert_eq!(skipped[0].u64("n"), Some(2));
-    assert_eq!(skipped[0].text("why"), Some("keys.none"));
-
-    // Setting an own Soniox key re-runs recover and writes both waiting drafts.
+    assert!(app.seen.of("write.skipped").is_empty());
+    assert!(!app.seen.of("job.start").iter().any(|l| l.text("kind") == Some("write")));
     app.send(Command::OwnKey { service: "soniox".into(), key: Some("sk-own-test-key".into()) });
+    for row in &rows {
+        app.wait_recording(&row.id, |r| {
+            r.is_some_and(|v| {
+                v.refine == zutalk_core::app::proto::RefineStatus::Draft { why: None }
+            })
+        })
+        .await;
+    }
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    assert!(asked.lock().unwrap().is_empty());
+    drop(app);
+    let mut app =
+        App::with(Config { soniox: format!("{}/v1", stt.uri()), ..config(data, NOWHERE) });
+    app.until(|s| s.keys.iter().any(|(svc, from)| svc == "soniox" && *from == keys::From::Own))
+        .await;
+    app.wait_library(|rows| rows.len() == 2 && rows.iter().all(|r| r.draft && r.audio)).await;
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    assert!(asked.lock().unwrap().is_empty());
+    app.send(Command::Refine { id: "draft1".into() });
+    let after = app.wait_library(|rows| rows.iter().any(|r| r.id == "draft1" && !r.draft)).await;
+    assert!(after.iter().any(|r| r.id == "draft2" && r.draft && r.audio));
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    app.send(Command::Refine { id: "draft2".into() });
     let rows = app.wait_library(|rows| rows.len() == 2 && rows.iter().all(|r| !r.draft)).await;
     app.wait_progress(|p| p.refine.is_none()).await;
     assert_eq!(rows.len(), 2);
     assert_eq!(asked.lock().expect("one at a time").len(), 2);
     assert_eq!(app.seen.refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_seals_interrupted_audio_without_starting_a_transcription() {
+    use zutalk_core::record::shelf::{About, RECORDING};
+
+    let _store = STORE.lock().await;
+    hub::nobody();
+    let dir = tempfile::tempdir().expect("data");
+    let id = "unfinished";
+    let now = wall_ms() as i64;
+    let shelf = hub::local_shelf(dir.path());
+    let about = About { started: now, spoken: vec!["en".into()], ..About::default() };
+    shelf.put(id, RECORDING, &[(id.into(), Some(about))], now).unwrap();
+    hub::tape(dir.path(), id, 1);
+    let asked = hub::Asked::default();
+    let stt = hub::soniox(&asked).await;
+    let mut app =
+        App::with(Config { soniox: format!("{}/v1", stt.uri()), ..config(dir.path(), NOWHERE) });
+    app.wait_library(|rows| {
+        rows.iter().any(|r| r.id == id && r.length_ms == 1_000 && r.draft && r.audio)
+    })
+    .await;
+    app.wait_progress(|p| p.refines.is_empty() && p.queued_refines == 0).await;
+    assert_eq!(shelf.about(id).unwrap().unwrap().about.length_ms, 1_000);
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(
+        !stt.received_requests().await.unwrap().iter().any(|req| req.method.as_str() == "POST")
+    );
+    assert!(app.seen.of("refine.state").is_empty());
 }
 
 #[tokio::test]
@@ -2858,6 +2937,8 @@ async fn a_tape_that_cannot_be_read_fails_the_job_with_a_code() {
     std::fs::write(&tape_file, &bytes).expect("corrupt tape");
 
     let mut app = App::start(dir.path());
+    app.wait_library(|rows| rows.iter().any(|r| r.id == id && r.draft && r.audio)).await;
+    app.send(Command::Refine { id: id.into() });
     app.notice("tape").await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

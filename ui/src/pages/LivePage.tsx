@@ -37,7 +37,7 @@ import { TopBar } from '../shell/TopBar';
 import { captionLimit, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
 import { LiveDisclosure, recordingProblem, RecordingNotice } from './LiveControls';
 import { shortenAudienceLink } from './HostPage';
-import { LiveCaptions } from './LiveCaptions';
+import { CaptionAlerts, LiveCaptions } from './LiveCaptions';
 import { resolveAudioInputTrigger } from './AudioInputMenu';
 import { RecordingMonitor } from './RecordingMonitor';
 import { levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
@@ -268,6 +268,9 @@ export function LiveView({
   }, [noteFrame, elapsedMs, onAddNote]);
 
   const columns = frame?.columns ?? [];
+  const showAlerts = !paused && !audioOnly && columns.some(c => c.health.is !== 'Live');
+  const monitorStatus: Session['status'] = showAlerts && session.status.is === 'Recording'
+    ? { is: 'Behind' } : session.status;
   const hasAnyCaptions =
     transcriptLines.length > 0 ||
     columns.some((col) => col.lines.length > 0 || Boolean(col.tail?.text));
@@ -584,7 +587,7 @@ export function LiveView({
                       keepLines={canPairPending ? 0 : 6}
                       variant="stacked"
                       inactive={audioOnly || paused}
-                      onReconnect={onReconnect}
+                      externalAlerts
                     />
                   )}
                 </>
@@ -640,7 +643,7 @@ export function LiveView({
                       layout="Reading"
                       variant="columns"
                       inactive={audioOnly || paused}
-                      onReconnect={onReconnect}
+                      externalAlerts
                     />
                   )}
                 </>
@@ -655,6 +658,7 @@ export function LiveView({
           )}
 
           <div className="capsule">
+            {showAlerts && <CaptionAlerts columns={columns} onReconnect={onReconnect} />}
             <RecordingNotice status={session.status} columns={columns} audioProblem={audioProblem}
               sampled={!paused && (input.sampled ?? input.at > 0)} review={review}
               signedIn={signedIn} quotaMs={quotaMs} dailyBlocked={dailyBlocked}
@@ -663,9 +667,9 @@ export function LiveView({
             <div className="record-time">
               <span className={audioProblem ? 'dot' : 'dot live'} />
               <span className="clock">{clock(elapsedMs)}</span>
-              {!audioOnly && !audioProblem && !review && <span className="record-sr" role="status">{t(sessionStatusView(session.status).labelKey)}</span>}
+              {!audioOnly && !showAlerts && !audioProblem && !review && <span className="record-sr" role="status">{t(sessionStatusView(session.status).labelKey)}</span>}
             </div>
-            <RecordingMonitor status={session.status} input={input} device={device} columns={columns}
+            <RecordingMonitor status={monitorStatus} input={input} device={device} columns={columns}
               inputStopped={audioProblem?.inputStopped}
               system={system} />
             <div className="record-actions">

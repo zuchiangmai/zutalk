@@ -250,6 +250,7 @@ pub struct SearchResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurveyRow {
     pub id: String,
+    pub length_ms: u32,
     pub started: i64,
     pub take: u32,
     pub moved: bool,
@@ -908,12 +909,12 @@ impl Index {
     }
 
     /// Reads lightweight recording status rows directly from SQLite (`O(N)` in-memory table scan,
-    /// `< 0.5 ms`, zero filesystem pack reads) for retention and auto-refinement surveys.
+    /// `< 0.5 ms`, zero filesystem pack reads) for retention and interrupted recording recovery.
     pub fn survey_rows(&self) -> Result<Vec<SurveyRow>, &'static str> {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT id, started, take, moved, audio, refine_error \
+                "SELECT id, started, take, moved, audio, refine_error, length_ms \
                  FROM recordings ORDER BY started DESC",
             )
             .map_err(|_| "index")?;
@@ -926,6 +927,7 @@ impl Index {
                     moved: r.get::<_, i64>(3)? != 0,
                     audio: r.get::<_, i64>(4)? != 0,
                     refine_error: r.get(5)?,
+                    length_ms: r.get::<_, i64>(6)?.max(0) as u32,
                 })
             })
             .map_err(|_| "index")?;

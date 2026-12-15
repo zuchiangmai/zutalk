@@ -251,18 +251,84 @@
   vertical-align: middle;
 }
 
-.live-health-bar {
+.live-health-bar, .live-health-bar [role=status] {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 28px 0;
-}
-
-.live-health-item {
-  display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.live-health-bar {
+  flex: none;
+  justify-content: center;
+}
+.live-health-bar [role=status] {
+  flex-wrap: wrap;
+}
+.live-health-bar .tag {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.live-health-bar :is(.health-short,.health-compact) { display: none; }
+.live-health-bar bdi { font-weight: 650; }
+.live-health-bar .pill { flex: none; }
+.capsule > .live-health-bar { flex-basis: 100%; }
+.capsule:has(.live-health-bar) { border-radius: var(--r-xl); }
+.cap-win > .live-health-bar {
+  align-self: center;
+  max-width: 100%;
+  padding: 3px 6px;
+  border-radius: 12px;
+  background: var(--paper);
+  cursor: default;
+}
+.cap-win .live-health-bar .pill {
+  min-height: 32px;
+  padding: 4px 10px;
+}
+.cap-win > .live-health-bar + .cap-bar-wrap {
+  height: 0;
+  margin: 0;
+}
+.cap-win:is(:hover, .chrome-on) > .live-health-bar + .cap-bar-wrap {
+  height: auto;
+  margin-top: 2px;
+}
+@media (max-width: 600px), (max-height: 150px) {
+  .cap-win .live-health-bar .health-detail, .cap-win .live-health-bar .pill span { display: none; }
+  .cap-win .live-health-bar .health-short { display: inline; }
+  .cap-win .live-health-bar .pill { padding: 0; width: 32px; justify-content: center; }
+}
+@media (max-height: 150px) {
+  .cap-win[data-window=captions] { padding: 1px 4px; }
+  .cap-win .cap-bar { padding: 0 4px; }
+  .cap-win .seg { white-space: nowrap; }
+  .cap-win .cap-canvas .caps { padding-block-end: 0; }
+  .cap-win:has(> .live-health-bar) {
+    display: grid;
+    grid-template-columns: minmax(0, auto) minmax(50px, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    column-gap: 2px;
+  }
+  .cap-win > .live-health-bar + .cap-bar-wrap, .cap-win:is(:hover, .chrome-on) > .live-health-bar + .cap-bar-wrap {
+    height: auto;
+    min-width: 0;
+    margin: 0;
+  }
+  .cap-win:has(> .live-health-bar) .cap-canvas { grid-column: 1 / -1; }
+}
+@media (max-width: 370px), (max-height: 150px) and (max-width: 530px) {
+  .cap-win .live-health-bar:has(.tag + .tag) :is(bdi, .health-short) { display: none; }
+  .cap-win .live-health-bar:has(.tag + .tag) .health-compact {
+    display: inline-flex;
+    gap: 2px;
+    align-items: center;
+    white-space: nowrap;
+  }
+  .cap-win .live-health-bar, .cap-win .live-health-bar [role=status] { gap: 3px; }
+  .cap-win .live-health-bar .tag { padding: 2px 4px; font-size: 11px; }
+  .cap-win .live-health-bar .tag:only-child { flex-wrap: wrap; gap: 0 4px; justify-content: center; }
 }
 
 .live-font-ctrl {

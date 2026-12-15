@@ -12,6 +12,7 @@ use crate::capture::codec::Format;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -432,6 +433,31 @@ pub fn read_wide(
 /// Whether any of the audio is on the disk.
 pub fn kept(dir: &Path) -> bool {
     first_tape(dir) || second_tape(dir)
+}
+
+/// In-process identity of the minute files for disposable views. Journals aren't audio.
+pub(crate) fn revision(dir: &Path) -> io::Result<Option<u64>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((n, ext)) = name.to_str().and_then(|s| s.split_once('.')) else { continue };
+        if matches!(ext, "tape" | coded::EXTENSION) && n.parse::<u32>().is_ok() {
+            let meta = entry.metadata()?;
+            files.push((name, meta.len(), meta.modified()?));
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    files.sort_unstable();
+    let mut hash = DefaultHasher::new();
+    files.hash(&mut hash);
+    Ok(Some(hash.finish()))
 }
 
 /// Deletes the audio for good: every minute, then the folder, unless something else is in it

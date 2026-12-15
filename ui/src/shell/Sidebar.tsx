@@ -8,8 +8,7 @@ import type { Route } from '../bus/route';
 import { clock, formatMonth, langName, t, word } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Tag } from '../ds/primitives';
-import { findWriting } from '../ds/stateView';
-import { quotaLimit } from '../bus/quota';
+import { findWriting, recordingIssueLabel } from '../ds/stateView';
 
 /** Sidebar shows at most 12 recent recordings; older recordings fold into monthly counts (P3.md §3.4). */
 export const LIBRARY_SIDEBAR_RECENT_ROWS = 12;
@@ -221,14 +220,14 @@ export function Sidebar({
                     {r.filed && <Icon name="arrow-up-right" size="s" label={t('code.city.filed')} />}
                     {activeWork?.step === 'quota.held' ? (
                       <Tag title={t('step.quota.held')}>{t('quota.waiting')}</Tag>
+                    ) : activeWork?.step === 'transcription-timeout' ? (
+                      <Tag tone="ok" title={t('step.transcription-timeout')}>{t('transcription.checking')}</Tag>
                     ) : activeWork ? (
                       <Tag tone="ok">{word('step code', activeWork.step)}</Tag>
-                    ) : quotaLimit(r.refine_failed ?? undefined) ? (
-                      <Tag tone="warn">{t('quota.reached')}</Tag>
                     ) : r.refine_failed ? (
-                      <Tag tone="danger">{t('refine.failed')}</Tag>
+                      <Tag tone="warn" title={word('code', r.refine_failed)}>{t(recordingIssueLabel(r.refine_failed))}</Tag>
                     ) : r.draft ? (
-                      <Tag>{t('draft')}</Tag>
+                      <Tag>{t('library.filter.draft')}</Tag>
                     ) : null}
                   </span>
                 </button>

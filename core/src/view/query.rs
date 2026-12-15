@@ -393,6 +393,11 @@ impl ViewEngine {
         src.ready = ready;
     }
 
+    /// Cancel any measurement and release the levels as soon as audio is destroyed.
+    pub(crate) fn forget_audio(&self, id: &str) {
+        self.0.source.lock().unwrap_or_else(PoisonError::into_inner).envelope.forget(id);
+    }
+
     /// Updates whether a Soniox key is currently available (affects `RecordingView.refine`).
     pub fn set_has_soniox_key(&self, has_soniox_key: bool) {
         let mut src = self.0.source.lock().unwrap_or_else(PoisonError::into_inner);
@@ -819,7 +824,7 @@ fn execute_blocking(
                 &src.envelope,
                 reader,
                 src.tapes.join(&id),
-                (id, take, duration),
+                (id, take, &rec.about),
             )?;
             let n = data.bins.len();
             Ok((QueryValue::Overview(Some(data)), n))

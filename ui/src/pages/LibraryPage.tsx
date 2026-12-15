@@ -23,9 +23,8 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
-import { quotaLimit } from '../bus/quota';
 import { LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
-import { findWriting } from '../ds/stateView';
+import { findWriting, recordingIssueLabel } from '../ds/stateView';
 
 /** Page size for monthly library queries, matching core LIBRARY_PAGE_DEFAULT_ROWS (P3.md §3.4). */
 export const LIBRARY_PAGE_ROWS = 50;
@@ -449,10 +448,10 @@ export function LibraryView({
                           </Tag>
                         ) : row.refine_failed ? (
                           <Tag tone="warn" title={word('code', row.refine_failed)}>
-                            {t(quotaLimit(row.refine_failed) ? 'quota.reached' : 'refine.failed')}
+                            {t(recordingIssueLabel(row.refine_failed))}
                           </Tag>
                         ) : row.draft ? (
-                          <Tag>{t('draft')}</Tag>
+                          <Tag>{t('library.filter.draft')}</Tag>
                         ) : null}
                       </span>
                       <span className="num" style={{ textAlign: 'right' }}>

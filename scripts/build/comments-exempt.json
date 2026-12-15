@@ -29,7 +29,7 @@
   },
   {
     "file": "core/src/ai/write.rs",
-    "max": 32
+    "max": 20
   },
   {
     "file": "core/src/app/core.rs",
@@ -37,7 +37,7 @@
   },
   {
     "file": "core/src/app/hub.rs",
-    "max": 7
+    "max": 5
   },
   {
     "file": "core/src/app/proto.rs",
@@ -53,7 +53,7 @@
   },
   {
     "file": "core/src/app/work/desk.rs",
-    "max": 9
+    "max": 7
   },
   {
     "file": "core/src/app/work/local.rs",
@@ -141,11 +141,11 @@
   },
   {
     "file": "core/tests/adopt.rs",
-    "max": 76
+    "max": 73
   },
   {
     "file": "core/tests/app.rs",
-    "max": 98
+    "max": 86
   },
   {
     "file": "core/tests/audio.rs",
@@ -185,11 +185,11 @@
   },
   {
     "file": "core/tests/frame.rs",
-    "max": 15
+    "max": 13
   },
   {
     "file": "core/tests/glossary.rs",
-    "max": 8
+    "max": 7
   },
   {
     "file": "core/tests/host.rs",
@@ -209,7 +209,7 @@
   },
   {
     "file": "core/tests/knowledge.rs",
-    "max": 28
+    "max": 26
   },
   {
     "file": "core/tests/lang.rs",
@@ -225,7 +225,7 @@
   },
   {
     "file": "core/tests/liveness.rs",
-    "max": 119
+    "max": 116
   },
   {
     "file": "core/tests/migrate.rs",
@@ -249,7 +249,7 @@
   },
   {
     "file": "core/tests/retain.rs",
-    "max": 16
+    "max": 12
   },
   {
     "file": "core/tests/shelf.rs",
@@ -269,7 +269,7 @@
   },
   {
     "file": "core/tests/takes.rs",
-    "max": 23
+    "max": 19
   },
   {
     "file": "core/tests/tape.rs",
@@ -285,7 +285,7 @@
   },
   {
     "file": "core/tests/view.rs",
-    "max": 75
+    "max": 71
   },
   {
     "file": "core/tests/view_scale.rs",
@@ -297,7 +297,7 @@
   },
   {
     "file": "core/tests/write.rs",
-    "max": 31
+    "max": 27
   },
   {
     "file": "log/src/hear.rs",
@@ -436,10 +436,6 @@
     "max": 8
   },
   {
-    "file": "ui/src/pages/LibraryPage.tsx",
-    "max": 1
-  },
-  {
     "file": "ui/src/pages/LiveCaptions.tsx",
     "max": 1
   },
@@ -449,14 +445,10 @@
   },
   {
     "file": "ui/src/pages/ReaderPage.tsx",
-    "max": 3
-  },
-  {
-    "file": "ui/src/shell/Shell.tsx",
     "max": 1
   },
   {
-    "file": "ui/src/shell/Sidebar.tsx",
+    "file": "ui/src/shell/Shell.tsx",
     "max": 1
   },
   {
@@ -493,7 +485,7 @@
   },
   {
     "file": "ui/tests/library_settings.test.tsx",
-    "max": 31
+    "max": 29
   },
   {
     "file": "ui/tests/motion.test.ts",

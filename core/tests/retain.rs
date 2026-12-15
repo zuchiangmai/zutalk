@@ -221,8 +221,14 @@ async fn once_the_record_is_written_audio_kept_only_until_then_goes() {
     let file = data.join("Planning.wav");
     wav(&file, 1_500);
     app.send(Command::Import { paths: vec![file.to_string_lossy().into()] });
-    // Once its tape is sealed the audio stays until it is written; then it goes, and the
-    // transcript is the text.
+    let id = app
+        .wait_library(|rows| rows.iter().any(|r| r.audio && r.draft && r.length_ms == 1500))
+        .await[0]
+        .id
+        .clone();
+    app.wait_progress(|p| p.imports.is_empty() && p.queued_imports == 0).await;
+    assert!(asked.lock().unwrap().is_empty());
+    app.send(Command::Refine { id });
     let gone = |rows: &[LibraryRow]| {
         let kept = |row: &LibraryRow| row.audio || !row.draft || row.length_ms == 0;
         assert!(rows.iter().all(kept), "{rows:?}");
@@ -236,8 +242,7 @@ async fn once_the_record_is_written_audio_kept_only_until_then_goes() {
     assert!(fs::read_dir(data.join("tape")).expect("the folder").next().is_none());
 }
 
-/// Seeds an owed draft recording (already sealed with `length_ms > 0`, `take == 0`) on the local
-/// shelf with 1 s of tape so startup recovery sends it straight to `job.write`.
+/// A sealed one-second recording with no live text.
 fn owed_local_draft(data: &Path, id: &str, started: i64) {
     let shelf = hub::local_shelf(data);
     let about = About {
@@ -346,6 +351,14 @@ async fn transcripts_run_in_parallel_within_slot_bound() {
         soniox: format!("{}/v1", server.uri()),
         ..config(data)
     });
+    app.wait_library(|rows| {
+        ids.iter().all(|id| rows.iter().any(|r| r.id == *id && r.audio && r.draft))
+    })
+    .await;
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    for id in ids {
+        app.send(Command::Refine { id: id.into() });
+    }
     app.wait_library(|rows| ids.iter().all(|id| rows.iter().any(|r| r.id == *id && !r.draft)))
         .await;
     app.wait_progress(|p| p.refines.is_empty() && p.queued_refines == 0).await;
@@ -455,7 +468,14 @@ async fn one_that_waits_to_try_again_does_not_hold_up_the_next() {
         ..config(data)
     });
 
-    // Wait until one draft is written (!draft) while the failed draft is in retry backoff.
+    app.wait_library(|rows| {
+        ids.iter().all(|id| rows.iter().any(|r| r.id == *id && r.audio && r.draft))
+    })
+    .await;
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    for id in ids {
+        app.send(Command::Refine { id: id.into() });
+    }
     app.wait_library(|rows| rows.iter().any(|r| !r.draft)).await;
     let elapsed = started.elapsed();
     assert!(

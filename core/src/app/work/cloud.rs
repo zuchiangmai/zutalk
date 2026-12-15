@@ -23,7 +23,7 @@ use crate::live::lines::Line;
 use crate::out::city::Filing;
 use crate::out::host::{self, HOST_ARM_POLL_MS, HOST_KEEPALIVE_MS, HOST_SLOT_MS, Write};
 use crate::record::shelf::{FILING, Shelf, TitleBy};
-use crate::record::takes::{self, RefineEvent, RefineFailure, RefineStatus, refine_step};
+use crate::record::takes::{RefineEvent, RefineFailure, RefineStatus, refine_step};
 use crate::rt::queue::Tx;
 use crate::rt::signal::{Reading, Register};
 use crate::rt::stats::Counter;
@@ -163,14 +163,18 @@ impl RefineGate {
         for (job, permit) in ready {
             let tree = job.ctx.work_tree.clone();
             let gate = self.clone();
-            tree.spawn("job.write", async move {
+            let task = match &job.mode {
+                RefineMode::Write => "job.write",
+                RefineMode::Recovered => "job.recover",
+            };
+            tree.spawn(task, async move {
                 let _task_guard = RefineTaskGuard { gate };
                 let id = job.ctx.id.clone();
                 let epoch = job.ctx.epoch;
                 let results = job.ctx.results.clone();
                 let (ok, refile) = match job.mode {
                     RefineMode::Write => job.ctx.write_job(permit, job.queued_at).await,
-                    RefineMode::Recovered => job.ctx.finish_recovered(permit, job.queued_at).await,
+                    RefineMode::Recovered => (job.ctx.finish_recovered(permit).await, None),
                 };
                 let sent = results.send(Msg::Wrote { id, epoch, ok, refile }).await;
                 let _ = sent; // dropped: the hub has ended
@@ -981,7 +985,6 @@ pub(super) struct WriteCtx {
     pub next_seq: Arc<AtomicU64>,
     pub jobs_done: Counter,
     pub jobs_failed: Counter,
-    pub manual: bool,
     pub from_state: RefineStatus,
     pub live_active: Arc<AtomicBool>,
 }
@@ -1040,20 +1043,7 @@ impl WriteCtx {
         self.config.tapes().join(&self.id)
     }
 
-    async fn seal_and_decide(
-        &mut self,
-        recovered: Result<u32, &'static str>,
-        on_write_task: bool,
-    ) -> Option<write::Owed> {
-        let recovered_ok = recovered.is_ok();
-        if !on_write_task {
-            let used_s = match recovered {
-                Ok(0) => 0,
-                _ => self.keys.live_sent_seconds(),
-            };
-            self.keys.settle_live(used_s).await;
-            self.refine_bg.notify_settled();
-        }
+    async fn seal(&mut self, recovered: Result<u32, &'static str>) -> bool {
         if recovered == Ok(0) {
             let tape_dir = self.tape();
             let destroyed =
@@ -1062,154 +1052,48 @@ impl WriteCtx {
                 self.said.say("tape.destroy");
             }
         }
-        let (audio, mut has_draft_lines, mut has_incomplete_draft) = if matches!(recovered, Ok(ms) if ms > 0)
-        {
-            let tape_dir = self.tape();
-            let audio = self
-                .work_tree
-                .blocking("tape.kept", move || tape::kept(&tape_dir))
-                .await
-                .unwrap_or(false);
-            let initial_shelf = self.shelf.clone();
-            let initial_id = self.id.clone();
-            let (draft_lines, incomplete_draft) = self
-                .work_tree
-                .blocking("takes.draft", move || takes::draft_coverage(&initial_shelf, &initial_id))
-                .await
-                .unwrap_or((false, false));
-            (audio, draft_lines, incomplete_draft)
-        } else {
-            (false, false, false)
-        };
-        let initial_by = self.shelf.by().to_owned();
         let outcome =
             self.index_sync.recording_sealed(self.id.clone(), self.shelf.clone(), recovered).await;
-        let (take, moved, target) = match outcome {
-            RecordingSealOutcome::Ready { take, moved, target } => (take, moved, target),
-            RecordingSealOutcome::Failed(c) => {
-                if recovered_ok {
-                    self.jobs_failed.add(1);
-                    self.said.say(c);
+        match outcome {
+            RecordingSealOutcome::Ready(target) if !self.cancel.is_cancelled() => {
+                if let Some(target) = target {
+                    self.shelf = target.shelf;
+                    self.keys = target.keys;
                 }
-                return None;
-            }
-            RecordingSealOutcome::Empty | RecordingSealOutcome::Gone => return None,
-        };
-        if let Some(target) = target {
-            let switched_shelf = target.shelf.by() != initial_by;
-            self.shelf = target.shelf;
-            self.keys = target.keys;
-            if switched_shelf {
-                let adopted_shelf = self.shelf.clone();
-                let adopted_id = self.id.clone();
-                (has_draft_lines, has_incomplete_draft) = self
-                    .work_tree
-                    .blocking("takes.draft", move || {
-                        takes::draft_coverage(&adopted_shelf, &adopted_id)
-                    })
-                    .await
-                    .unwrap_or((has_draft_lines, has_incomplete_draft));
-            }
-        }
-        if self.cancel.is_cancelled() {
-            return None;
-        }
-        let soniox_from = self.keys.from(Service::Soniox);
-        Some(write::owed_for(
-            take == 0,
-            audio,
-            moved,
-            soniox_from,
-            self.keys.is_zu_svc(),
-            has_draft_lines,
-            has_incomplete_draft,
-        ))
-    }
-
-    pub(super) async fn finish_recovered(
-        mut self,
-        permit: RefinePermit,
-        queued_at: tokio::time::Instant,
-    ) -> (bool, Option<Filing>) {
-        if self.cancel.is_cancelled() {
-            self.clear_cancel_slot();
-            self.progress.remove(ProgressLane::Refine, &self.id);
-            return (false, None);
-        }
-        let started = std::time::Instant::now();
-        let recovered = recording::recover_tape(&self.root, self.tape(), &self.id).await;
-        if let Err(c) = recovered {
-            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-            let ms = started.elapsed().as_millis() as u64;
-            let waited_ms = queued_at.elapsed().as_millis() as u64;
-            info!("job.start", kind = "write", job = seq, waited_ms = waited_ms);
-            warn!("job.done", kind = "write", job = seq, code = c, ms = ms);
-            self.jobs_failed.add(1);
-            self.said.say(c);
-        }
-        match self.seal_and_decide(recovered, true).await {
-            Some(write::Owed::Yes) => self.write_job(permit, queued_at).await,
-            Some(write::Owed::Waits(why)) => {
-                info!("write.skipped", n = 1usize, why = why);
-                self.spawn_auto_titles();
-                self.clear_cancel_slot();
-                self.progress.remove(ProgressLane::Refine, &self.id);
-                (false, None)
-            }
-            Some(write::Owed::No) => {
-                self.spawn_auto_titles();
-                self.clear_cancel_slot();
-                self.progress.remove(ProgressLane::Refine, &self.id);
-                (true, None)
-            }
-            None => {
-                self.clear_cancel_slot();
-                self.progress.remove(ProgressLane::Refine, &self.id);
-                (false, None)
-            }
-        }
-    }
-
-    pub(super) async fn after_seal(mut self, recovered: Result<u32, &'static str>) {
-        if self.cancel.is_cancelled() {
-            let used_s = self.keys.live_sent_seconds();
-            self.keys.settle_live(used_s).await;
-            self.refine_bg.notify_settled();
-            self.clear_cancel_slot();
-            let sent = self
-                .results
-                .send(Msg::Wrote {
-                    id: self.id.clone(),
-                    epoch: self.epoch,
-                    ok: false,
-                    refile: None,
-                })
-                .await;
-            let _ = sent; // dropped: the hub has ended
-            return;
-        }
-        let ok = match self.seal_and_decide(recovered, false).await {
-            Some(write::Owed::Yes) => {
-                self.progress.queue(ProgressLane::Refine, &self.id);
-                let gate = self.refine_bg.clone();
-                gate.enqueue(RefineJob {
-                    ctx: self,
-                    mode: RefineMode::Write,
-                    queued_at: tokio::time::Instant::now(),
-                });
-                return;
-            }
-            Some(write::Owed::Waits(why)) => {
-                info!("write.skipped", n = 1usize, why = why);
-                self.spawn_auto_titles();
-                false
-            }
-            Some(write::Owed::No) => {
                 self.spawn_auto_titles();
                 true
             }
-            None => false,
+            RecordingSealOutcome::Failed(code) => {
+                if recovered.is_ok() {
+                    self.jobs_failed.add(1);
+                    self.said.say(code);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    async fn finish_recovered(mut self, _permit: RefinePermit) -> bool {
+        let result = if self.cancel.is_cancelled() {
+            false
+        } else {
+            let recovered = recording::recover_tape(&self.root, self.tape(), &self.id).await;
+            if let Err(c) = recovered {
+                self.jobs_failed.add(1);
+                self.said.say(c);
+            }
+            self.seal(recovered).await
         };
+        self.clear_cancel_slot();
+        result
+    }
+
+    pub(super) async fn after_seal(mut self, recovered: Result<u32, &'static str>) {
+        let used_s = if recovered == Ok(0) { 0 } else { self.keys.live_sent_seconds() };
+        self.keys.settle_live(used_s).await;
+        self.refine_bg.notify_settled();
+        let ok = !self.cancel.is_cancelled() && self.seal(recovered).await;
         self.clear_cancel_slot();
         let sent = self
             .results
@@ -1271,6 +1155,12 @@ impl WriteCtx {
         let last_progress: Mutex<(String, u32, u32)> = Mutex::new(("closing".into(), 0, 0));
         let last_progress_ref = &last_progress;
         self.progress.queue(ProgressLane::Refine, &self.id);
+        let tape_dir = self.tape();
+        let _owner = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return (false, None),
+            owner = write::JournalUse::acquire(&tape_dir) => owner,
+        };
         let mut retry_n: u32 = 0;
         let written = loop {
             let (permit, waited_ms) = match initial_slot.take() {
@@ -1291,30 +1181,11 @@ impl WriteCtx {
                     return Err(End::Done);
                 }
                 let about = match self.shelf.about(&self.id) {
-                    Ok(Some(read))
-                        if (self.manual || read.about.take == 0) && tape::kept(&self.tape()) =>
-                    {
-                        read.about
-                    }
+                    Ok(Some(read)) if tape::kept(&self.tape()) => read.about,
                     _ => return Ok(()),
                 };
-                if !self.manual {
-                    let read_shelf = self.shelf.clone();
-                    let read_id = self.id.clone();
-                    let (has_draft_lines, _) = self
-                        .work_tree
-                        .blocking("takes.draft", move || {
-                            takes::draft_coverage(&read_shelf, &read_id)
-                        })
-                        .await
-                        .unwrap_or((false, false));
-                    if has_draft_lines {
-                        self.spawn_auto_titles();
-                        return Ok(());
-                    }
-                }
-                if self.cancel.is_cancelled() {
-                    return Err(End::Done);
+                if !entered_ref.load(Ordering::Acquire) {
+                    write::clear_failure(&tape_dir)?;
                 }
                 self.keys.flush_pending_settle().await;
                 if !self.live_active.load(Ordering::Relaxed) {
@@ -1507,7 +1378,7 @@ impl WriteCtx {
                     *cur = next;
                 }
                 self.spawn_auto_titles();
-                let refile = if self.manual { self.prepare_refile().await } else { None };
+                let refile = self.prepare_refile().await;
                 (true, refile)
             }
             Ok(()) => (true, None),

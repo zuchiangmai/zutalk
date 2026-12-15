@@ -118,7 +118,7 @@ pub fn initial_refine_status(
     has_key: bool,
     failed: Option<&RefineFailure>,
 ) -> RefineStatus {
-    if take > 0 {
+    if take > 0 && (!audio || failed.is_none()) {
         RefineStatus::Refined { take }
     } else if let Some(failure) = failed {
         RefineStatus::Failed { code: failure.code.clone(), at: failure.at }
@@ -264,18 +264,6 @@ pub fn read(shelf: &Shelf, id: &str, take: u32) -> Result<Vec<(String, Said)>, E
     }
     lines.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(lines.into_iter().map(|(_, key, said)| (key, said)).collect())
-}
-
-/// Reports whether take 0 has at least one spoken live draft line (excluding `"…"` gap markers)
-/// and whether any draft line is marked incomplete.
-pub fn draft_coverage(shelf: &Shelf, id: &str) -> (bool, bool) {
-    match read(shelf, id, 0) {
-        Ok(lines) => (
-            lines.iter().any(|(_, said)| !(said.line.incomplete && said.line.text == "…")),
-            lines.iter().any(|(_, said)| said.line.incomplete),
-        ),
-        Err(_) => (false, false),
-    }
 }
 
 /// Replaces all live lines of recording `id` with `said` under `take`, tombstoning every earlier

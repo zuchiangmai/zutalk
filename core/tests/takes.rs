@@ -195,7 +195,11 @@ fn refine_status_transition_table() {
     assert_eq!(refine_step(&refining, cleared, NOW + 5), refining);
     assert_eq!(refine_step(&refined, cleared, NOW + 5), refined);
 
-    // initial_refine_status table.
+    let pending = RefineFailure { code: "transcription.uncertain".into(), at: NOW };
+    assert_eq!(
+        initial_refine_status(1, true, true, Some(&pending)),
+        RefineStatus::Failed { code: pending.code, at: NOW }
+    );
     let fail_rec = RefineFailure { code: "keys.async_refused".into(), at: NOW };
     assert_eq!(
         initial_refine_status(1, false, false, Some(&fail_rec)),

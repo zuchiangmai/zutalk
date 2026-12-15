@@ -603,7 +603,14 @@ async fn selected_topic_reaches_live_and_refine_while_unselected_topic_stays_loc
 
     tokio::time::sleep(Duration::from_millis(600)).await;
     app.send(Command::Stop);
-
+    app.session(|s| s.is_none()).await;
+    let rec_id = app
+        .wait_library(|rows| rows.iter().any(|r| r.length_ms > 0 && r.audio && r.draft))
+        .await[0]
+        .id
+        .clone();
+    assert!(asked_soniox.lock().unwrap().is_empty());
+    app.send(Command::Refine { id: rec_id });
     // 2. Refine Soniox async POST /transcriptions + OpenRouter POST /chat/completions.
     let wait = async {
         while asked_soniox.lock().unwrap().is_empty() || asked_or.lock().unwrap().is_empty() {

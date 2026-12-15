@@ -702,6 +702,13 @@ impl<K: Keys> Part for Conn<K> {
     async fn run(&mut self) -> End {
         let Err(end) = self.live().await;
         self.lane.seam().await;
+        if let End::Retry(why) = end
+            && why != "cap"
+        {
+            self.lane.why = why;
+            self.lane.gauges.sent.because(why);
+            self.lane.say(Link::Connecting).await;
+        }
         if end == End::Fatal("key") {
             self.lane.keys.refused(Service::Soniox);
         }

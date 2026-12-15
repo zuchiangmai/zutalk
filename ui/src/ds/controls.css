@@ -2435,13 +2435,13 @@ span.monitor-captions { cursor: default; }
   .reader-actions .seg-i { font-size: 13px; }
   .reader-actions > .icon-btn:last-child { margin-right: -12px; }
   .reader-actions { gap: 0; justify-content: flex-end; }
-  .reader-actions .reader-refine { min-height: 44px; width: 44px; padding: 0; justify-content: center; }
-  .reader-refine span { display: none; }
+  .reader-actions .reader-refine { min-height: 44px; min-width: 44px; padding-inline: var(--s-3); justify-content: center; }
+  .reader-refine .i { display: none; }
   .recording-reader .tl-row { grid-template-columns: 84px minmax(0, 1fr); gap: 10px; padding-inline: 0; }
   .recording-reader .who { gap: 0; }
   .recording-reader .who-btn { overflow-wrap: anywhere; text-wrap: balance; }
 }
-@media (max-width: 383px) {
+@media (max-width: 480px) {
   .reader-actions .seg { flex-basis: 100%; gap: var(--s-4); }
   .reader-actions > .icon-btn:last-child { margin-right: 0; }
 }

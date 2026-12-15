@@ -186,7 +186,12 @@ export function ReaderView({
     && (overview.pending || overview.bins.some(bin => bin.seen || bin.words || bin.lost)) ? overview : null;
   const [titleDraft, setTitleDraft] = useState(row.title);
   const lastText = timeline?.last_text_ms;
+  const hasText = lastText === undefined
+    ? recording.takes.some(take => take.take === activeTake && take.lines > 0)
+    : lastText !== null;
+  const draftAction = t(hasText ? 'refine.action' : 'transcription.action');
   const showLastCaption = activeTake === 0 && lastText != null && timeline?.tail_needs_review;
+  const soundWithoutText = activeTake === 0 && lastText === null && timeline?.bins.some(bin => bin.review);
   const [openMenu, setOpenMenu] = useState<'more' | 'title' | 'export' | 'options' | null>(null);
   const [fontPx, setFontPx] = useState<number>(() => readStoredReaderFontPx());
   const moreMenuRef = useRef<HTMLDivElement>(null);
@@ -283,6 +288,7 @@ export function ReaderView({
       }
     : refineStatusView(recording.refine, row.audio);
   const limit = quotaLimit(refineView.detailCode);
+  const checkOnly = refineView.detailCode === 'transcription.uncertain';
   const pendingDuration = justSaved && !isRecordingThis && row.length_ms === 0 && refineView.kind === 'draft';
   const canManage = !isRecordingThis && !pendingDuration;
 
@@ -592,7 +598,8 @@ export function ReaderView({
         {langsLabel && <span>{langsLabel}</span>}
         {showLastCaption ? (
           <span className="last-caption num">{t('overview.last_caption', clock(lastText))}</span>
-        ) : row.draft && <Tag title={t('draft.tip')}>{t('draft')}</Tag>}
+        ) : row.draft && hasText && <Tag title={t('draft.tip')}>{t('draft')}</Tag>}
+        {soundWithoutText && <span className="last-caption" role="status">{t('overview.review')}</span>}
         {row.filed && <Tag tone="out">{t('code.city.filed')}</Tag>}
       </div>
 
@@ -645,7 +652,7 @@ export function ReaderView({
           <span className="shimmer">
             {activeImport
               ? `${t('import.active')} · ${word('step code', activeImport.step)}`
-              : stepIdx >= 0
+              : hasText && stepIdx >= 0
                 ? t('result.refining', word('step code', refineView.stepCode ?? 'closing'))
                 : word('step code', refineView.stepCode ?? 'closing')}
           </span>
@@ -662,9 +669,11 @@ export function ReaderView({
         </div>
       )}
 
-      {!pendingDuration && limit && row.audio && (
+      {canManage && limit && row.audio && (
         <div className="acts refine-limit">
-          <span role="status">{t(limit === 'daily' ? 'refine.daily' : 'refine.quota')}</span>
+          <span role="status">{hasText
+            ? t(limit === 'daily' ? 'refine.daily' : 'refine.quota')
+            : t(limit === 'daily' ? 'code.quota.daily' : 'code.quota')}</span>
           <div className="refine-actions">
             <Pill active onClick={onCheckQuota ?? onOpenSettings}>{t('quota.check')}</Pill>
             <Pill quiet onClick={onRefine}>{t('refine.retry')}</Pill>
@@ -672,12 +681,12 @@ export function ReaderView({
         </div>
       )}
 
-      {!pendingDuration && refineView.kind === 'draft' && (!row.audio || (!!refineView.detailCode && !limit)) && (
+      {canManage && refineView.kind === 'draft' && (!row.audio || (!!refineView.detailCode && !limit)) && (
         <div className="acts" role="status">
           {row.audio ? (
             <>
               <Pill active onClick={onRefine}>
-                {t('refine.action')}
+                {draftAction}
               </Pill>
               {refineView.detailCode && (
                 <span className="k">{word('code', refineView.detailCode)}</span>
@@ -696,11 +705,13 @@ export function ReaderView({
 
       {refineView.kind === 'failed' && (!limit || !row.audio) && (
         <div className="acts" role="status">
-          <Tag tone="warn">{t('refine.failed')}</Tag>
+          {hasText && !checkOnly && <Tag tone="warn">{t('refine.failed')}</Tag>}
           {refineView.detailCode && (
             <span className="k">{word('code', refineView.detailCode)}</span>
           )}
-          {row.audio && <Pill onClick={onRefine}>{t('refine.retry')}</Pill>}
+          {canManage && row.audio && (
+            <Pill onClick={onRefine}>{t(checkOnly ? 'transcription.check' : 'refine.retry')}</Pill>
+          )}
           {isKeyError(refineView.detailCode) && (
             <Pill quiet onClick={onOpenSettings}>
               {t('refine.open_settings')}
@@ -715,8 +726,8 @@ export function ReaderView({
         {tab === 'transcript' && (
           <>
             {canManage && row.audio && refineView.kind === 'draft' && !refineView.detailCode && (
-              <Pill active className="reader-refine" title={t('refine.action')} aria-label={t('refine.action')} onClick={onRefine}>
-                <Icon name="sparkles" size="s" /><span>{t('refine.action')}</span>
+              <Pill active className="reader-refine" title={draftAction} aria-label={draftAction} onClick={onRefine}>
+                <Icon name="sparkles" size="s" /><span>{draftAction}</span>
               </Pill>
             )}
             <div className="reader-options" ref={optionsRef}>

@@ -206,7 +206,7 @@ pub(crate) struct Refreshed {
 
 /// Unfinished background work surveyed on `desk` (`recover` + `resume`).
 pub(crate) struct Survey {
-    pub writes: Vec<String>,
+    pub unsealed: Vec<String>,
     pub sweep: bool,
     pub filings: Vec<(String, Filing)>,
 }
@@ -269,8 +269,7 @@ pub(super) struct Snapshot {
     pub keys: Arc<Chain>,
 }
 
-/// Updated write target returned by [`IndexSync::recording_sealed`] so post-seal refinement
-/// runs against the active shelf (including a newly adopted person shelf) with fresh keys.
+/// Active shelf and title service after a recording changes ownership.
 pub(crate) struct SealTarget {
     pub shelf: Arc<Shelf>,
     pub keys: Arc<Chain>,
@@ -278,7 +277,7 @@ pub(crate) struct SealTarget {
 
 pub(super) enum ImportSealOutcome {
     Gone,
-    Active(SealTarget),
+    Active(Arc<Shelf>),
     Background,
 }
 
@@ -286,7 +285,7 @@ pub(super) enum RecordingSealOutcome {
     Empty,
     Gone,
     Failed(&'static str),
-    Ready { take: u32, moved: bool, target: Option<SealTarget> },
+    Ready(Option<SealTarget>),
 }
 
 pub(super) enum SyncKind {
@@ -472,7 +471,6 @@ struct ImportJob {
     seq: u64,
     queued_at: tokio::time::Instant,
     path: String,
-    started_keys: Arc<Chain>,
     open_rx: watch::Receiver<Option<Result<Arc<Shelf>, &'static str>>>,
     cancel: CancellationToken,
     stop: Arc<AtomicBool>,
@@ -886,9 +884,9 @@ fn spawn_import_task(pool: Arc<ImportPool>, job: ImportJob) {
                 job.progress.set(ProgressLane::Import, writing(&job.id, "sealing"));
                 let seal_out =
                     job.index_sync.import_sealed(job.id.clone(), opened_shelf.clone(), ok.1).await;
-                let (target_shelf, target_keys) = match seal_out {
-                    ImportSealOutcome::Active(target) => (target.shelf, target.keys),
-                    ImportSealOutcome::Background => (opened_shelf, job.started_keys),
+                let target_shelf = match seal_out {
+                    ImportSealOutcome::Active(shelf) => shelf,
+                    ImportSealOutcome::Background => opened_shelf,
                     ImportSealOutcome::Gone => {
                         let rm_dir = tape_dir.clone();
                         let destroyed =
@@ -941,33 +939,15 @@ fn spawn_import_task(pool: Arc<ImportPool>, job: ImportJob) {
                     let _ = sent; // dropped: the hub has ended
                     return;
                 }
-                let owed = write::owed_for(
-                    true,
-                    true,
-                    false,
-                    target_keys.from(Service::Soniox),
-                    target_keys.is_zu_svc(),
-                    false,
-                    false,
-                );
-                if let write::Owed::Waits(why) = owed {
-                    info!("write.skipped", n = 1usize, why = why);
-                }
-                let refine = matches!(owed, write::Owed::Yes);
                 let ms = started.elapsed().as_millis() as u64;
                 info!("job.done", kind = "import", job = job.seq, code = "ok", ms = ms);
                 info!("import.done", rec = Id(&job.id), code = "done", blocks = ok.0, ms = ms);
                 job.jobs_done.add(1);
-                job.progress.remove(ProgressLane::Import, &job.id);
                 let sent = job
                     .results
-                    .send(Msg::ImportSealed {
-                        id: job.id.clone(),
-                        epoch: job.epoch,
-                        refine,
-                        target: SealTarget { shelf: target_shelf, keys: target_keys },
-                    })
+                    .send(Msg::ImportSealed { id: job.id.clone(), epoch: job.epoch })
                     .await;
+                job.progress.remove(ProgressLane::Import, &job.id);
                 let _ = sent; // dropped: the hub has ended
                 return;
             }
@@ -2445,7 +2425,6 @@ impl Work {
                 seq: self.alloc_seq(),
                 queued_at,
                 path: spec.path,
-                started_keys: snap.keys.clone(),
                 open_rx: open_rx.clone(),
                 cancel,
                 stop,
@@ -2477,7 +2456,7 @@ impl Work {
     }
 
     /// Starts a recording task on the root tree with `Work`'s current shelf and key chain,
-    /// followed by post-seal transcription on the `work` subtree.
+    /// then seals the local recording and settles the live session.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_recording(
         &self,
@@ -2550,7 +2529,6 @@ impl Work {
             next_seq: self.next_seq.clone(),
             jobs_done: self.jobs_done.clone(),
             jobs_failed: self.jobs_failed.clone(),
-            manual: false,
             from_state: RefineStatus::Draft { why: None },
             live_active: self.live_active.clone(),
         };
@@ -2571,8 +2549,8 @@ impl Work {
         Ok(())
     }
 
-    /// Sweeps any orphaned remote files and enqueues owed drafts onto `refine_bg`.
-    pub(crate) fn write_recovered(&self, ids: Vec<(String, u64)>) {
+    /// Finishes interrupted local recordings and cleans up past uploads.
+    pub(crate) fn recover(&self, ids: Vec<(String, u64)>, sweep: bool) {
         let snap = snapshot(&self.identity);
         let Ok(shelf) = snap.shelf else { return };
         let keys = snap.keys;
@@ -2607,7 +2585,11 @@ impl Work {
         self.tree.spawn("job.sweep", async move {
             info!("job.start", kind = "sweep", job = sweep_seq, waited_ms = 0u64);
             let started = std::time::Instant::now();
-            let res = write::sweep_with(&http, &tapes, &soniox, &*keys).await;
+            let res = if sweep {
+                write::sweep_with(&http, &tapes, &soniox, &*keys).await
+            } else {
+                End::Done
+            };
             let ms = started.elapsed().as_millis() as u64;
             match res {
                 End::Done => {
@@ -2635,7 +2617,6 @@ impl Work {
                     let _ = sent; // dropped: the hub has ended
                     continue;
                 }
-                progress.queue(ProgressLane::Refine, &id);
                 let ctx = WriteCtx {
                     id,
                     epoch,
@@ -2658,56 +2639,11 @@ impl Work {
                     next_seq: next_seq.clone(),
                     jobs_done: jobs_done.clone(),
                     jobs_failed: jobs_failed.clone(),
-                    manual: false,
                     from_state: RefineStatus::Draft { why: None },
                     live_active: live_active.clone(),
                 };
                 refine_bg.enqueue(RefineJob { ctx, mode: RefineMode::Recovered, queued_at });
             }
-        });
-    }
-
-    /// Enqueues transcription/refinement on `refine_bg` for an imported recording using the sealed
-    /// shelf and keys.
-    pub(crate) fn write_imported(
-        &self,
-        id: String,
-        epoch: u64,
-        shelf: Arc<Shelf>,
-        keys: Arc<Chain>,
-    ) {
-        let cancel = self.register_refine_cancel(&id, epoch);
-        self.progress.queue(ProgressLane::Refine, &id);
-        let ctx = WriteCtx {
-            id,
-            epoch,
-            shelf,
-            keys,
-            config: self.config.clone(),
-            results: self.results.clone(),
-            progress: self.progress.clone(),
-            views: self.views.clone(),
-            index_sync: self.index_sync(),
-            said: self.said.clone(),
-            work_tree: self.tree.clone(),
-            root: self.root.clone(),
-            refine_bg: self.refine_bg.clone(),
-            cancel,
-            refine_cancels: self.refine_cancels.clone(),
-            http: self.http.clone(),
-            desk: self.desk.clone(),
-            title_bg: self.title_bg.clone(),
-            next_seq: self.next_seq.clone(),
-            jobs_done: self.jobs_done.clone(),
-            jobs_failed: self.jobs_failed.clone(),
-            manual: false,
-            from_state: RefineStatus::Draft { why: None },
-            live_active: self.live_active.clone(),
-        };
-        self.refine_bg.enqueue(RefineJob {
-            ctx,
-            mode: RefineMode::Write,
-            queued_at: tokio::time::Instant::now(),
         });
     }
 
@@ -2745,7 +2681,6 @@ impl Work {
             next_seq: self.next_seq.clone(),
             jobs_done: self.jobs_done.clone(),
             jobs_failed: self.jobs_failed.clone(),
-            manual: true,
             from_state: from,
             live_active: self.live_active.clone(),
         };

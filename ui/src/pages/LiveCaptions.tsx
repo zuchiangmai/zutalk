@@ -15,7 +15,7 @@ import { quotaLimit } from '../bus/quota';
 import '../captions/live100x.css';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
-import { healthView } from '../ds/stateView';
+import { healthView, type HealthPresentation } from '../ds/stateView';
 
 /** Maximum finished lines kept visible per column for each presentation layout. */
 export const KEEP_LINES_BY_LAYOUT = {
@@ -74,6 +74,59 @@ function collectMultiSpeakers(lines: readonly Caption[], tail: Caption | null): 
   return speakers.size > 1;
 }
 
+type AlertProps = {
+  columns: readonly Column[];
+  onReconnect?: () => void;
+};
+
+/** Keep the affected languages together with the single session-wide recovery action. */
+export function CaptionAlerts({ columns, onReconnect }: AlertProps) {
+  const groups = new Map<string, { languages: string[]; health: HealthPresentation }>();
+  let reconnect = false;
+  for (const { language, health } of columns) {
+    if (health.is === 'Live') continue;
+    const view = healthView(health);
+    const key = view.labelKey + '/' + (view.whyCode ?? '');
+    const group = groups.get(key) ?? { languages: [], health: view };
+    group.languages.push(language);
+    groups.set(key, group);
+    reconnect ||= view.canReconnect;
+  }
+  if (!groups.size) return null;
+  return (
+    <div className="live-health-bar">
+      <div role="status" aria-atomic="true">
+        {Array.from(groups, ([key, { languages, health }]) => {
+          const limit = quotaLimit(health.whyCode);
+          const reason = health.whyCode ? word('code', health.whyCode) : '';
+          const label = limit ? t(limit === 'daily' ? 'code.captions.quota.daily' : 'live.quota')
+            : t(health.labelKey);
+          const detail = !limit && reason ? label + ' · ' + reason : label;
+          const names = languages.map(language => langName(language, language)).join(' · ');
+          const title = names + ' · ' + detail;
+          return (
+            <Tag key={key} tone={limit ? 'warn' : health.tone} title={title}>
+              <bdi>{names}</bdi>
+              <span className="health-compact" role="img" aria-label={title}>
+                {languages.join(' · ').toUpperCase()}
+                <Icon name={health.canReconnect ? 'captions-off' : health.whyCode ? 'captions-alert' : 'captions-wait'} size="s" />
+              </span>
+              <span className="health-detail">{detail}</span>
+              <span className="health-short">{label}</span>
+            </Tag>
+          );
+        })}
+      </div>
+      {reconnect && onReconnect && (
+        <Pill aria-label={t('reconnect')} title={t('reconnect')} onClick={onReconnect}>
+          <Icon name="refresh" size="s" />
+          <span>{t('reconnect')}</span>
+        </Pill>
+      )}
+    </div>
+  );
+}
+
 export type LiveCaptionsProps = {
   columns: readonly Column[];
   layout: CaptionLayout;
@@ -81,6 +134,7 @@ export type LiveCaptionsProps = {
   variant?: 'columns' | 'focus' | 'stacked';
   emptyText?: string;
   inactive?: boolean;
+  externalAlerts?: boolean;
   onReconnect?: () => void;
 };
 
@@ -92,6 +146,7 @@ export function LiveCaptions({
   variant = 'columns',
   emptyText,
   inactive = false,
+  externalAlerts = false,
   onReconnect,
 }: LiveCaptionsProps) {
   const reduced = prefersReducedMotion();
@@ -249,16 +304,13 @@ export function LiveCaptions({
     );
   }
 
-  return (
+  return (<>
+    {!inactive && !externalAlerts && <CaptionAlerts columns={columns} onReconnect={onReconnect} />}
     <section className={`caps ${layout}${variant === 'stacked' ? ' live-stacked' : ''}`}>
       {effectiveColumns.map((col) => {
-        const health = healthView(col.health);
-        const showBadge = !inactive && col.health.is !== 'Live';
-        const limit = quotaLimit(health.whyCode);
-        const reason = health.whyCode ? word('code', health.whyCode) : '';
         const rtl = isRtlLang(col.language);
         const visibleLines = keep > 0 ? col.lines.slice(-keep) : [];
-        if (variant === 'stacked' && visibleLines.length === 0 && !col.tail && !showBadge) {
+        if (variant === 'stacked' && visibleLines.length === 0 && !col.tail) {
           return null;
         }
         const showSpeakers = collectMultiSpeakers(visibleLines, col.tail);
@@ -280,20 +332,6 @@ export function LiveCaptions({
           >
             <div className="cap-head">
               <h3 className="cap-h">{langName(col.language, col.language)}</h3>
-              {showBadge && (
-                <span role={col.health.is === 'Stalled' || col.health.is === 'Dead' ? 'status' : undefined}>
-                  <Tag tone={limit ? 'warn' : health.tone}>
-                    {limit ? t(limit === 'daily' ? 'code.captions.quota.daily' : 'live.quota')
-                      : reason ? `${t(health.labelKey)} · ${reason}` : t(health.labelKey)}
-                  </Tag>
-                </span>
-              )}
-              {showBadge && health.canReconnect && onReconnect && (
-                <Pill onClick={onReconnect}>
-                  <Icon name="refresh" size="s" />
-                  {t('reconnect')}
-                </Pill>
-              )}
             </div>
 
             {visibleLines.map((line, i) => {
@@ -335,5 +373,5 @@ export function LiveCaptions({
         );
       })}
     </section>
-  );
+  </>);
 }

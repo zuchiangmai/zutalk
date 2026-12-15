@@ -560,6 +560,12 @@ fn best_ring_match(ring: &VecDeque<RingEntry>, line: &Line) -> Option<usize> {
         .map(|(_, idx)| idx)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ColumnHealth {
+    transport: Vec<Health>,
+    quiet: bool,
+}
+
 struct FrameShared {
     id: String,
     shown: Vec<String>,
@@ -568,7 +574,7 @@ struct FrameShared {
     events: Arc<Mutex<Rx<lane::Event>>>,
     relay: Arc<Mutex<DraftRelay>>,
     mode: watch::Receiver<Mode>,
-    health: watch::Receiver<Vec<Health>>,
+    health: watch::Receiver<ColumnHealth>,
     frame_reg: Register<Frame>,
     session: Register<Option<Session>>,
     said: Voice,
@@ -585,7 +591,7 @@ struct FramePart {
     shared: Arc<FrameShared>,
     composer: Composer,
     mode: watch::Receiver<Mode>,
-    health: watch::Receiver<Vec<Health>>,
+    health: watch::Receiver<ColumnHealth>,
     last_fit: Fit,
 }
 
@@ -612,7 +618,8 @@ impl Part for FramePart {
                     match changed {
                         Ok(()) => {
                             let judged = self.health.borrow_and_update().clone();
-                            self.composer.judged(judged);
+                            self.composer.quiet(judged.quiet, self.shared.capture_gauge.read().0 as u32);
+                            self.composer.judged(judged.transport);
                             self.emit_frame().await;
                         }
                         Err(_) => health_open = false,
@@ -849,7 +856,8 @@ fn start_frame(tree: &Tree, shared: Arc<FrameShared>) -> Kept {
                 let mode = shared.mode.clone();
                 let health = shared.health.clone();
                 composer.pause(*mode.borrow() == Mode::Paused);
-                composer.judged(health.borrow().clone());
+                composer.quiet(health.borrow().quiet, shared.capture_gauge.read().0 as u32);
+                composer.judged(health.borrow().transport.clone());
                 Ok(FramePart { shared, composer, mode, health, last_fit: Fit::Whole })
             }
         },
@@ -1041,7 +1049,7 @@ struct WatchArgs {
     gauges: Gauges,
     mode: watch::Receiver<Mode>,
     stop: watch::Receiver<bool>,
-    health_tx: watch::Sender<Vec<Health>>,
+    health_tx: watch::Sender<ColumnHealth>,
     kicks: Vec<Arc<watch::Sender<u64>>>,
     ended_tx: watch::Sender<Option<&'static str>>,
     said: Voice,
@@ -1105,13 +1113,15 @@ async fn watch_task(mut args: WatchArgs) {
                     args.water_reg.set(next.clone());
                 }
 
-                let cols = column_health(
+                let transport = column_health(
                     &args.streams,
                     args.columns,
                     &verdicts,
                     &args.gauges.lanes,
                     paused,
                 );
+                let quiet = next.marks.iter().any(|m| matches!(m.stage, Stage::Heard(_)) && m.why == "quiet");
+                let cols = ColumnHealth { transport, quiet };
                 args.health_tx.send_if_modified(|current| {
                     if *current != cols {
                         *current = cols;
@@ -1476,7 +1486,10 @@ pub(crate) async fn run(mut start: Start) -> Done {
                 audio_fanout = Some(audio);
                 lane_tx_hold = Some(lane_tx);
 
-                let (health_tx, health_rx) = watch::channel(vec![Health::Live; columns]);
+                let (health_tx, health_rx) = watch::channel(ColumnHealth {
+                    transport: vec![Health::Live; columns],
+                    quiet: false,
+                });
                 let watch_streams = streams.clone();
                 let frame_shared = Arc::new(FrameShared {
                     id: start.id.clone(),

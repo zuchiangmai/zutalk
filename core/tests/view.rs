@@ -804,8 +804,6 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
     );
     hub::tape(data, "rec_cmp", 1);
 
-    // Seed `rec_broken` with `moved = true` so OwnKey's auto-survey leaves it alone and our
-    // explicit Command::Refine triggers `write_job` deterministically.
     shelf
         .put(
             "rec_broken",
@@ -977,6 +975,9 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
             if c.total_lines == 1 && c.lines[0].1.line.text == "refined wording here"
     ));
 
+    assert!(app.outlet.progress.now().1.refines.is_empty());
+    app.send(Command::Refine { id: imported_id.clone() });
+    app.wait_progress(|p| p.refines.iter().any(|job| job.id == imported_id)).await;
     app.send(Command::DestroyAudio { id: imported_id.clone() });
     app.notice("recording.writing").await;
     app.send(Command::DestroyAudio { id: "rec_cmp".into() });
@@ -1588,4 +1589,152 @@ async fn overview_aligns_saved_audio_to_selected_take_and_forgets_removed_audio(
     assert!(!text.pending && text.bins.iter().any(|b| b.words));
     assert!(text.bins.iter().all(|b| !b.seen && !b.review));
     tree.cancel();
+}
+
+fn review_sample(shelf: &Shelf, tapes: &Path, id: &str, sound: i16, source: &str, show: bool) {
+    let about = About {
+        started: NOW,
+        length_ms: 20_000,
+        spoken: vec!["en".into()],
+        shown: if show { vec!["en".into()] } else { Vec::new() },
+        source: source.into(),
+        ..About::default()
+    };
+    shelf.put(id, RECORDING, &[(id.to_owned(), Some(about))], NOW).unwrap();
+    let key = zutalk_core::id::keys::derive("tape", id).unwrap();
+    let mut writer = tape::Writer::create(&tapes.join(id), &key).unwrap();
+    for i in 0..200 {
+        writer.append(&Block { t_ms: i * 100, pcm: vec![sound; BLOCK], wide: None }).unwrap();
+    }
+    writer.sync().unwrap();
+}
+
+async fn overview(engine: &ViewEngine, id: &str) -> zutalk_core::view::overview::RecordingOverview {
+    let request = Query::Overview { id: id.into(), take: 0 };
+    let QueryValue::Overview(Some(result)) = engine.query(request).await.unwrap().value else {
+        panic!("expected a saved recording")
+    };
+    result
+}
+
+async fn scan(
+    engine: &ViewEngine,
+    changes: &mut zutalk_core::rt::signal::Reading<Invalidations>,
+    id: &str,
+) -> zutalk_core::view::overview::RecordingOverview {
+    let before = changes.now().1.next;
+    assert!(overview(engine, id).await.pending);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while changes.now().1.next == before {
+            changes.next().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let result = overview(engine, id).await;
+    assert!(!result.pending);
+    result
+}
+
+#[tokio::test]
+async fn overview_reuses_recent_sound_and_discards_replaced_removed_or_locked_audio() {
+    let _guard = hub::STORE.lock().await;
+    hub::store(false);
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Arc::new(shelf_for(dir.path(), ME, 5));
+    let tapes = dir.path().join("tapes");
+    let db = dir.path().join("index.sqlite");
+    review_sample(&shelf, &tapes, "alpha", 900, "mic", true);
+    review_sample(&shelf, &tapes, "beta", 600, "both", true);
+    let stats = Stats::new();
+    let _index = Index::open(&db, &shelf, &tapes, &stats).unwrap();
+    let tree = Tree::root("core", stats);
+    let (engine, mut changes) = ViewEngine::new(tree.clone(), tapes.clone());
+    engine.set_source(Some(shelf.clone()), Some(db.clone()), true, true);
+    let alpha = scan(&engine, &mut changes, "alpha").await;
+    let beta = scan(&engine, &mut changes, "beta").await;
+    assert!(alpha.bins.iter().all(|b| b.rms == 900));
+    assert!(beta.bins.iter().all(|b| b.rms == 600));
+    let back = overview(&engine, "alpha").await;
+    assert!(!back.pending, "returning to a completed waveform must not start another decode");
+    assert_eq!(back, alpha);
+    let path = tapes.join("beta");
+    let audio = path.join("00000.tape");
+    let saved = fs::read(&audio).unwrap();
+    fs::write(&audio, &saved[..saved.len() / 2]).unwrap();
+    let shortened = scan(&engine, &mut changes, "beta").await;
+    assert!(!shortened.bins.last().unwrap().seen);
+    fs::write(&audio, vec![0; saved.len() / 4]).unwrap();
+    let damaged = scan(&engine, &mut changes, "beta").await;
+    assert!(damaged.bins.iter().all(|b| !b.seen && !b.review));
+    assert_eq!(overview(&engine, "beta").await, damaged);
+    fs::write(&audio, &saved).unwrap();
+    assert_eq!(scan(&engine, &mut changes, "beta").await, beta);
+    fs::write(path.join("journal"), b"kept").unwrap();
+    tape::destroy(&path).unwrap();
+    assert!(path.exists());
+    assert!(overview(&engine, "beta").await.bins.iter().all(|b| !b.seen && !b.review));
+    engine.set_source(None, None, false, false);
+    engine.set_source(Some(shelf), Some(db), true, true);
+    assert_eq!(scan(&engine, &mut changes, "alpha").await, alpha);
+    tree.cancel();
+    tree.wait().await;
+}
+
+#[tokio::test]
+async fn overview_evicts_the_least_recently_viewed_recording() {
+    let _guard = hub::STORE.lock().await;
+    hub::store(false);
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Arc::new(shelf_for(dir.path(), ME, 5));
+    let tapes = dir.path().join("tapes");
+    let db = dir.path().join("index.sqlite");
+    for id in ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"] {
+        write_recording(&shelf, id, NOW, "Test", &["en"], 0, &[]);
+        let key = zutalk_core::id::keys::derive("tape", id).unwrap();
+        let mut writer = tape::Writer::create(&tapes.join(id), &key).unwrap();
+        writer.append(&Block { wide: None, t_ms: 0, pcm: vec![900; BLOCK] }).unwrap();
+    }
+    let stats = Stats::new();
+    let _index = Index::open(&db, &shelf, &tapes, &stats).unwrap();
+    let tree = Tree::root("core", stats);
+    let (engine, mut changes) = ViewEngine::new(tree.clone(), tapes);
+    engine.set_source(Some(shelf), Some(db), false, true);
+    for id in ["one", "two", "three", "four", "five", "six", "seven", "eight"] {
+        assert!(scan(&engine, &mut changes, id).await.bins[0].seen);
+    }
+    assert!(overview(&engine, "one").await.bins[0].seen);
+    assert!(scan(&engine, &mut changes, "nine").await.bins[0].seen);
+    assert!(overview(&engine, "one").await.bins[0].seen);
+    assert!(scan(&engine, &mut changes, "two").await.bins[0].seen);
+    tree.cancel();
+    tree.wait().await;
+}
+
+#[tokio::test]
+async fn overview_flags_sustained_sound_even_when_the_live_draft_is_entirely_empty() {
+    let _guard = hub::STORE.lock().await;
+    hub::store(false);
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Arc::new(shelf_for(dir.path(), ME, 5));
+    let tapes = dir.path().join("tapes");
+    let db = dir.path().join("index.sqlite");
+    review_sample(&shelf, &tapes, "empty", 900, "system", true);
+    review_sample(&shelf, &tapes, "off", 900, "mic", false);
+    review_sample(&shelf, &tapes, "import", 900, "file", true);
+    review_sample(&shelf, &tapes, "quiet", 159, "both", true);
+    let stats = Stats::new();
+    let _index = Index::open(&db, &shelf, &tapes, &stats).unwrap();
+    let tree = Tree::root("core", stats);
+    let (engine, mut changes) = ViewEngine::new(tree.clone(), tapes);
+    engine.set_source(Some(shelf), Some(db), false, true);
+    for id in ["off", "import", "quiet", "empty"] {
+        let result = scan(&engine, &mut changes, id).await;
+        assert_eq!(result.last_text_ms, None);
+        assert!(!result.tail_needs_review);
+        assert!(result.bins.iter().all(|b| b.seen && !b.words && !b.lost && b.anchor.is_none()));
+        assert!(result.bins.iter().all(|b| b.review == (id == "empty")), "{id}");
+    }
+    tree.cancel();
+    tree.wait().await;
 }

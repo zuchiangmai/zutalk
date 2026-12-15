@@ -17,9 +17,7 @@ use crate::app::proto::{
 };
 pub use crate::app::recording::{DRAFT_QUEUE_LINES, TAPE_QUEUE_BLOCKS};
 pub use crate::app::work::DESK_QUEUE_JOBS;
-use crate::app::work::{
-    BootOut, ImportSpec, OwnKeyOut, Refreshed, SealTarget, SignedOut, Survey, Work,
-};
+use crate::app::work::{BootOut, ImportSpec, OwnKeyOut, Refreshed, SignedOut, Survey, Work};
 use crate::capture::audio::Source;
 use crate::capture::clock::wall_ms;
 use crate::id::identity::{self, AuthEvent, auth_step};
@@ -115,7 +113,7 @@ pub(crate) enum Msg {
     Devices(Vec<Device>),
     Ended(String),
     Wrote { id: String, epoch: u64, ok: bool, refile: Option<Filing> },
-    ImportSealed { id: String, epoch: u64, refine: bool, target: SealTarget },
+    ImportSealed { id: String, epoch: u64 },
     ImportFailed { id: String, epoch: u64, code: &'static str },
     ImportCancelled { id: String, epoch: u64 },
     RefineReady { id: String, from: RefineStatus },
@@ -209,6 +207,13 @@ fn now() -> i64 {
     wall_ms() as i64
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordingPhase {
+    Sealing,
+    Requested,
+    Writing,
+}
+
 pub(crate) struct Hub {
     work: Work,
     tree: Tree,
@@ -232,7 +237,7 @@ pub(crate) struct Hub {
     sent: Option<State>,
     recording: Option<(String, u64, watch::Sender<Mode>, watch::Sender<u64>)>,
     importing: BTreeMap<String, u64>,
-    refining: BTreeMap<String, u64>,
+    refining: BTreeMap<String, (u64, RecordingPhase)>,
     filing: BTreeMap<String, u64>,
     pending_filings: BTreeMap<String, Filing>,
     moving: bool,             // the 0.8 library is being moved in
@@ -471,16 +476,16 @@ impl Hub {
     }
 
     fn apply_survey(&mut self, survey: Survey) {
-        let mut owed = Vec::new();
-        for id in survey.writes {
+        let mut unsealed = Vec::new();
+        for id in survey.unsealed {
             if !self.busy(&id) {
                 let epoch = self.bump_job_gen();
-                self.refining.insert(id.clone(), epoch);
-                owed.push((id, epoch));
+                self.refining.insert(id.clone(), (epoch, RecordingPhase::Sealing));
+                unsealed.push((id, epoch));
             }
         }
-        if survey.sweep {
-            self.work.write_recovered(owed);
+        if survey.sweep || !unsealed.is_empty() {
+            self.work.recover(unsealed, survey.sweep);
         }
         for (id, filing) in survey.filings {
             if self.busy(&id) {
@@ -546,11 +551,16 @@ impl Hub {
             }
             Msg::Ended(_) => {} // from a recording that has stopped
             Msg::Wrote { id, epoch, ok, refile } => {
-                if self.refining.get(&id) == Some(&epoch) {
+                if let Some(&(pending, phase)) = self.refining.get(&id)
+                    && pending == epoch
+                {
                     self.refining.remove(&id);
                     self.need_retain = true;
                     self.mark_dirty();
                     if ok {
+                        if phase == RecordingPhase::Requested {
+                            self.work.refine(id.clone())?;
+                        }
                         if let Some(filing) = self.pending_filings.remove(&id).or(refile)
                             && let Err(c) = self.start_filing(id.clone(), filing.clone())
                         {
@@ -562,21 +572,15 @@ impl Hub {
                     }
                 }
             }
-            Msg::ImportSealed { id, epoch, refine, target } => {
+            Msg::ImportSealed { id, epoch } => {
                 if self.importing.get(&id) == Some(&epoch) {
                     self.importing.remove(&id);
-                    if refine {
-                        let refine_epoch = self.bump_job_gen();
-                        self.refining.insert(id.clone(), refine_epoch);
-                        self.work.write_imported(id, refine_epoch, target.shelf, target.keys);
-                    } else {
-                        self.need_retain = true;
-                        self.mark_dirty();
-                        if let Some(filing) = self.pending_filings.remove(&id)
-                            && let Err(c) = self.start_filing(id, filing)
-                        {
-                            self.said.say(c);
-                        }
+                    self.need_retain = true;
+                    self.mark_dirty();
+                    if let Some(filing) = self.pending_filings.remove(&id)
+                        && let Err(c) = self.start_filing(id, filing)
+                    {
+                        self.said.say(c);
                     }
                 }
             }
@@ -603,7 +607,7 @@ impl Hub {
                     return Err("recording.writing");
                 }
                 let epoch = self.bump_job_gen();
-                self.refining.insert(id.clone(), epoch);
+                self.refining.insert(id.clone(), (epoch, RecordingPhase::Writing));
                 self.work.write_manual(id, epoch, from);
             }
             Msg::SignInPending { auth_gen, did, handle, code } => {
@@ -934,10 +938,13 @@ impl Hub {
                 if self.under_way(&id) {
                     return Err("recording.under_way");
                 }
-                if self.busy(&id) {
+                if let Some((_, phase @ RecordingPhase::Sealing)) = self.refining.get_mut(&id) {
+                    *phase = RecordingPhase::Requested;
+                } else if self.busy(&id) {
                     return Err("recording.writing");
+                } else {
+                    self.work.refine(id)?;
                 }
-                self.work.refine(id)?;
             }
             Command::Remove { id } => {
                 if self.under_way(&id) {
@@ -1512,7 +1519,7 @@ impl Hub {
             self.frame_reg.set(Frame::default());
             self.level_reg.set(SoundLevel::default());
             self.water_reg.change(|current| (*current != Water::default()).then(Water::default));
-            self.refining.insert(id, refine_gen);
+            self.refining.insert(id, (refine_gen, RecordingPhase::Sealing));
             if self.state.host.is_stoppable() {
                 let stop_gen = self.bump_host_gen();
                 let wait_gone = self.work.host_stop_room(stop_gen);

@@ -565,10 +565,9 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             if !has_key {
                 return Err("keys.none");
             }
-            let journal = write::Journal::load(&tape_dir).unwrap_or_default();
+            let journal = write::Journal::load(&tape_dir).map_err(code)?;
             let from =
                 initial_refine_status(rec.about.take, audio, has_key, journal.failed.as_ref());
-            let _ = write::clear_failure(&tape_dir); // dropped: write_job also clears failure before signing
             env.with_index(|idx| {
                 let _ = idx.update_refine_error(&id, None); // dropped: index.sync logged error
             });
@@ -846,6 +845,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 None => Vec::new(),
             };
             retain::destroy(&tapes, &entries, under_way.as_deref(), &id)?;
+            env.views.forget_audio(&id);
             env.with_index(|idx| {
                 let _ = idx.update_audio(&id, false); // dropped: index.sync logged error; next boot reconciles
             });
@@ -969,7 +969,8 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 };
                 for rec_id in draft_ids {
                     let dir = tapes.join(&rec_id);
-                    if let Ok(journal) = write::Journal::load(&dir)
+                    if let Some(_owner) = write::JournalUse::claim(&dir)
+                        && let Ok(journal) = write::Journal::load(&dir)
                         && journal.failed.as_ref().is_some_and(|f| {
                             f.code == "keys.async_refused"
                                 || f.code == "keys.none"
@@ -1064,7 +1065,7 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
             if latest_about.length_ms != length_ms {
                 latest_about.length_ms = length_ms;
                 if started_shelf
-                    .put(&id, RECORDING, &[(id.clone(), Some(latest_about.clone()))], now())
+                    .put(&id, RECORDING, &[(id.clone(), Some(latest_about))], now())
                     .is_err()
                 {
                     let sent = reply.send(RecordingSealOutcome::Failed("shelf"));
@@ -1073,11 +1074,7 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                 }
             }
             let Ok(shelf) = snap.shelf else {
-                let sent = reply.send(RecordingSealOutcome::Ready {
-                    take: latest_about.take,
-                    moved: latest_about.moved,
-                    target: None,
-                });
+                let sent = reply.send(RecordingSealOutcome::Ready(None));
                 let _ = sent; // dropped: caller ended on shutdown
                 return (None, ImportSealOutcome::Background);
             };
@@ -1099,9 +1096,6 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                             terms = sum.terms,
                             code = "ok"
                         );
-                        if let Ok(Some(adopted)) = shelf.about(&id) {
-                            latest_about = adopted.about;
-                        }
                         env.with_index(|idx| {
                             let _ = idx.upsert_recording(&shelf, &tapes, &id); // dropped: index.sync logged error
                         });
@@ -1115,11 +1109,7 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                             Some(&person_did),
                         );
                         let target = SealTarget { shelf, keys: snap.keys };
-                        let sent = reply.send(RecordingSealOutcome::Ready {
-                            take: latest_about.take,
-                            moved: latest_about.moved,
-                            target: Some(target),
-                        });
+                        let sent = reply.send(RecordingSealOutcome::Ready(Some(target)));
                         let _ = sent; // dropped: caller ended on shutdown
                         return (Some(local_status), ImportSealOutcome::Background);
                     }
@@ -1129,11 +1119,7 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                             Some(&started_shelf),
                             Some(&person_did),
                         );
-                        let sent = reply.send(RecordingSealOutcome::Ready {
-                            take: latest_about.take,
-                            moved: latest_about.moved,
-                            target: None,
-                        });
+                        let sent = reply.send(RecordingSealOutcome::Ready(None));
                         let _ = sent; // dropped: caller ended on shutdown
                         return (Some(local_status), ImportSealOutcome::Background);
                     }
@@ -1141,11 +1127,7 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                         warn!("identity.adopt", recordings = 0u32, terms = 0u32, code = c);
                     }
                 }
-                let sent = reply.send(RecordingSealOutcome::Ready {
-                    take: latest_about.take,
-                    moved: latest_about.moved,
-                    target: None,
-                });
+                let sent = reply.send(RecordingSealOutcome::Ready(None));
                 let _ = sent; // dropped: caller ended on shutdown
                 return (None, ImportSealOutcome::Background);
             }
@@ -1158,19 +1140,11 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                 env.views.invalidate(ViewKind::Recording, Some(id.clone()));
                 env.views.invalidate(ViewKind::Transcript, Some(id));
                 let target = SealTarget { shelf, keys: snap.keys };
-                let sent = reply.send(RecordingSealOutcome::Ready {
-                    take: latest_about.take,
-                    moved: latest_about.moved,
-                    target: Some(target),
-                });
+                let sent = reply.send(RecordingSealOutcome::Ready(Some(target)));
                 let _ = sent; // dropped: caller ended on shutdown
                 return (None, ImportSealOutcome::Background);
             }
-            let sent = reply.send(RecordingSealOutcome::Ready {
-                take: latest_about.take,
-                moved: latest_about.moved,
-                target: None,
-            });
+            let sent = reply.send(RecordingSealOutcome::Ready(None));
             let _ = sent; // dropped: caller ended on shutdown
             (None, ImportSealOutcome::Background)
         }
@@ -1218,8 +1192,7 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                             Some(&started_shelf),
                             Some(&person_did),
                         );
-                        let target = SealTarget { shelf, keys: snap.keys };
-                        return (Some(local_status), ImportSealOutcome::Active(target));
+                        return (Some(local_status), ImportSealOutcome::Active(shelf));
                     }
                     Ok(_) => {
                         let local_status = adopt::status(
@@ -1243,7 +1216,7 @@ fn run_index_sync(env: &DeskEnv, kind: SyncKind) -> (Option<LocalShelf>, ImportS
                 env.views.invalidate(ViewKind::Search, None);
                 env.views.invalidate(ViewKind::Recording, Some(id.clone()));
                 env.views.invalidate(ViewKind::Transcript, Some(id));
-                return (None, ImportSealOutcome::Active(SealTarget { shelf, keys: snap.keys }));
+                return (None, ImportSealOutcome::Active(shelf));
             }
             (None, ImportSealOutcome::Background)
         }
@@ -1695,7 +1668,7 @@ fn run_sign(
         Ok(survey) => survey,
         Err(c) => {
             say.push(c);
-            Survey { writes: Vec::new(), sweep: false, filings: Vec::new() }
+            Survey { unsealed: Vec::new(), sweep: false, filings: Vec::new() }
         }
     };
 
@@ -1756,6 +1729,9 @@ fn run_refresh(
         };
         let destroyed = retain::sweep(&tapes, Some(days), &mut entries, now())?;
         if !destroyed.is_empty() {
+            for id in &destroyed {
+                env.views.forget_audio(id);
+            }
             env.with_index(|idx| {
                 for id in &destroyed {
                     let _ = idx.update_audio(id, false); // dropped: index.sync logged error
@@ -1775,57 +1751,29 @@ fn run_survey(
     include_filings: bool,
 ) -> Result<Survey, &'static str> {
     let Ok(shelf) = &snap.shelf else {
-        return Ok(Survey { writes: Vec::new(), sweep: false, filings: Vec::new() });
+        return Ok(Survey { unsealed: Vec::new(), sweep: false, filings: Vec::new() });
     };
     let tapes = env.config.tapes();
-    let soniox_from = snap.keys.from(Service::Soniox);
-    let has_key = soniox_from != From::Nowhere;
-    let zu_svc_city = snap.keys.is_zu_svc();
+    let has_key = snap.keys.from(Service::Soniox) != From::Nowhere;
     let busy_set: BTreeSet<&str> = busy.iter().map(String::as_str).collect();
-    let rows: Vec<(String, u32, bool)> = match env.survey_rows() {
-        Some(list) => list.into_iter().map(|r| (r.id, r.take, r.moved)).collect(),
+    let candidates: Vec<_> = match env.survey_rows() {
+        Some(rows) => rows
+            .into_iter()
+            .filter(|r| r.take == 0 && !r.moved && r.length_ms == 0)
+            .map(|r| r.id)
+            .collect(),
         None => shelf
             .list()
             .map_err(fail)?
             .into_iter()
-            .map(|r| (r.id, r.about.take, r.about.moved))
+            .filter(|r| r.about.take == 0 && !r.about.moved && r.about.length_ms == 0)
+            .map(|r| r.id)
             .collect(),
     };
-    let (mut writes, mut skipped, mut why) = (Vec::new(), 0usize, "");
-    for (id, take, moved) in rows {
-        if busy_set.contains(id.as_str()) {
-            continue;
-        }
-        let draft = take == 0;
-        if !draft || moved {
-            continue;
-        }
-        let audio = tape::kept(&tapes.join(&id));
-        if audio && write::Journal::load(&tapes.join(&id)).is_ok_and(|j| j.failed.is_some()) {
-            continue;
-        }
-        let (has_draft_lines, has_incomplete_draft) =
-            if audio { takes::draft_coverage(shelf, &id) } else { (false, false) };
-        match write::owed_for(
-            draft,
-            audio,
-            moved,
-            soniox_from,
-            zu_svc_city,
-            has_draft_lines,
-            has_incomplete_draft,
-        ) {
-            write::Owed::Yes => writes.push(id),
-            write::Owed::Waits(reason) => {
-                skipped += 1;
-                why = reason;
-            }
-            write::Owed::No => {}
-        }
-    }
-    if skipped > 0 {
-        info!("write.skipped", n = skipped, why = why);
-    }
+    let unsealed = candidates
+        .into_iter()
+        .filter(|id| !busy_set.contains(id.as_str()) && tape::kept(&tapes.join(id)))
+        .collect();
     let filings = if include_filings && snap.ours.is_some() {
         shelf
             .kept::<Filing>(FILING)
@@ -1836,7 +1784,7 @@ fn run_survey(
     } else {
         Vec::new()
     };
-    Ok(Survey { writes, sweep: has_key, filings })
+    Ok(Survey { unsealed, sweep: has_key, filings })
 }
 
 /// Applies a single user mutation to its Zu pack and returns the surgical delta category.

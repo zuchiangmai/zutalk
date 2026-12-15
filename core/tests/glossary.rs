@@ -105,6 +105,18 @@ async fn the_glossary_reaches_the_live_captions_and_the_whole_session_transcript
     app.until(|_| true).await;
     let written = Some(owned(&[("th", "ซูซาลู")]));
     app.send(Command::Term { said: "Zuzalu".into(), written });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !app
+            .seen
+            .of("job.done")
+            .iter()
+            .any(|event| event.text("kind") == Some("term") && event.text("code") == Some("ok"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live glossary cache updated");
     let terms = app.wait_glossary(|terms| !terms.is_empty()).await;
     assert_eq!(terms, [Term { said: "Zuzalu".into(), written: owned(&[("th", "ซูซาลู")]) }]);
     let next = Next {
@@ -134,7 +146,14 @@ async fn the_glossary_reaches_the_live_captions_and_the_whole_session_transcript
     });
     tokio::time::sleep(Duration::from_millis(600)).await;
     app.send(Command::Stop);
-    // The whole session: the transcription service is told every form too.
+    app.session(|s| s.is_none()).await;
+    let rows = app
+        .wait_library(|rows| {
+            rows.len() == 1 && rows[0].length_ms > 0 && rows[0].audio && rows[0].draft
+        })
+        .await;
+    assert!(asked.lock().unwrap().is_empty());
+    app.send(Command::Refine { id: rows[0].id.clone() });
     let wait = async {
         while asked.lock().expect("one at a time").is_empty() {
             tokio::time::sleep(Duration::from_millis(50)).await;

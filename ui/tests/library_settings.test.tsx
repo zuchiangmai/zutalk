@@ -212,7 +212,7 @@ describe('LibraryPage month rail, filters, debounced search, and undo remove', (
     });
 
     // Toggle Draft and Has audio filters -> updates LibraryFilter
-    fireEvent.click(screen.getByRole('button', { name: 'Live draft' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Draft' }));
     fireEvent.click(screen.getByRole('button', { name: 'Has audio' }));
     await waitFor(() => {
       expect(
@@ -880,10 +880,11 @@ describe('SettingsPage', () => {
       { ...makeRow(1), id: 'imp-a', draft: true },
       { ...makeRow(2), id: 'ref-b', draft: true },
       { ...makeRow(3), id: 'done-c', draft: false },
+      { ...makeRow(4), id: 'check-d', draft: true, refine_failed: 'transcription.uncertain' },
     ];
     render(
       <LibraryView
-        summary={{ total: 3, months: [{ month: '2026-11', count: 3 }] }}
+        summary={{ total: 4, months: [{ month: '2026-11', count: 4 }] }}
         activeMonth="2026-11"
         rows={rows}
         progress={{
@@ -916,6 +917,7 @@ describe('SettingsPage', () => {
     await waitFor(() => {
       expect(screen.getByText('Importing')).toBeTruthy();
       expect(screen.getByText('Refining')).toBeTruthy();
+      expect(screen.getByText('Unconfirmed')).toBeTruthy();
     });
   });
 

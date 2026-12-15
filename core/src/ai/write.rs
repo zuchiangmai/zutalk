@@ -1,4 +1,4 @@
-//! After a recording stops, the whole of it is transcribed, cut into lines, translated with
+//! On explicit request, the recording is transcribed, cut into lines, translated with
 //! the meeting around each line, checked, and signed as the recording's next take. Until that
 //! last record the live draft stays its text. The rules are functions of values; the ports
 //! only carry requests to the two services and their answers back.
@@ -26,9 +26,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::{fs, path::Path, time::Duration};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// WAV chunks buffered between the tape reader and the HTTP uploader (~3.2 s of 100 ms blocks).
@@ -63,50 +67,6 @@ pub struct Plan {
     pub soniox: String,     // `https://api.soniox.com/v1`
     pub openrouter: String, // `https://openrouter.ai/api/v1`
     pub segment_max_ms: Option<u32>,
-}
-
-/// Whether a recording is owed its whole transcript now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Owed {
-    Yes,
-    No,
-    /// It would be, but for the reason given.
-    Waits(&'static str),
-}
-
-/// Whether a recording is owed its whole transcript now: not a draft, without audio or moved
-/// from 0.8 -> No; no key to be had -> Waits("keys.none"); else Yes.
-pub fn owed(draft: bool, audio: bool, moved: bool, key: bool) -> Owed {
-    if !draft || !audio || moved {
-        Owed::No
-    } else if !key {
-        Owed::Waits("keys.none")
-    } else {
-        Owed::Yes
-    }
-}
-
-/// Pure decision for post-stop and boot auto-transcription: any recording that already captured
-/// live draft lines (`has_draft_lines`) settles directly onto `take 0` and runs whole-recording
-/// refinement only when explicitly requested via `Refine`; recordings without live draft lines
-/// (`!has_draft_lines`, such as imported audio files or audio-only sessions) transcribe
-/// automatically once a key is available.
-pub fn owed_for(
-    draft: bool,
-    audio: bool,
-    moved: bool,
-    soniox: From,
-    _zu_svc_city: bool,
-    has_draft_lines: bool,
-    _has_incomplete_draft: bool,
-) -> Owed {
-    if !draft || !audio || moved || has_draft_lines {
-        Owed::No
-    } else if soniox == From::Nowhere {
-        Owed::Waits("keys.none")
-    } else {
-        Owed::Yes
-    }
 }
 
 /// A translator, and how it is asked: with the least reasoning it allows, and only through
@@ -146,6 +106,10 @@ const BAD_REPLY: End = End::Retry("bad-reply");
 const OFF_FORM: End = End::Retry("off-form"); // a translator answered, not in the schema's form
 const DISK: End = End::Retry("disk");
 const CITY_JOB_FAILED: &str = "city.transcription.failed";
+const DIRECT_JOB_FAILED: &str = "transcription.failed";
+const UNCERTAIN: End = End::Fatal("transcription.uncertain");
+/// At most 16 pages of 1,000 jobs even if the remote cursor never ends.
+const LOOKUP_PAGES: usize = 16;
 
 /// Progressive Soniox async poll interval (`1.5 s` -> `3 s` -> `5 s`), clamped to `remaining_ms`.
 pub fn poll_wait_ms(poll: u32, remaining_ms: u64) -> u64 {
@@ -238,6 +202,7 @@ pub struct SegmentState {
     pub city_nonce: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub city_scope: Option<String>,
+    /// Saved before submitting. A file without a job means acceptance is unknown.
     pub soniox_file: Option<String>,
     pub soniox_job: Option<String>,
     pub model: Option<String>,
@@ -252,6 +217,37 @@ impl SegmentState {
     }
 }
 
+static ACTIVE_JOURNALS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+static JOURNAL_RELEASED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// One owner per recording through retries, cancellation and remote cleanup.
+pub(crate) struct JournalUse(PathBuf);
+
+impl JournalUse {
+    pub(crate) async fn acquire(dir: &Path) -> Self {
+        loop {
+            let released = JOURNAL_RELEASED.notified();
+            if let Some(owner) = Self::claim(dir) {
+                return owner;
+            }
+            released.await;
+        }
+    }
+
+    pub(crate) fn claim(dir: &Path) -> Option<Self> {
+        let mut active = ACTIVE_JOURNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        active.insert(dir.to_owned()).then(|| Self(dir.to_owned()))
+    }
+}
+
+impl Drop for JournalUse {
+    fn drop(&mut self) {
+        ACTIVE_JOURNALS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+        JOURNAL_RELEASED.notify_waiters();
+    }
+}
+
 /// What attempts left at the transcription service, where nothing may stay, and the take the
 /// last of them began to sign, whose keys are not used twice. It is on disk beside the audio
 /// before each step that depends on it.
@@ -262,8 +258,7 @@ pub struct Journal {
     pub name: Option<String>,
     pub owed: Vec<String>, // `files/<id>`, `transcriptions/<id>`, as they were made
     pub take: u32,
-    /// Persistent fatal refinement failure so the UI can explain why it stopped and boot survey
-    /// skips retrying blindly until the user changes keys or retries manually (`P2.md` §3.3.2).
+    /// Persistent reason the user must resolve before the next attempt.
     #[serde(default)]
     pub failed: Option<RefineFailure>,
     #[serde(default)]
@@ -297,16 +292,19 @@ pub fn clear_failure(dir: &Path) -> Result<(), End> {
     if !dir.is_dir() {
         return Ok(());
     }
-    let Ok(mut journal) = Journal::load(dir) else {
-        return Ok(());
-    };
+    let mut journal = Journal::load(dir)?;
     let Some(failure) = journal.failed.take() else {
         return Ok(());
     };
-    if failure.code == CITY_JOB_FAILED
-        && let Some(segment) = journal.segments.iter_mut().find(|segment| !segment.done)
-    {
-        segment.clear_city();
+    if let Some(segment) = journal.segments.iter_mut().find(|segment| !segment.done) {
+        match failure.code.as_str() {
+            CITY_JOB_FAILED => segment.clear_city(),
+            DIRECT_JOB_FAILED => {
+                segment.soniox_file = None;
+                segment.soniox_job = None;
+            }
+            _ => {}
+        }
     }
     if journal.name.is_none()
         && journal.owed.is_empty()
@@ -1103,6 +1101,12 @@ fn journal_matches_remote(journal: &Journal, entry: &Value) -> bool {
     let Some(name) = journal.name.as_deref() else {
         return false;
     };
+    if let Some(file) = entry["file_id"].as_str()
+        && !journal.segments.is_empty()
+        && !journal.owed.iter().any(|path| path.strip_prefix("files/") == Some(file))
+    {
+        return false;
+    }
     let matches_exact = |s: &str| entry["filename"] == s || entry["client_reference_id"] == s;
     if matches_exact(name) {
         return true;
@@ -1166,18 +1170,94 @@ impl<'a, K: Keys> Port<'a, K> {
         response.json().await.map(Some).map_err(|_| BAD_REPLY)
     }
 
-    /// Has something made there, and notes on disk what it is before anything else is done.
-    async fn make(
-        &self,
-        (dir, journal): (&Path, &mut Journal),
-        kind: &str,
-        body: impl FnOnce(RequestBuilder) -> RequestBuilder,
-    ) -> Result<String, End> {
-        let made = self.ask(body(self.to(Method::POST, kind))).await?;
-        let id = made["id"].as_str().ok_or(BAD_REPLY)?;
-        journal.owed.push(format!("{kind}/{id}"));
-        journal.save(dir)?;
-        Ok(id.into())
+    async fn find_transcription(&self, name: &str, file: &str) -> Result<String, End> {
+        let mut page = String::from("transcriptions?limit=1000");
+        let mut found = None;
+        for _ in 0..LOOKUP_PAGES {
+            let listed = self.ask(self.to(Method::GET, &page)).await.map_err(|_| UNCERTAIN)?;
+            for entry in listed["transcriptions"].as_array().ok_or(UNCERTAIN)? {
+                if entry["file_id"] != file || entry["client_reference_id"] != name {
+                    continue;
+                }
+                let id = entry["id"].as_str().filter(|id| !id.is_empty()).ok_or(UNCERTAIN)?;
+                if found.as_deref().is_some_and(|prior| prior != id) {
+                    return Err(UNCERTAIN);
+                }
+                found = Some(id.to_owned());
+            }
+            match &listed["next_page_cursor"] {
+                Value::Null => return found.ok_or(UNCERTAIN),
+                Value::String(next) if next.is_empty() => return found.ok_or(UNCERTAIN),
+                Value::String(next) => {
+                    let cursor: String =
+                        url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+                    page = format!("transcriptions?limit=1000&cursor={cursor}");
+                }
+                _ => return Err(UNCERTAIN),
+            }
+        }
+        Err(UNCERTAIN)
+    }
+
+    async fn submit_transcription(&self, body: &Value) -> Result<String, End> {
+        let response = self
+            .to(Method::POST, "transcriptions")
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| UNCERTAIN)?;
+        let code = response.status().as_u16();
+        if response.status().is_client_error() && code != 408 {
+            if matches!(code, 401 | 403) {
+                self.keys.refused(self.service);
+            }
+            status(code)?;
+        }
+        if !response.status().is_success() {
+            return Err(UNCERTAIN);
+        }
+        let reply: Value = response.json().await.map_err(|_| UNCERTAIN)?;
+        reply["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or(UNCERTAIN)
+    }
+
+    async fn read_transcript(&self, job: &str) -> Result<Vec<Token>, End> {
+        let transcript = self
+            .ask_or_missing(self.to(Method::GET, &format!("transcriptions/{job}/transcript")))
+            .await?
+            .ok_or(End::Fatal(DIRECT_JOB_FAILED))?;
+        tokens(&transcript).ok_or(BAD_REPLY)
+    }
+
+    /// Preserve an already available result before the startup sweep deletes remote data.
+    async fn recover_result(&self, dir: &Path, journal: &mut Journal) -> Result<(), End> {
+        let Some(name) = journal.name.as_deref() else { return Ok(()) };
+        let total = journal.segments.len();
+        let Some(segment) = journal.segments.iter_mut().find(|s| !s.done) else { return Ok(()) };
+        let Some(file) = &segment.soniox_file else { return Ok(()) };
+        if !tape::kept(dir) {
+            return Ok(());
+        }
+        let job = if let Some(id) = &segment.soniox_job {
+            id.clone()
+        } else {
+            let Ok(id) = self.find_transcription(name, file).await else { return Ok(()) };
+            journal.owed.push(format!("transcriptions/{id}"));
+            segment.soniox_job = Some(id.clone());
+            id
+        };
+        let downloaded = match self.read_transcript(&job).await {
+            Err(End::Retry(_)) => {
+                tokio::time::sleep(Duration::from_millis(POLL_INITIAL_MS)).await;
+                self.read_transcript(&job).await
+            }
+            result => result,
+        };
+        if let Ok(mut tokens) = downloaded {
+            shift_segment_tokens(&mut tokens, segment, total);
+            save_json_atomic(&seg_tokens_path(dir, segment.index), &tokens)?;
+            segment.done = true;
+        }
+        journal.save(dir)
     }
 
     /// Deletes what attempts left there, transcriptions before the files they hold, then says
@@ -1215,17 +1295,11 @@ impl<'a, K: Keys> Port<'a, K> {
             }
         }
         (journal.name, journal.owed) = (None, Vec::new());
-        for seg in &mut journal.segments {
-            if !seg.done {
-                seg.soniox_file = None;
-                seg.soniox_job = None;
-            }
-        }
         journal.save(dir)
     }
 
-    async fn clear_on_cancel(&self, dir: &Path, journal: &mut Journal) {
-        let mut owed = std::mem::take(&mut journal.owed);
+    async fn clear_on_cancel(&self, dir: &Path, journal: &Journal) {
+        let mut owed = journal.owed.clone();
         if journal.name.is_some() {
             for kind in ["files", "transcriptions"] {
                 let mut page = format!("{kind}?limit=1000");
@@ -1277,9 +1351,12 @@ impl<'a, K: Keys> Port<'a, K> {
         journal.name = Some(name.clone());
         journal.save(dir)?;
 
-        let file = match journal.segments[seg_idx].soniox_file.clone() {
-            Some(existing) => existing,
-            None => {
+        let job = if let Some(job) = &journal.segments[seg_idx].soniox_job {
+            job.clone()
+        } else {
+            let id = if let Some(file) = &journal.segments[seg_idx].soniox_file {
+                self.find_transcription(&name, file).await?
+            } else {
                 progress("uploading", seg_idx, total_segments);
                 let mut rx = ogg_segment_chunks(tree, dir, key, &journal.segments[seg_idx]);
                 let mut bytes = Vec::new();
@@ -1288,22 +1365,25 @@ impl<'a, K: Keys> Port<'a, K> {
                 }
                 let part = multipart::Part::bytes(bytes).file_name(name.clone());
                 let form = multipart::Form::new().part("file", part);
-                let id = self.make((dir, journal), "files", |r| r.multipart(form)).await?;
-                journal.segments[seg_idx].soniox_file = Some(id.clone());
+                let reply = self.ask(self.to(Method::POST, "files").multipart(form)).await?;
+                let file = reply["id"].as_str().filter(|id| !id.is_empty()).ok_or(BAD_REPLY)?;
+                journal.owed.push(format!("files/{file}"));
+                journal.segments[seg_idx].soniox_file = Some(file.to_owned());
                 journal.save(dir)?;
-                id
-            }
-        };
-
-        let job = match journal.segments[seg_idx].soniox_job.clone() {
-            Some(existing) => existing,
-            None => {
-                let asked = transcription(plan, &name, &file);
-                let id = self.make((dir, journal), "transcriptions", |r| r.json(&asked)).await?;
-                journal.segments[seg_idx].soniox_job = Some(id.clone());
-                journal.save(dir)?;
-                id
-            }
+                match self.submit_transcription(&transcription(plan, &name, file)).await {
+                    Ok(job) => job,
+                    Err(UNCERTAIN) => self.find_transcription(&name, file).await?,
+                    Err(rejected) => {
+                        journal.segments[seg_idx].soniox_file = None;
+                        journal.save(dir)?;
+                        return Err(rejected);
+                    }
+                }
+            };
+            journal.owed.push(format!("transcriptions/{id}"));
+            journal.segments[seg_idx].soniox_job = Some(id.clone());
+            journal.save(dir)?;
+            id
         };
 
         progress("transcribing", seg_idx, total_segments);
@@ -1311,22 +1391,13 @@ impl<'a, K: Keys> Port<'a, K> {
         let poll_started = tokio::time::Instant::now();
         let mut poll = 0u32;
         loop {
-            let reply = match self.ask_or_missing(self.to(Method::GET, &job_path)).await? {
-                Some(v) => v,
-                None => {
-                    journal.segments[seg_idx].soniox_job = None;
-                    journal.segments[seg_idx].soniox_file = None;
-                    journal.save(dir)?;
-                    return Err(End::Retry("transcription-failed"));
-                }
-            };
+            let reply = self
+                .ask_or_missing(self.to(Method::GET, &job_path))
+                .await?
+                .ok_or(End::Fatal(DIRECT_JOB_FAILED))?;
             match reply["status"].as_str() {
                 Some("completed") => break,
-                Some("error") => {
-                    journal.segments[seg_idx].soniox_job = None;
-                    journal.save(dir)?;
-                    return Err(End::Retry("transcription-failed"));
-                }
+                Some("error" | "failed") => return Err(End::Fatal(DIRECT_JOB_FAILED)),
                 _ => {
                     let elapsed_ms = poll_started.elapsed().as_millis() as u64;
                     if elapsed_ms >= max_poll_ms {
@@ -1338,8 +1409,7 @@ impl<'a, K: Keys> Port<'a, K> {
                 }
             }
         }
-        let transcript = self.ask(self.to(Method::GET, &format!("{job_path}/transcript"))).await?;
-        tokens(&transcript).ok_or(BAD_REPLY)
+        self.read_transcript(&job).await
     }
 
     /// Asks about the lines `ids`, each translator in turn until one answers in form, and
@@ -1793,7 +1863,7 @@ pub(crate) async fn cleanup_cancelled(http: &Client, dir: &Path, soniox: &str, k
         cleanup_files(dir);
         return;
     }
-    let Ok(mut journal) = Journal::load(dir) else {
+    let Ok(journal) = Journal::load(dir) else {
         cleanup_files(dir);
         return;
     };
@@ -1801,7 +1871,7 @@ pub(crate) async fn cleanup_cancelled(http: &Client, dir: &Path, soniox: &str, k
         && keys.city_svc(Service::Soniox).is_none()
         && let Ok(port) = Port::open(http, keys, Service::Soniox, soniox).await
     {
-        port.clear_on_cancel(dir, &mut journal).await;
+        port.clear_on_cancel(dir, &journal).await;
         return;
     }
     cleanup_files(dir);
@@ -1849,6 +1919,15 @@ where
             let pending_city = journal.segments.iter().any(|segment| {
                 !segment.done && (segment.city_job.is_some() || segment.city_nonce.is_some())
             });
+            let pending_direct = journal.segments.iter().any(|segment| {
+                !segment.done && (segment.soniox_file.is_some() || segment.soniox_job.is_some())
+            });
+            if pending_direct && journal.name.is_none() {
+                return Err(End::Fatal(DIRECT_JOB_FAILED));
+            }
+            if pending_direct && city_soniox.is_some() {
+                return Err(UNCERTAIN);
+            }
             if city_soniox.is_none() {
                 if pending_city {
                     return Err(End::Fatal(CITY_JOB_FAILED));
@@ -1894,6 +1973,9 @@ where
                         .zip(&planned)
                         .all(|(s, p)| s.index == p.index && s.t0 == p.t0 && s.t1 == p.t1);
                 if !plan_matches {
+                    if pending_direct {
+                        return Err(UNCERTAIN);
+                    }
                     if pending_city {
                         return Err(End::Fatal(CITY_JOB_FAILED));
                     }
@@ -1964,7 +2046,7 @@ where
                             soniox = Some(p);
                         }
                         let port = soniox.as_ref().expect("soniox port initialized");
-                        let direct = match port
+                        let direct = port
                             .transcribe_segment(
                                 tree,
                                 tape,
@@ -1975,18 +2057,7 @@ where
                                 max_poll_ms,
                                 &mut progress,
                             )
-                            .await
-                        {
-                            Ok(tokens) => tokens,
-                            Err(
-                                end @ (End::Retry("transcription-timeout")
-                                | End::Retry("transcription-failed")),
-                            ) => {
-                                port.clear(dir, &mut journal).await?;
-                                return Err(end);
-                            }
-                            Err(end) => return Err(end),
-                        };
+                            .await?;
                         (plan.model.clone(), direct)
                     };
 
@@ -2096,7 +2167,7 @@ where
                     soniox = Some(port);
                 }
                 if let Some(ref port) = soniox {
-                    port.clear_on_cancel(dir, &mut journal).await;
+                    port.clear_on_cancel(dir, &journal).await;
                 } else {
                     cleanup_files(dir);
                 }
@@ -2121,6 +2192,7 @@ pub async fn write_with(
     now: impl Fn() -> i64,
     progress: impl FnMut(&'static str, usize, usize),
 ) -> End {
+    let Some(_owner) = JournalUse::claim(tape.0) else { return End::Fatal("recording.writing") };
     let commit_id = plan.id.clone();
     write_with_commit(
         http,
@@ -2175,16 +2247,25 @@ pub async fn write(
 /// At start-up: deletes what attempts left at the transcription service using a caller-supplied
 /// bounded `Client`.
 pub async fn sweep_with(http: &Client, root: &Path, soniox: &str, keys: &impl Keys) -> End {
+    if keys.city_svc(Service::Soniox).is_some() {
+        return End::Done;
+    }
     let attempt = async {
         let folders = fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path());
-        let journals =
-            folders.filter(|dir| dir.is_dir()).map(|dir| Ok((Journal::load(&dir)?, dir)));
-        let mut owing = journals.collect::<Result<Vec<_>, End>>()?;
-        owing.retain(|(journal, _)| journal.name.is_some());
-        if !owing.is_empty() {
-            let port = Port::open(http, keys, Service::Soniox, soniox).await?;
-            for (mut journal, dir) in owing {
+        let mut port = None;
+        for dir in folders.filter(|dir| dir.join(Journal::FILE).is_file()) {
+            let Some(_owner) = JournalUse::claim(&dir) else { continue };
+            let mut journal = Journal::load(&dir)?;
+            if journal.name.is_none() && journal.owed.is_empty() {
+                continue;
+            }
+            if port.is_none() {
+                port = Some(Port::open(http, keys, Service::Soniox, soniox).await?);
+            }
+            if let Some(port) = &port {
+                let recovered = port.recover_result(&dir, &mut journal).await;
                 port.clear(&dir, &mut journal).await?;
+                recovered?;
             }
         }
         Ok(())

@@ -94,6 +94,66 @@ fn a_line_shows_in_a_column_once_it_is_in_that_columns_language() {
 }
 
 #[test]
+fn infrequent_full_sentences_expose_missing_text_but_gaps_and_placeholders_do_not() {
+    let shown = strings(&["en", "zh", "es"]);
+    let mut c = Composer::new(&shown, plan(&shown));
+    for tick in 1..=6 {
+        let t1 = tick * 4_000;
+        c.take(Event::Gap { stream: 2, t0: t1 - 4_000, t1, why: "closed" });
+        c.take(Event::Tail { stream: 0, tail: vec![line("en", "  ", t1, &[])] });
+        c.take(Event::Lines { stream: 1, lines: vec![line("en", "  ", t1, &[("zh", "…")])] });
+        assert!(c.frame().unwrap().0.columns.iter().all(|col| col.health == Health::Live));
+    }
+    c.quiet(true, 23_000);
+    c.quiet(false, 24_000);
+    for tick in 1..=5 {
+        let t1 = 24_000 + tick * 4_000;
+        let mut sentence = line("en", "a full sentence", t1, &[]);
+        sentence.t0 = t1 - 4_000;
+        c.take(Event::Lines { stream: 0, lines: vec![sentence] });
+    }
+    assert!(c.frame().is_some());
+    assert_eq!(c.health(), [Health::Live, Health::Slow, Health::Slow]);
+}
+
+#[test]
+fn each_column_tracks_its_own_visible_words_across_language_changes_and_pauses() {
+    let shown = strings(&["en", "zh"]);
+    let mut c = Composer::new(&shown, plan(&shown));
+    c.take(Event::Link { stream: 0, state: Link::Live });
+    let words = |c: &mut Composer, t1, trans: &[(&str, &str)]| {
+        c.take(Event::Tail { stream: 0, tail: vec![line("en", "yes", t1, trans)] });
+        c.frame().unwrap().0.columns.into_iter().map(|col| col.health).collect::<Vec<_>>()
+    };
+    let normal = [Health::Live, Health::Live];
+    for sec in 1..=15 {
+        assert_eq!(words(&mut c, sec * 1_000, &[]), normal);
+    }
+    c.pause(true);
+    c.pause(false);
+    for sec in 16..=26 {
+        assert_eq!(words(&mut c, sec * 1_000, &[]), normal);
+    }
+    c.quiet(true, 30_000);
+    c.quiet(false, 60_000);
+    for sec in 60..80 {
+        assert_eq!(words(&mut c, sec * 1_000, &[("zh", "…")]), normal);
+    }
+    assert_eq!(words(&mut c, 80_000, &[]), [Health::Live, Health::Slow]);
+    c.judged(vec![Health::Live, Health::Dead { why: "key".into() }]);
+    assert!(matches!(words(&mut c, 81_000, &[])[1], Health::Dead { .. }));
+    c.judged(normal.to_vec());
+    assert_eq!(words(&mut c, 82_000, &[("zh", "好")]), normal);
+    for sec in 83..=106 {
+        c.take(Event::Lines {
+            stream: 0,
+            lines: vec![line("zh", "好", sec * 1_000, &[("en", "yes")])],
+        });
+        assert!(c.frame().unwrap().0.columns.iter().all(|col| col.health == Health::Live));
+    }
+}
+
+#[test]
 fn finished_lines_carry_no_units_and_the_tail_does() {
     let shown = strings(&["th"]);
     let mut c = Composer::new(&shown, plan(&shown));
@@ -278,13 +338,12 @@ fn what_gives_way_first_is_the_oldest_line_of_the_fullest_column() {
 }
 
 #[test]
-fn a_columns_health_comes_only_from_judge() {
+fn initial_connection_does_not_override_the_transport_verdict() {
     let shown = strings(&["en"]);
     let mut c = Composer::new(&shown, plan(&shown));
     let (initial, _) = c.frame().expect("initial frame");
     assert_eq!(initial.columns[0].health, Health::Live);
 
-    // Link changes alone never alter Column.health (single source of truth: judge).
     for link in [Link::Connecting, Link::Behind, Link::Stopped("key"), Link::Live] {
         c.take(Event::Link { stream: 0, state: link });
         let (frame, _) = c.frame().expect("frame after Link event");
@@ -349,11 +408,11 @@ fn the_status_line_says_what_most_needs_saying() {
     assert_eq!(status(false, &[HLive], &[Connecting], ""), Status::Connecting);
     assert_eq!(
         status(false, &[HLive, stalled("connect")], &[LLive, Connecting], ""),
-        Status::Recording
+        Status::Behind
     );
     assert_eq!(
         status(false, &[HLive, HLive, stalled("connect"), HLive], &[LLive, Connecting, LLive], ""),
-        Status::Recording
+        Status::Behind
     );
     assert_eq!(status(false, &[Slow, stalled("keys")], &[LLive, Connecting], ""), Status::Behind);
 
@@ -361,11 +420,7 @@ fn the_status_line_says_what_most_needs_saying() {
     assert_eq!(status(false, &[Slow, HLive], &[LLive, LLive], ""), Status::Behind);
     assert_eq!(status(false, &[Slow, dead("key")], &[LLive, Stopped("key")], ""), Status::Behind);
 
-    // 6. Otherwise (at least one column Live, none Connecting or Slow) -> Recording.
-    assert_eq!(
-        status(false, &[HLive, dead("key")], &[LLive, Stopped("key")], ""),
-        Status::Recording
-    );
+    assert_eq!(status(false, &[HLive, dead("key")], &[LLive, Stopped("key")], ""), Status::Behind);
     assert_eq!(status(false, &[HLive], &[Behind], ""), Status::Recording);
     assert_eq!(status(false, &[HLive], &[LLive], ""), Status::Recording);
 }
@@ -387,6 +442,26 @@ fn no_more_than_four_columns() {
     assert_eq!(frame.columns.len(), MAX_COLUMNS);
     let langs: Vec<&str> = frame.columns.iter().map(|col| col.language.as_str()).collect();
     assert_eq!(langs, ["en", "zh", "th", "ja"]);
+}
+
+#[test]
+fn fallback_speech_remains_readable_without_masking_a_missing_translation() {
+    let shown = strings(&["zh"]);
+    let mut c = Composer::new(&shown, vec![Stream::OneWay("zh".into())]);
+    c.take(Event::Link { stream: 0, state: Link::Live });
+    for second in 1..=20 {
+        c.take(Event::Lines { stream: 0, lines: vec![line("en", "Hello", second * 1_000, &[])] });
+    }
+    let (frame, _) = c.frame().unwrap();
+    assert_eq!(frame.columns[0].lines.last().unwrap().text, "Hello");
+    assert_eq!(frame.columns[0].health, Health::Slow);
+    c.take(Event::Tail { stream: 0, tail: vec![line("en", "Hello", 20_000, &[("zh", "你好")])] });
+    assert_eq!(c.health(), [Health::Live]);
+    c.take(Event::Lines { stream: 0, lines: vec![line("zh", "你好", 40_000, &[])] });
+    assert_eq!(c.health(), [Health::Live]);
+    let mut original = Composer::new(&shown, vec![Stream::Transcribe]);
+    original.take(Event::Lines { stream: 0, lines: vec![line("en", "Hello", 30_000, &[])] });
+    assert_eq!(original.health(), [Health::Live]);
 }
 
 #[test]

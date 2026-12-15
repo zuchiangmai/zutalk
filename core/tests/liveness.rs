@@ -1184,7 +1184,6 @@ async fn i2_background_work_runs_beside_a_recording() {
     let needle = "needle98765";
     seed_recording(&shelf, search_id, "searchable-big", 2_000, Some(needle));
 
-    // 2. Draft recording with audio owed a whole-session transcript.
     let draft_id = "19a0000000200000002";
     let draft_about = About {
         started: 1_760_000_000_001,
@@ -1216,7 +1215,15 @@ async fn i2_background_work_runs_beside_a_recording() {
     let bench = Bench::start(opts).await;
     bench.setup(&["en", "zh"], &["en", "zh"]).await;
 
-    // Start recording while migration & whole-session write are running, and also trigger search.
+    bench
+        .wait_library(
+            |rows| rows.iter().any(|r| r.id == draft_id && r.draft && r.audio),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("draft ready");
+    assert!(asked.lock().unwrap().is_empty());
+    bench.send(Command::Refine { id: draft_id.into() });
     let rec_id = bench.start_recording().await;
     let search_res = bench.search(needle).await;
     assert!(
@@ -1227,7 +1234,6 @@ async fn i2_background_work_runs_beside_a_recording() {
     // Record for ~6 real seconds so multiple sentences complete while background work finishes.
     tokio::time::sleep(Duration::from_millis(6_000)).await;
 
-    // Wait for migrated recordings and the owed draft to become non-draft.
     bench
         .wait_library(
             |rows| {
@@ -2401,6 +2407,72 @@ async fn i7_a_capture_that_stops_delivering_ends_the_recording_out_loud() {
     assert_eq!(ends[0].text("code"), Some("audio.stalled"));
     assert_eq!(ends[0].level, Level::Error);
 
+    bench.finish();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_lane_missing_its_display_language_is_reported_without_redial() {
+    let _store = STORE.lock().await;
+    for originals in [true, false] {
+        let mut speech = Speech::build(SpeechSpec::standard(100_000));
+        if !originals {
+            speech.silence(32_000, 42_000);
+        }
+        let mut opts = BenchOptions::new(speech);
+        opts.tape = TapeMode::Counting;
+        opts.fault = Fault::Omit { target: "es", originals };
+        let bench = Bench::start(opts).await;
+        bench.setup(&["en", "zh"], &["en", "zh", "es"]).await;
+        bench.start_recording().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(bench.status(), Some(Status::Recording));
+        tokio::time::sleep(Duration::from_secs(21)).await;
+        let (_, frame) = bench.outlet().frame.now();
+        assert_eq!(frame.columns[0].health, Health::Live);
+        assert_eq!(frame.columns[1].health, Health::Live);
+        assert_eq!(frame.columns[2].language, "es");
+        assert!(frame.columns[2].lines.is_empty() && frame.columns[2].tail.is_none());
+        assert_eq!(frame.columns[2].health, Health::Slow, "originals={originals}");
+        assert_eq!(bench.status(), Some(Status::Behind));
+        if !originals {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            assert_eq!(bench.status(), Some(Status::Recording), "quiet resets missing captions");
+            assert_eq!(bench.outlet().frame.now().1.columns[2].health, Health::Live);
+        }
+        bench.service.set_fault(Fault::None);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let (_, frame) = bench.outlet().frame.now();
+        assert_eq!(frame.columns[2].health, Health::Live);
+        assert!(!frame.columns[2].lines.is_empty() || frame.columns[2].tail.is_some());
+        assert_eq!(bench.status(), Some(Status::Recording));
+        assert_eq!(bench.service.dials(), 3);
+        assert_eq!(bench.seen().count("lane.kick"), 0);
+        bench.stop_recording().await;
+        bench.finish();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_disconnect_is_visible_during_backoff() {
+    let _store = STORE.lock().await;
+    let mut opts = BenchOptions::new(Speech::build(SpeechSpec::standard(12_000)));
+    opts.tape = TapeMode::Counting;
+    opts.fault = Fault::HangUpAt { at_ms: 2_300, fired: Arc::new(AtomicBool::new(false)) };
+    let bench = Bench::start(opts).await;
+    bench.setup(&["en", "zh"], &["en", "zh", "es"]).await;
+    bench.start_recording().await;
+    tokio::time::sleep(Duration::from_millis(2_450)).await;
+    assert_eq!(bench.service.dials(), 3);
+    assert_eq!(bench.status(), Some(Status::Behind));
+    let (_, frame) = bench.outlet().frame.now();
+    assert_eq!(
+        frame.columns.iter().filter(|c| matches!(c.health, Health::Stalled { .. })).count(),
+        1
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(bench.service.dials(), 4);
+    assert_eq!(bench.status(), Some(Status::Recording));
+    bench.stop_recording().await;
     bench.finish();
 }
 

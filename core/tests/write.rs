@@ -4,14 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zu::SecretKey;
 use zutalk_core::ai::write::{
-    Answer, Draft, GUARDS, Journal, MODELS, Owed, Plan, SEGMENT_MAX_MS, SegmentState,
-    WAV_QUEUE_CHUNKS, answers, clear_failure, ends, judge, lines, numbers, numbers_in, owed,
-    owed_for, plan_segments, record_failure, request, status, sweep, tokens, transcription,
-    wav_header, write, write_with,
+    Answer, Draft, GUARDS, Journal, MODELS, Plan, SEGMENT_MAX_MS, SegmentState, WAV_QUEUE_CHUNKS,
+    answers, clear_failure, ends, judge, lines, numbers, numbers_in, plan_segments, record_failure,
+    request, status, sweep, tokens, transcription, wav_header, write, write_with,
 };
 use zutalk_core::capture::clock::{BLOCK, Block};
 use zutalk_core::capture::tape::Writer;
@@ -78,57 +77,6 @@ fn plan(soniox: &str, openrouter: &str, into: &[&str]) -> Plan {
         ..Plan::default()
     }
 }
-
-#[test]
-fn a_draft_is_owed_its_transcript_waits_for_a_key_or_is_owed_nothing() {
-    #[rustfmt::skip]
-    let table = [
-        // draft, audio, moved, key,   expected
-        (false, false, false, false, Owed::No),
-        (false, false, false, true,  Owed::No),
-        (false, false, true,  false, Owed::No),
-        (false, false, true,  true,  Owed::No),
-        (false, true,  false, false, Owed::No),
-        (false, true,  false, true,  Owed::No),
-        (false, true,  true,  false, Owed::No),
-        (false, true,  true,  true,  Owed::No),
-        (true,  false, false, false, Owed::No),
-        (true,  false, false, true,  Owed::No),
-        (true,  false, true,  false, Owed::No),
-        (true,  false, true,  true,  Owed::No),
-        (true,  true,  true,  false, Owed::No),
-        (true,  true,  true,  true,  Owed::No),
-        (true,  true,  false, false, Owed::Waits("keys.none")),
-        (true,  true,  false, true,  Owed::Yes),
-    ];
-    for (draft, audio, moved, key, expected) in table {
-        assert_eq!(
-            owed(draft, audio, moved, key),
-            expected,
-            "draft={draft} audio={audio} moved={moved} key={key}"
-        );
-    }
-}
-
-#[test]
-fn owed_for_transcribes_automatically_only_when_no_live_draft_lines_exist() {
-    use zutalk_core::app::proto::From::{Granted, Nowhere, Own};
-
-    assert_eq!(owed_for(true, true, false, Nowhere, true, true, false), Owed::No);
-    assert_eq!(owed_for(true, true, false, Nowhere, true, false, false), Owed::Waits("keys.none"));
-    assert_eq!(owed_for(true, true, false, Granted, true, true, false), Owed::No);
-    assert_eq!(owed_for(true, true, false, Granted, true, true, true), Owed::No);
-    assert_eq!(owed_for(true, true, false, Granted, false, true, true), Owed::No);
-    assert_eq!(owed_for(true, true, false, Own, true, true, false), Owed::No);
-    assert_eq!(owed_for(true, true, false, Own, false, true, true), Owed::No);
-    assert_eq!(owed_for(true, true, false, Granted, true, false, false), Owed::Yes);
-    assert_eq!(owed_for(true, true, false, Own, false, false, false), Owed::Yes);
-    assert_eq!(owed_for(false, true, false, Granted, true, false, false), Owed::No);
-    assert_eq!(owed_for(true, false, false, Granted, true, false, false), Owed::No);
-    assert_eq!(owed_for(true, true, true, Granted, true, false, false), Owed::No);
-}
-
-// ---- 1. where a line ends ----
 
 fn texts(lines: &[Line]) -> Vec<&str> {
     lines.iter().map(|l| l.text.as_str()).collect()
@@ -1255,6 +1203,8 @@ async fn a_remote_file_left_by_an_interrupted_write_is_deleted_by_the_next_sweep
     stt.reset().await;
     assert_eq!(sweep(&recording.root, &plan.soniox, &Keyring::both()).await, End::Done);
     assert!(stt.received_requests().await.unwrap().is_empty());
+    assert_eq!(direct_attempt(&stt, &recording).await, End::Fatal("transcription.failed"));
+    assert_eq!(creations(&stt).await, 0);
 }
 
 #[tokio::test]
@@ -1571,8 +1521,6 @@ async fn write_with_times_out_hung_upload_and_stalled_transcription_poll() {
     .expect("write_with must not hang past client read_timeout");
     assert_eq!(timed, End::Retry("offline"));
 
-    // 2. A transcription job stuck in "queued" past max_poll_ms must return a retryable timeout
-    //    and still clean up its remote resources instead of polling forever (K1).
     let rec2 = recording(2);
     let stuck_stt = MockServer::start().await;
     Mock::given(method("POST"))
@@ -1626,11 +1574,10 @@ async fn write_with_times_out_hung_upload_and_stalled_transcription_poll() {
     .await
     .expect("stuck transcription poll must stop at max_poll_ms");
     assert_eq!(polled, End::Retry("transcription-timeout"));
-    let cleared = Journal::load(&rec2.tape).expect("journal after clear");
-    assert!(
-        cleared.owed.is_empty() && cleared.name.is_none(),
-        "remote files must be cleared on poll timeout: {cleared:?}"
-    );
+    let saved = Journal::load(&rec2.tape).unwrap();
+    assert_eq!(saved.segments[0].soniox_job.as_deref(), Some("tr-stuck"));
+    assert_eq!(direct_attempt_with_budget(&stuck_stt, &rec2, 0).await, polled);
+    assert_eq!(creations(&stuck_stt).await, 1);
 }
 
 #[tokio::test]
@@ -2092,4 +2039,249 @@ fn write_lines_drops_massive_yeah_hallucination_before_translation() {
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].text, "Good morning.");
     assert_eq!(out[1].text, "Next topic.");
+}
+
+async fn direct_attempt(server: &MockServer, rec: &Recording) -> End {
+    direct_attempt_with_budget(server, rec, 5_000).await
+}
+
+async fn direct_attempt_with_budget(server: &MockServer, rec: &Recording, budget: u64) -> End {
+    write_with(
+        &zutalk_core::rt::http::client().unwrap(),
+        budget,
+        &test_tree(),
+        &rec.shelf,
+        (&rec.tape, &TAPE_KEY),
+        &plan(&server.uri(), "http://127.0.0.1:9", &[]),
+        &Keyring::both(),
+        || NOW,
+        |_, _, _| {},
+    )
+    .await
+}
+
+async fn lost_create(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(ResponseTemplate::new(201).set_body_raw("{", "application/json"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+async fn creations(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/transcriptions")
+        .count()
+}
+
+#[tokio::test]
+async fn direct_uncertain_creation_never_reposts_when_checked_or_switching_provider() {
+    let rec = recording(2);
+    let server = soniox(&Log::default()).await;
+    lost_create(&server).await;
+    let first = direct_attempt(&server, &rec).await;
+    let second = direct_attempt(&server, &rec).await;
+    assert_eq!(creations(&server).await, 1);
+    assert_eq!(first, End::Fatal("transcription.uncertain"));
+    assert_eq!(second, first);
+    assert_eq!(read(&rec).about.take, 0);
+    let me = Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) };
+    let city = City(Ours::new(server.uri(), me, zutalk_core::rt::http::client().unwrap()));
+    let before = Journal::load(&rec.tape).unwrap();
+    assert_eq!(sweep(&rec.root, &format!("{}/v1", server.uri()), &city).await, End::Done);
+    assert_eq!(Journal::load(&rec.tape).unwrap(), before);
+    assert_eq!(city_attempt(&server, &rec, 2000).await, first);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.url.path().ends_with("/upload"))
+    );
+}
+
+#[tokio::test]
+async fn direct_lost_reply_finds_only_the_original_job() {
+    let rec = recording(2);
+    let server = soniox(&Log::default()).await;
+    lost_create(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "transcriptions":[
+                {"id":"wrong","file_id":"unrelated","client_reference_id":NAME},
+                {"id":"tr-1","file_id":"file-1","client_reference_id":NAME}
+            ]
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert_eq!(direct_attempt(&server, &rec).await, End::Done);
+    assert_eq!(creations(&server).await, 1);
+    assert_eq!(read(&rec).about.take, 1);
+    assert!(
+        server.received_requests().await.unwrap().iter().all(|r| !r.url.path().ends_with("/wrong"))
+    );
+}
+
+#[tokio::test]
+async fn direct_missing_and_failed_jobs_require_explicit_retry() {
+    for response in [
+        ResponseTemplate::new(404),
+        ResponseTemplate::new(200).set_body_json(json!({"status":"error"})),
+    ] {
+        let rec = recording(2);
+        let server = soniox(&Log::default()).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/transcriptions/tr-1"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert_eq!(direct_attempt(&server, &rec).await, End::Fatal("transcription.failed"));
+        assert_eq!(creations(&server).await, 1);
+        record_failure(&rec.tape, "transcription.failed", NOW).unwrap();
+        clear_failure(&rec.tape).unwrap();
+        assert_eq!(direct_attempt(&server, &rec).await, End::Done);
+        assert_eq!(creations(&server).await, 2);
+    }
+}
+
+#[tokio::test]
+async fn direct_recovered_result_survives_startup_cleanup_and_waits_for_manual_commit() {
+    let rec = recording(2);
+    let server = soniox(&Log::default()).await;
+    lost_create(&server).await;
+    assert_eq!(direct_attempt(&server, &rec).await, End::Fatal("transcription.uncertain"));
+    record_failure(&rec.tape, "transcription.uncertain", NOW).unwrap();
+    let jobs =
+        json!({"transcriptions":[{"id":"tr-1","file_id":"file-1","client_reference_id":NAME}]});
+    Mock::given(method("GET"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(jobs))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/transcriptions/tr-1/transcript"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        sweep(&rec.root, &format!("{}/v1", server.uri()), &Keyring::both()).await,
+        End::Done
+    );
+    assert_eq!(read(&rec).about.take, 0);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method.as_str() == "DELETE" && r.url.path() == "/v1/transcriptions/tr-1")
+    );
+    clear_failure(&rec.tape).unwrap();
+    assert_eq!(direct_attempt(&server, &rec).await, End::Done);
+    assert_eq!(creations(&server).await, 1);
+    assert_eq!(read(&rec).about.take, 1);
+}
+
+#[tokio::test]
+async fn direct_lookup_refuses_ambiguous_jobs_across_pages() {
+    let rec = recording(2);
+    let server = soniox(&Log::default()).await;
+    lost_create(&server).await;
+    for (id, next) in [("tr-1", Some("a+b/=")), ("tr-2", None)] {
+        let jobs = json!({"transcriptions":[{"id":id,"file_id":"file-1","client_reference_id":NAME}], "next_page_cursor":next});
+        let builder = Mock::given(method("GET")).and(path("/v1/transcriptions"));
+        let builder =
+            if next.is_none() { builder.and(query_param("cursor", "a+b/=")) } else { builder };
+        builder
+            .respond_with(ResponseTemplate::new(200).set_body_json(jobs))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    assert_eq!(direct_attempt(&server, &rec).await, End::Fatal("transcription.uncertain"));
+    assert_eq!(creations(&server).await, 1);
+    assert_eq!(read(&rec).about.take, 0);
+}
+
+#[tokio::test]
+async fn direct_sweep_and_another_click_cannot_interfere_with_a_pending_submission() {
+    let rec = recording(2);
+    let server = soniox(&Log::default()).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/transcriptions"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(json!({"id":"tr-1"}))
+                .set_delay(Duration::from_secs(5)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let first = direct_attempt(&server, &rec);
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("submission ended early: {result:?}"),
+        () = async {while creations(&server).await == 0 {tokio::time::sleep(Duration::from_millis(10)).await;}} => {}
+    }
+    let original = Journal::load(&rec.tape).unwrap();
+    assert_eq!(
+        sweep(&rec.root, &format!("{}/v1", server.uri()), &Keyring::both()).await,
+        End::Done
+    );
+    assert_eq!(Journal::load(&rec.tape).unwrap(), original);
+    assert_eq!(direct_attempt(&server, &rec).await, End::Fatal("recording.writing"));
+    assert!(
+        server.received_requests().await.unwrap().iter().all(|r| r.method.as_str() != "DELETE")
+    );
+    assert_eq!(creations(&server).await, 1);
+}
+
+#[tokio::test]
+async fn direct_ambiguous_http_responses_do_not_trigger_a_second_submission() {
+    for response in [
+        ResponseTemplate::new(408),
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(201).set_body_json(json!({"id":""})),
+        ResponseTemplate::new(200).set_body_json(json!({})),
+    ] {
+        let rec = recording(2);
+        let server = soniox(&Log::default()).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/transcriptions"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            assert_eq!(direct_attempt(&server, &rec).await, End::Fatal("transcription.uncertain"));
+        }
+        assert_eq!(creations(&server).await, 1);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v1/files")
+                .count(),
+            1
+        );
+    }
 }

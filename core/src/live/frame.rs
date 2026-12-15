@@ -16,6 +16,9 @@ pub const KEEP_LINES: usize = 6;
 /// Most caption columns one session shows at once, matching the design (`P1.md` §3.4).
 pub const MAX_COLUMNS: usize = 4;
 
+/// Match the live monitor's no-caption window, measured against advancing visible speech.
+const NO_CAPTION_MS: u32 = 20_000;
+
 /// Maximum serialized JSON size of a frame: Tauri channels inject up to 8 KB directly (`P1.md` §3.4).
 pub const MAX_BYTES: usize = 8 * 1024;
 
@@ -140,7 +143,7 @@ pub fn status(paused: bool, columns: &[Health], links: &[Link], quiet: &str) -> 
     if waiting_connect {
         return Status::Connecting;
     }
-    if columns.iter().any(|h| matches!(h, Health::Slow)) {
+    if columns.iter().any(|h| !matches!(h, Health::Live)) {
         return Status::Behind;
     }
     Status::Recording
@@ -157,17 +160,20 @@ struct ColState {
     open_said: Vec<Caption>,
     tail: Option<Caption>,
     tail_written: String,
+    visible_ms: u32,
+    target_ms: u32,
+    connected: bool,
 }
 
 fn pick_caption<'a>(
-    col_lang: &'a str,
+    col_lang: &str,
     own: bool,
     primary: bool,
     line: &'a Line,
     col_langs: &[String],
 ) -> Option<(&'a str, &'a str)> {
-    if let Some(translated) = line.translations.get(col_lang) {
-        return Some((translated.as_str(), col_lang));
+    if let Some((language, translated)) = line.translations.get_key_value(col_lang) {
+        return Some((translated.as_str(), language));
     }
     if own || line.language == col_lang {
         return Some((line.text.as_str(), line.language.as_str()));
@@ -194,15 +200,29 @@ impl ColState {
             open_said: Vec::new(),
             tail: None,
             tail_written: String::new(),
+            visible_ms: 0,
+            target_ms: 0,
+            connected: false,
         }
+    }
+
+    fn select<'a>(&mut self, line: &'a Line, col_langs: &[String]) -> Option<(&'a str, &'a str)> {
+        let (text, written) =
+            pick_caption(&self.language, self.own, self.primary, line, col_langs)?;
+        if !matches!(text.trim(), "" | "…") {
+            self.visible_ms = self.visible_ms.max(line.t1);
+            if self.own || written == self.language {
+                self.target_ms = self.target_ms.max(line.t1);
+            }
+        }
+        Some((text, written))
     }
 
     fn take_lines(&mut self, lines: &[Line], col_langs: &[String]) {
         let visible: Vec<Caption> = lines
             .iter()
             .filter_map(|line| {
-                let (text, _) =
-                    pick_caption(&self.language, self.own, self.primary, line, col_langs)?;
+                let (text, _) = self.select(line, col_langs)?;
                 Some(Caption {
                     speaker: line.speaker.clone(),
                     text: text.to_owned(),
@@ -221,8 +241,7 @@ impl ColState {
         let mut visible: Vec<(&Line, &str, &str)> = open
             .iter()
             .filter_map(|line| {
-                let (text, written) =
-                    pick_caption(&self.language, self.own, self.primary, line, col_langs)?;
+                let (text, written) = self.select(line, col_langs)?;
                 Some((line, text, written))
             })
             .collect();
@@ -289,6 +308,9 @@ pub struct Composer {
     col_langs: Vec<String>,
     links: Vec<Link>,
     judged: Vec<Health>,
+    health: Vec<Health>,
+    quiet: bool,
+    since_ms: u32,
     t_audio: u32,
     paused: bool,
     dirty: bool,
@@ -328,6 +350,9 @@ impl Composer {
             col_langs,
             links: vec![Link::Connecting; n],
             judged: vec![Health::Live; col_count],
+            health: vec![Health::Live; col_count],
+            quiet: false,
+            since_ms: 0,
             t_audio: 0,
             paused: false,
             dirty: true,
@@ -368,6 +393,11 @@ impl Composer {
                     return;
                 }
                 self.links[stream] = state;
+                if state == Link::Live {
+                    for col in self.cols.iter_mut().filter(|col| col.stream == stream) {
+                        col.connected = true;
+                    }
+                }
             }
             lane::Event::Gap { stream, t1, .. } => {
                 if stream >= self.links.len() {
@@ -376,12 +406,41 @@ impl Composer {
                 self.t_audio = self.t_audio.max(t1);
             }
         }
+        self.refresh_health();
         self.dirty = true;
+    }
+
+    fn refresh_health(&mut self) {
+        let latest = self.cols.iter().map(|col| col.visible_ms).max().unwrap_or(0);
+        if self.paused || self.quiet {
+            self.since_ms = self.since_ms.max(latest);
+        }
+        for (i, col) in self.cols.iter().enumerate() {
+            let judged = self.judged.get(i).unwrap_or(&Health::Live);
+            self.health[i] = if col.connected && self.links[col.stream] == Link::Connecting {
+                Health::worst(judged, &Health::Stalled { why: "closed".into() })
+            } else if latest.saturating_sub(col.target_ms.max(self.since_ms)) >= NO_CAPTION_MS {
+                Health::worst(judged, &Health::Slow)
+            } else {
+                judged.clone()
+            };
+        }
+    }
+
+    /// A change at the audio gate starts a fresh comparison on the capture clock.
+    pub fn quiet(&mut self, quiet: bool, at_ms: u32) {
+        if self.quiet != quiet {
+            self.quiet = quiet;
+            self.since_ms = self.since_ms.max(at_ms);
+            self.refresh_health();
+            self.dirty = true;
+        }
     }
 
     pub fn pause(&mut self, paused: bool) {
         if self.paused != paused {
             self.paused = paused;
+            self.refresh_health();
             self.dirty = true;
         }
     }
@@ -398,13 +457,14 @@ impl Composer {
     pub fn judged(&mut self, health: Vec<Health>) {
         if self.judged != health {
             self.judged = health;
+            self.refresh_health();
             self.dirty = true;
         }
     }
 
-    /// Current per-column health as judged by the watcher.
+    /// Transport verdicts combined with reconnecting links and per-language caption progress.
     pub fn health(&self) -> &[Health] {
-        &self.judged
+        &self.health
     }
 
     /// Emits the next bounded [`Frame`] and its [`Fit`], or `None` when nothing changed.
@@ -417,10 +477,7 @@ impl Composer {
             .cols
             .iter()
             .enumerate()
-            .map(|(j, col)| {
-                let health = self.judged.get(j).cloned().unwrap_or(Health::Live);
-                col.build(health)
-            })
+            .map(|(j, col)| col.build(self.health[j].clone()))
             .collect();
         let raw = Frame { t_audio: self.t_audio, columns };
         self.bound_bytes = frame_bound_bytes(&raw);

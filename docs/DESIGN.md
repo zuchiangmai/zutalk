@@ -5,7 +5,7 @@
 
 ## 1. 它是什么
 
-ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现场字幕录音时逐行存成第 0 次转写，散场即成为可阅读、导出与归档的记录；没有现场字幕的纯录音或导入音频散场后自动转写，已有现场字幕的录音只在本人点「精修」时重跑整段音频。离开设备的东西只有一种容器：房间。唯一的例外是交到城的档案馆：交过去的是本人的记录本身（§5.11）。
+ZuTalk 把一场对话变成录音的人自己签名的文字。现场字幕逐行存成第 0 次转写，散场即可阅读、导出与归档。录音和导入的音频都只在本人点「转写」（没有文字）或「精修」（已有文字）时才送去整场转写。离开设备的东西只有一种容器：房间。唯一的例外是交到城的档案馆：交过去的是本人的记录本身（§5.11）。
 
 ## 2. 几条路
 
@@ -16,8 +16,9 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
                                                                                 ├→ Register<Frame> → 外壳 shell.pump → 窗口 · 直播房间的槽
                                                                                 └→ 队列 draft（256 行）→ keep 写盘任务 → shelf：第 0 次转写
       （hub 不在现场的路上；电平、状态句、水位线、统计、提示也都经各自寄存器直出）
-散场  tape → write（后台一次一件）→ lines 重跑 → 整场翻译与检查 → shelf：第 n 次转写
-导入  音频文件 → audio::file：按样本数计时，不看墙上时钟 → 同一条路，只是没有现场字幕
+散场  tape 本机封口 → 保存时长和已有的现场稿
+导入  音频文件 → audio::file：按样本数计时，不看墙上时钟 → tape 本机封口
+手动  Command::Refine → tape → write → lines 重跑 → 整场翻译与检查 → shelf：第 n 次转写
 导出  shelf → desk 渲染（export 表里的一行：Markdown、SRT、VTT）→ 独立写文件任务 → 文件
       tape::Pass::Export → out::audio 原样封装（Ogg Opus、FLAC，第一代带子是 WAV）→ 独立写文件任务 → 文件
 出口  一条录音或现场字幕 → room：在本机封好 → 我们服务器上的房间（只有密文）→ 拿到链接的人用观看页打开
@@ -43,7 +44,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 | 房间 | 只追加的密文日志，加一个只放最新一帧的槽。钥匙只在链接 `#` 后面 | `room`、`server/src/room.rs` |
 | 导出器 | `EXPORTERS` 表里的一行：写文字（`Make::Text`）或写音频（`Make::Audio`） | `export`、`audio` |
 | 录音音质 | `Setup.quality`，`codec::FORMATS` 里的一行（会议、播客、母带）；开始录音时冻结，一条录音的带子从头到尾一档；导入的文件一律是会议 | `capture/codec.rs`、`capture/tape/coded.rs` |
-| 有没有音频 | 本机还有没有这条录音的分钟文件（`tape::kept`），`Row.audio` 把它交给界面。补写、清扫、交城都只问它 | `tape` |
+| 有没有音频 | 本机还有没有这条录音的分钟文件（`tape::kept`），`Row.audio` 把它交给界面。精修、清扫、交城都只问它 | `tape` |
 | 留多久 | 音频在本机留几天，设备偏好里选；整场记录写好之前一律不删，本人销毁除外 | `retain`、`tape` |
 | 知识库与主题 | 按主题组织的 `talk/topic` 记录（`topics.jsonl`）：名称、领域、概况、背景、词表、显式译法、仅留基名的来源文件与文件提取建议词，加一条固定不可删的「每场都用」主题 `always`（启动自动无损迁移旧 `talk/term`）；纯函数 `assemble_context` 只合并 `always` 与本场选中的主题（未选主题绝不发，封顶 8 个随机十六进制 id）注入现场与精修双路上下文 | `knowledge/topic.rs`、`record/shelf.rs` |
 | AI 标题与话题 | 独立后台任务（`TITLE_AT_ONCE_JOBS = 1`，接 `Progress.title` 第 4 槽）对录音做 `O(1)` 头中尾采样（≤ 6,000 字符），经 OpenRouter 严格 JSON Schema + 零留存生成候选标题与 1–4 个带时间点的话题词；写回前二次核对书架，手写标题（`TitleBy::Hand`）永不被覆写、中途删除绝不复活；SQLite v2 索引 `tags` 供 2 字与 ≥3 字检索及过滤 | `ai/titles.rs`、`view/index.rs` |
@@ -75,7 +76,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 | `live` | `live.rs`、`live/wire.rs`、`live/lane.rs`、`live/frame.rs`、`live/lines.rs`、`live/lang.rs` | 实时连接端口 `Dial`、每栏一条 `lane`（重连、换钥匙、取钥匙时限、跳直播沿）、增量组帧器 `Composer` 与 8 KB `fit`、断句规则、各语言档案与逐字显现单位 |
 | `record` | `record.rs`、`record/shelf.rs`、`record/notes.rs`、`record/takes.rs`、`record/adopt.rs`、`record/retain.rs`、`record/migrate.rs` | 书架（记录读写、改、删与撤销、`Writer`、O(1) 草稿写手 `DraftWriter` 与 `DraftGap`）；带时间/锚点的多条笔记 `notes`；多版本读取与精修状态机 `takes`；本机 `did:key` 首次登录重签领回与清理 `adopt`；音频保留与清扫 `retain`；0.8 交接搬运 `migrate` |
 | `knowledge` | `knowledge.rs`、`knowledge/glossary.rs`、`knowledge/topic.rs` | 本机知识库：`talk/topic` CRUD、固定 `always` 主题、旧 `talk/term` 无损迁移、零新 crate UTF-8 `.txt`/`.md`/`.csv`/`.tsv` 文件提取与建议词、脱敏 `TopicContext` 装配与现场/精修双路投影 |
-| `ai` | `ai.rs`、`ai/write.rs`、`ai/titles.rs` | 整场转写、整场翻译与检查（带主题上下文）、远端删除与扫尾、无钥匙草稿等待规则 `owed`、精修失败状态持久化；独立后台 AI 标题与话题生成（`title_plan`、`O(1)` 采样、严格 JSON 零留存） |
+| `ai` | `ai.rs`、`ai/write.rs`、`ai/titles.rs` | 整场转写、整场翻译与检查（带主题上下文）、远端任务核对与清理、精修失败状态持久化；独立后台 AI 标题与话题生成（`title_plan`、`O(1)` 采样、严格 JSON 零留存） |
 | `out` | `out.rs`、`out/audio.rs`、`out/export.rs`、`out/host.rs`、`out/city.rs` | 导出器表（Markdown、SRT、VTT、音频）；音频原样封装（Ogg Opus、FLAC、WAV）；无盘主持直播房间状态机、内存持钥封帧与 `host.lock` 崩溃恢复；交城日历、集中 `ARCHIVE_TYPES` 归档表与分段音频 |
 | `view` | `view.rs`、`view/index.rs`、`view/transcript.rs`、`view/query.rs` | L3 可丢弃本机投影层：SQLite WAL + FTS5 `trigram` 索引与自动重建/对账/增量同步、64 行正文分块与纯函数对比、并发限 8 可取消 `ViewEngine` 与有界 `Invalidations` 环 |
 | `app` | `lib.rs`、`app.rs`、`app/core.rs`、`app/hub.rs`、`app/proto.rs`、`app/recording.rs`、`app/work.rs` | `Config`/`Core`/`Outlet` 入口（含 `Core::query`）；零 IO 状态机 `hub`（含 `Boot`）；瘦身后的协议 `proto`；一场录音的监督子树与状态机 `recording`；顺序 `desk`（单写 SQLite 同步）、导出、串行后台精修/交城/搬运与自检包 `work` |
@@ -91,7 +92,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 
 ### 5.2 导入与导出
 
-导入：音频文件是一种声源 `Source::File`。`audio/file.rs` 用 symphonia 解码，声道数以解码器给的为准，HE-AAC 明确拒绝；块的位置按样本数算，不碰墙上时钟。读文件的线程和泵听同一种消息（暂停、继续、停止）。打不开的文件在开始时就以稳定的代码拒绝（`audio.file.open`、`format`、`no_audio`、`codec`）。导入的录音没有现场字幕，状态说「只有声音 · 来自文件」，标题是文件名，散场后照常写记录。
+导入：音频文件是一种声源 `Source::File`。`audio/file.rs` 用 symphonia 解码，声道数以解码器给的为准，HE-AAC 明确拒绝；块的位置按样本数算，不碰墙上时钟。读文件的线程和泵听同一种消息（暂停、继续、停止）。打不开的文件在开始时就以稳定的代码拒绝（`audio.file.open`、`format`、`no_audio`、`codec`）。导入的录音没有现场字幕，状态说「只有声音 · 来自文件」，标题是文件名。导入完成后保存在本机，点「转写」才处理整段音频。
 
 导出：`export::EXPORTERS` 是一张表，一种格式一行；渲染是纯函数，写文件在枢纽里。路径没有扩展名时补上那一行的扩展名。界面导出阅读页正在显示的语言，字幕文件用其中第一种；路径来自 Tauri 对话框插件。
 
@@ -155,9 +156,9 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 - **选项。** `Setup.keep` 是设备偏好：空是一直留到本人销毁，`n` 是录音开始满 `n` 天删。界面给四个：一直保留、30 天、7 天、写好文字稿就删（0）。
 - **默认：一直保留，照 0.8。** 旧版三档：`standard` 留到本人永久删除，`high` 本人要的整场转写成功后删，`maximum` 有了任何文字稿就删；默认 `standard`（`crates/vt-ffi/src/lib.rs` 的 `load_privacy_default`，`vt-store` 建档默认）。`high` 就是这里的 0 天；`maximum` 在现场草稿之后就删，新规则不许，并进 0 天。这个默认和「默认不长留」对不上，见 §7。
 - **规则。** `retain::goes(keep, written, started, now)` 是值的函数：没写好整场记录不删；`keep` 为空不删；否则满 `keep` 天删。开始时间在将来算零天。它在启动时（读出资料库后）和每次整场转写写完后，对当前这个人的资料库跑一遍（`retain::sweep`）。偏好对本机所有录音生效，不像旧版每场冻结一份。移走的录音不在资料库里，音频留着等撤销。
-- **搬来的录音（§5.12）。** 规则只问「整场记录写好没有」。搬来的草稿（`About.moved`）不会被送去写整场转写，所以照这条规则它的音频一直留到本人销毁，`keep` 选什么都一样；销毁之后它仍是草稿，只是再也写不成。0.8 里写过整场转写的，搬来就是写好的，从它的开始时间算天数，下一次清扫（下次启动，或下一次整场转写写完）照规则删。
+- **搬来的录音（§5.12）。** 规则只问「整场记录写好没有」。搬来的草稿（`About.moved`）在本人手动转写成功前保留音频，`keep` 选什么都一样；销毁之后它仍是草稿，只是再也写不成。0.8 里写过整场转写的，搬来就是写好的，从它的开始时间算天数，下一次清扫（下次启动，或下一次整场转写写完）照规则删。
 - **销毁。** `Command::DestroyAudio`：录音中拒绝，不在资料库里拒绝。`tape::destroy` 删掉每一分钟，文件夹空了也删；整场转写的日志若还欠服务一次删除就留下，启动时的扫尾凭它删远端那份。阅读页直接放「销毁音频」，第二下在原处确认（`Sure.svelte`，停止分享也用它）。
-- **有没有音频：一个事实。** `tape::kept` 看本机还有没有这条录音的分钟文件，`Row.audio` 把它交给界面：界面据此显示「音频」标签、销毁按钮和交城时的「音频」开关。没有音频的草稿不再补写，写的每次尝试也先看音频在不在；交城在读音频之前也再问一次（§5.11）。文字原样留着。
+- **有没有音频：一个事实。** `tape::kept` 看本机还有没有这条录音的分钟文件，`Row.audio` 把它交给界面：界面据此显示「音频」标签、销毁按钮和交城时的「音频」开关。手动转写前检查音频还在不在，没有则返回 `tape.none`；交城在读音频之前也再问一次（§5.11）。文字原样留着。
 - **顺带修正。** `Config::new` 给整场转写的 Soniox 地址少了 `/v1`，真实应用里整场记录写不出来，留多久的规则也就永远等不到「写好」。
 
 测试：`core/tests/retain.rs`（规则表、销毁留下欠账的日志、启动时清扫且没写好的留着、本人销毁后不再补写、写好后 0 天立即删）。
@@ -218,7 +219,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。屏幕上的现�
 - **越不过交接。** 新版在 appcast 的 `zu` 频道上，0.8.6（构建号 66）交接完才允许这个频道，所以自动更新到新版（构建号 67 起）的人都已交接。手动装了新版、跳过 0.8.6 的，新版说 `migrate.missing`，不猜。
 - **一条录音整条搬或不搬。** id 由旧 id 定（和本机造的 id 同形），先封音频，再写各次转写、说话人、笔记，最后写 `talk/recording`；书架上有这条记录就是搬过了，删了也不再搬。断在半路，下次从头来。没搬成的以代码列在 `State.unmoved`（P7 加固：`cap_unmoved` 封顶 `STATE_UNMOVED_MAX_ROWS = 32` 守住 I8，切身份或登出立即清空并丢弃陈旧 `Msg::Moved`），进度在 `Progress.move_old`。
 - **边界防护与可观测（P7-01 加固）。** 交接文件名与音频块路径经 `safe_recording_name` / `safe_chunk_path` 校验防止越目录读取；空 `audio.chunks` 与超过 `MIGRATE_MAX_AUDIO_MS`（12 小时）的 `t_ms` 直接拒收返回 `migrate.audio`，正常块间静音按 `MIGRATE_SILENCE_CHUNK_SAMPLES = 160_000`（10 秒）分批 `O(1)` 封盘防 OOM；`moved.json` 经 `.tmp` + `sync_all` + `rename` 原子落盘；`SyncKind::Migrated { by }` 核对当前活跃身份后再 `reconcile` 与失效视图；每次迁移结束发零隐私结构化事件 `migrate.done(moved, already, skipped, code, ms)`。
-- **不替本人送出声音。** 搬来的草稿 `About.moved`，不算欠着整场转写：0.8 里整场转写要本人点了才写。也因此，照 §5.8 的规则，它的音频一直留到本人销毁。
+- **不替本人送出声音。** 搬来的草稿（`About.moved`）沿用 0.8 的规则，整场转写要本人点了才写。音频保留见 §5.8。
 - **只搬给登录的人。** 没登录时不搬 0.8 资料库（避免把 `moved.json` 锁死在临时本机身份上）；第一次以登录身份搬时记下 DID（`moved.json`），换了身份登录不再搬。
 - 现场草稿是第 0 次转写（订正在 `via` 里记为 `hand`），0.8 的整场转写是第 1 次并成为录音的文字；标记的笔记接在录音笔记后面。回收站里的录音、笔记本本身、不属于录音的笔记、术语表、分享、城的记录都不搬。
 
@@ -238,8 +239,8 @@ P1 已将 `PLAN.md` §4 与 `docs/build/phases/P1.md` §3 落地：现场路径�
 ### 5.14 显式与可观测
 
 - **日志**：写到 `<数据目录>/logs/zutalk.jsonl`（服务器为 `<ZUTALK_DATA>/logs/zutalk-server.jsonl`），每行平铺 JSON（`t_ms`、`seq`、`level`、`component`、`event` 加事件字段），按 8 MB 轮换、留 5 个；发事件的人走 4096 行有界队列，从不等磁盘。
-- **防泄漏与规矩守护**：字段类型由 `Plain`（数、布尔、`&'static str`、`Id`）在编译期把关，运行期 `is_plain` 二次把关，并由隐私测试检查真实落盘字节（含笔记、搜索词、精修、身份、主持、知识库、AI 标题/话题与 175 条 0.8 迁移）与自检包。全部 **84 个**事件定义在 `docs/EVENTS.md`，由 5 个显式规则脚本（`events.sh`、`numbers.sh`、`bounded.sh`、`spawn.sh`、`dropped.sh`）加上 `layers.sh`、`hub.sh`、`shell.sh`、`ui.sh`、`pending.sh`（终版锁死封禁全部 `ignore = "P[0-9]"`）共 10 个规则脚本在门禁里零欠账守着。
-- **出了事先看什么**：字幕停了看 `recording.start` 的 `captions`、`judge.verdict`、`part.gave_up` 与 `lane.open`；录音自己结束看 `recording.end` 与最后一条 `recording.phase`；界面卡了看 `shell.main_thread.stalled` 与 `ui.frame.gap`；命令没反应看 `command.refused`、`command.done` 与 `job.start`/`job.done`；索引重建看 `index.open` 与 `index.sync`；查询变慢看 `query.slow` 与 `query.done`；精修失败看 `refine.state` 与 `write.skipped`；0.8 迁移异常看 `migrate.done` 与 `State.unmoved`。停滞发生时按 `snap` 号拉出整组 `stall.snapshot`；要交回现场时发 `Command::Diagnose` 生成自检包。
+- **防泄漏与规矩守护**：字段类型由 `Plain`（数、布尔、`&'static str`、`Id`）在编译期把关，运行期 `is_plain` 二次把关，并由隐私测试检查真实落盘字节（含笔记、搜索词、精修、身份、主持、知识库、AI 标题/话题与 175 条 0.8 迁移）与自检包。全部事件定义在 `docs/EVENTS.md`，由 5 个显式规则脚本（`events.sh`、`numbers.sh`、`bounded.sh`、`spawn.sh`、`dropped.sh`）加上 `layers.sh`、`hub.sh`、`shell.sh`、`ui.sh`、`pending.sh`（终版锁死封禁全部 `ignore = "P[0-9]"`）共 10 个规则脚本在门禁里零欠账守着。
+- **出了事先看什么**：字幕停了看 `recording.start` 的 `captions`、`judge.verdict`、`part.gave_up` 与 `lane.open`；录音自己结束看 `recording.end` 与最后一条 `recording.phase`；界面卡了看 `shell.main_thread.stalled` 与 `ui.frame.gap`；命令没反应看 `command.refused`、`command.done` 与 `job.start`/`job.done`；索引重建看 `index.open` 与 `index.sync`；查询变慢看 `query.slow` 与 `query.done`；精修失败看 `job.done`（`refine.prepare`、`write`）与 `refine.state`；0.8 迁移异常看 `migrate.done` 与 `State.unmoved`。停滞发生时按 `snap` 号拉出整组 `stall.snapshot`；要交回现场时发 `Command::Diagnose` 生成自检包。
 
 ### 5.15 不登录也能录
 
@@ -247,7 +248,7 @@ P1 已将 `PLAN.md` §4 与 `docs/build/phases/P1.md` §3 落地：现场路径�
 
 - **本机身份与 `Who`**：首次启动时核心在唯一秘密文件/钥匙库生成 `identity.local`（32 字节 Ed25519 种子，不联网不登记），其 `did:key`（`zu::did::local`）作本机记录作者，书架放在 `records/did-key-…/`。签名身份由状态机 `Who`（`Nobody(code)` / `Local` / `Person`）表达，DID 永不进 `State` 或日志（日志只发 `identity.who` 的代码）。`zu::did::is_did` 不变，任何 Zu 主机按构造拒绝本机身份记录。
 - **要登录的命令是一张表**：`Command::needs_person`（P1 为 `Share`、`Unshare`、`File`）在 hub 分派前拦下并回 `sign_in.first`，什么都不写；录音、导入、改标题、搜索、导出、词表、销毁音频、开字幕窗均不需登录，且没登录不向我们的服务器发任何请求。
-- **没有钥匙是一种录法，不是故障**：各服务钥匙来源收口在 `id/keys.rs::From`（`Nowhere` / `Own` / `Granted`）；开录前由 `lane::captions` 决定是否开流，无钥匙时不开 lane、状态为 `AudioOnly { why: "captions.no_key" }`、全程安静只录音；散场后由 `write::owed` 判为 `Waits("keys.none")`，草稿静候（发 `write.skipped`），设置里填入自有钥匙后自动清点补写。
+- **没有钥匙是一种录法，不是故障**：各服务钥匙来源收口在 `id/keys.rs::From`（`Nowhere` / `Own` / `Granted`）；开录前由 `lane::captions` 决定是否开流，无钥匙时不开 lane、状态为 `AudioOnly { why: "captions.no_key" }`、全程安静只录音；手动转写时没有钥匙会返回 `keys.none`。启动、登录或补填钥匙都不会触发整场转写。启动或登录时会在本机恢复未封口的录音，有钥匙时还会清理远端遗留的上传和任务。
 - **P1 到 P4 之间的过渡**：登录后把本机书架领回本人 DID 留在 P4（`DECISIONS.md` 第 11 条）。在此之前，登录看到本人 DID 的书架、登出回到本机书架，两边互不挪动、什么都不丢；一场录音由开始时的身份签到底。
 
 ### 5.16 数据层、投影索引与视图查询（P2）
@@ -256,7 +257,8 @@ P2 将 `PLAN.md` §2（事实/视图/小状态/信号）与 `docs/build/phases/P
 
 - **事实扩展（`record/notes.rs`、`record/takes.rs`、`record/shelf.rs`、`ai/write.rs`）**：
   - `talk/note` 键格式为 `<id>.<at_ms:010>.<rand:08x>`，正文 `{ at, text, anchor? }`，支持边录边记（录音中不拦）、空文本作锚定标记（`DECISIONS.md` 第 2 条），并对旧单串笔记（键 `<id>`）向后兼容；新增 `Command::Note`（`Add` / `Edit` / `Remove`）。
-  - `takes::list` 与 `takes::read` 可读出 `lines.jsonl` 里的任意历史 `take`（例如 `take 0` 现场稿与 `take 1` 精修稿）；`RefineStatus`（`Draft` / `Refining` / `Refined` / `Failed`）经纯函数 `refine_step` 转换并发 `refine.state`，失败代码写入 `tape/<id>/write.json`（`Journal.failed`，含额度钥匙被异步转写拒绝时的 `keys.async_refused`）；新增 `Command::Refine { id }` 手动触发、重试与再精修。
+  - `takes::list` 与 `takes::read` 可读出 `lines.jsonl` 里的任意历史 `take`（例如 `take 0` 现场稿与 `take 1` 精修稿）；`RefineStatus`（`Draft` / `Refining` / `Refined` / `Failed`）经纯函数 `refine_step` 转换并发 `refine.state`，失败代码写入 `tape/<id>/write.json`（`Journal.failed`，含额度钥匙被异步转写拒绝时的 `keys.async_refused`）；本人通过 `Command::Refine { id }` 发起转写、重试或再精修。
+  - 使用个人钥匙时，若创建任务的回包丢失，按 `file_id` 和 `client_reference_id` 核对。只接续唯一匹配的任务。无法确认时显示「待确认」（`transcription.uncertain`），点「查询状态」会核对原任务并继续其余分段，不重复提交这一段。启动清理前先尝试取回已有结果，下载暂时失败时再读一次。任务确认失败或远端已清理且没有本地结果时（`transcription.failed`），提示可能再次收费，只有本人点「重试」才重新提交。
   - 现场草稿改用 `DraftWriter`（`Shelf::open_draft`，结构体 48 字节、不留逐行 `heads` 映射），写 10,000 行内存恒为 `O(1)`。
 - **可丢弃的本机 SQLite + FTS5 投影索引（`view/index.rs`）**：
   - 核心仅增一项依赖 `rusqlite = { version = "0.37", features = ["bundled"] }`（静态内嵌 SQLite + FTS5 `trigram`，无系统版本差异）。
@@ -265,6 +267,9 @@ P2 将 `PLAN.md` §2（事实/视图/小状态/信号）与 `docs/build/phases/P
   - 搜索支持标题、当前版正文、译文与笔记，全部经 `lang::profile::key` 归一化（NFKC、小写、泰文 SARA AM 统一）；≥ 3 字符走 FTS5 `trigram`，1–2 字符自动回退归一化子串扫描。
 - **分块正文与纯函数对比（`view/transcript.rs`）**：
   - `Transcript` 固定 `TRANSCRIPT_CHUNK_LINES = 64` 行一块（带 `total_lines` / `total_chunks`）；`Compare` 按时间区间重叠（`[t0, t1]`）对齐两版并跑有界字符级 LCS（`DIFF_LCS_MAX_BYTES = 1_024`），产出满足文本重建的 `DiffOp`。
+- **录后回看（`view/overview.rs`、`record/levels.rs`）**
+  - 先返回文字覆盖和已有的原文缺口。缺少音量数据时，后台通过 `Pass::Review` 读取音频，切换录音时取消未完成的读取。每场最多保留 48,000 个音量统计值，画面最多显示 180 格。最近使用的 8 场共用内存缓存，不额外保存音频或文字。命中前核对录音时长、分钟文件名、大小和修改时间。销毁音频时丢弃对应数据，切换书架时清空。
+  - 现场稿配置了字幕语言，连续有声却没有原文时，即使整场一行字都没有，也标出「有声无原文」。声音达到门限的时间累计满 20 秒才标记，停顿达到 1.5 秒则重新计时。标记只描述收音和文字覆盖，不能据此认定当时开过字幕、服务出错或有人讲话。空白的导入音频、主动关闭字幕的录音和旧版迁移记录不作此推断。回看不会启动转写。
 - **L3 查询引擎、小状态瘦身与外壳转发（`view/query.rs`、`app/core.rs`、`app/proto.rs`、`app/src/pump.rs`）**：
   - `State` 瘦身为 13 个定界字段，彻底移除 `library`、`open`、`hits`、`terms`、`city`、`writing`、`filing`、`moving` 与旧命令 `Open`/`Close`/`Search`。
   - 新增 `Outlet.progress`（`Progress { refine, filing, moving }`，≤ 3 槽）与 `Outlet.invalidated`（`Invalidations` 合并环，上限 `KEEP_INVALIDATIONS_EVENTS = 64`）。
@@ -322,7 +327,7 @@ P5 零新增外部依赖，把「离开设备」彻底收拢为无盘只留槽�
 
 - **带子第二代（`NNNNN.tape2`）。** 8 字节文件头（`ZTAP`、版本、档、编码器前瞻）；之后每条记录最多 10 块（1 秒），记录头写长度、块数、标记和随机盐，AES-256-GCM 封好，nonce 是起始块号与盐，AAD 带上文件头。一场录音的带子从头到尾一档；崩溃后续写的那一处打上「重新开始」标记，读的时候解码器在那里重置。旧录音仍是第一代 `.tape`，照读照续写；同一个文件夹两种都有是错误，不猜。
 - **宽路。** 播客、母带要 48 kHz：泵给每个声源再开一条 48 kHz 的路，现场的 16 kHz 由 48 kHz 降下来（每块 4800 样本正好 1600），两条路逐块对齐；代价是现场字幕晚 50 ms（`tests/audio.rs` 量着）。
-- **谁读带子。** 整场转写、补写、导出、交城都只经 `tape::Pass`；宽档读给转写时先降回 16 kHz 并补偿降采样的延迟，所以记录的时间和母带对得上。
+- **谁读带子。** 整场转写、导出、交城都只经 `tape::Pass`；宽档读给转写时先降回 16 kHz 并补偿降采样的延迟，所以记录的时间和母带对得上。
 
 测试：`core/tests/codec.rs`（三档、母带无损、Opus 起点与响度、体积）、`core/tests/tape2.rs`（往返、补洞、跨分钟、崩溃截尾与续写、续用原档、篡改、第一代续写、两种并存报错、销毁、旧设置是会议）、`core/tests/audio_export.rs`（外部解复用器打开、母带逐样本相等、Opus 起点）、`core/tests/city.rs`（母带、播客分段各自完整）、`ui/tests/exports.test.ts`、`ui/tests/library_settings.test.tsx`。
 
@@ -373,13 +378,13 @@ Zu 内核另计：1,550 / 1,550（为造 `did:zu` 从 1,500 调高，负责人�
 ## 7. 留给负责人定的
 
 1. **`clock::wall_clock_policy` 已照临时决定实现，数字等负责人确认。** 照 `docs/build/DECISIONS.md` 第 3 条：落后 ≤ 300 ms 不动（`JITTER_MS`），到 60 s 补上落后的静音，更长（`ASLEEP_MS`，多半是合盖睡眠）结束录音。一个后果：同时录麦克风和电脑声音、电脑不出声时，混音要等电脑那一路的时钟补静音，最多晚约 0.45 秒才交出（测试 `with_the_app_policy_a_quiet_source_holds_the_mix_back_under_half_a_second`，按 20 ms 一步量到 300 ms）。改数字只改 `clock.rs` 里两个常量。
-2. **只用协调员额度的人写不出整场记录。** Soniox 临时钥匙只能用于实时（`transcribe_websocket`），异步转写会被拒，所以他们的记录停在现场草稿上。现在草稿逐行落盘，至少不会因崩溃丢失；没有钥匙的草稿现在是静候（`Waits("keys.none")`、`write.skipped`），不报错，填上自己的钥匙后再清点补写。从旧版邀请搬来的额度也一样只用于实时字幕。照 §5.8 的规则，这些草稿的音频也一直留到本人销毁。
+2. **旧版协调员额度。** Soniox 临时钥匙只能用于实时字幕（`transcribe_websocket`）。手动精修若被拒（`keys.async_refused`），现场稿和音频仍保留。填入个人钥匙后需本人再次发起精修。
 3. **轮换钥匙怎么交到本人手里。** 状态只说「还没存」，命令只说「存好了」。原则 6 不许钥匙到界面，所以给本人看或复制这把钥匙的办法由负责人定。
 4. **音频默认留多久。** 照 0.8 默认一直保留，和「音频默认不长留」对不上。要改只改一个值：`Setup.keep` 的默认（比如 0 天，写好文字稿就删）。另：偏好对本机所有录音生效，不再每场冻结；移走的录音音频留着等撤销，不受规则管。
 5. **销毁挡不住备份。** 录音的密钥由本机一个秘密派生（`keys::derive("tape", id)`），删不掉单独一把；备份里留下的密文，拿着这个秘密仍能解开。旧版销毁时连这条录音的密钥一起删。要做到这一点，需要每条录音一把随机密钥存进秘密库，会改到录音的加密和旧录音的迁移。
 6. **发布。** 旧服务的 `/v1/retire` 要部署，服务器要配 `INVITES_URL` 和 `INVITES_TOKEN`（等于旧服务的 `ZULANGUE_ADMIN_TOKEN`）。先打上 `migrate-0.8.patch`，编译、在真数据的副本上核对交接，发 0.8.6（构建号 66）；新版（构建号 67 起）再进旧版的 appcast，带 `<sparkle:channel>zu</sparkle:channel>`，0.8.6 那一项留着。做法见 `RELEASE.md` §3、§4。
 7. **更新的签名钥匙。** 钥匙对由负责人造，私钥只在负责人的钥匙圈（`RELEASE.md` §2）；在那之前 `plugins.updater.pubkey` 是空的，发不了版。签名里写版本号（`requireSignedVersion`）等换了会写版本号的 tauri-cli 再开。
-8. **搬来的草稿要不要补写整场转写。** 现在不自动写，也没有让本人要求补写的命令；它们的音频因此按 §5.8 一直留到本人销毁。要不要加、加在哪，由负责人定。
+8. **搬来的草稿要不要补写整场转写。** 已按 §5.12 保留手动转写，须有本机音频。
 9. **0.8 的旧数据留不留。** 新版只读旧目录，不改不删；音频因此在磁盘上有两份，直到本人删掉旧目录。要不要在搬完后提醒或代删，由负责人定。
 10. **交城是房间之外离开设备的一条路。** 原则 3 说离开设备的东西只有一种容器（房间）；交到城的档案馆的是本人的记录本身，给城公开，音频也走这条路（§5.11）。负责人定过要这样交；要不要把这一例外写进原则，由负责人定。
 

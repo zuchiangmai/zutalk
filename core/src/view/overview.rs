@@ -4,8 +4,10 @@ use super::index::Reader;
 use super::query::{ViewEngine, ViewKind};
 use crate::capture::tape::{self, BLOCK_MS};
 use crate::record::levels::{self, Level};
+use crate::record::shelf::About;
 use crate::rt::supervise::Tree;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use ts_rs::TS;
@@ -17,6 +19,8 @@ const MAX_BINS: u32 = 180;
 const REVIEW_MS: u32 = 20_000;
 /// A pause between phrases ends the run instead of accumulating separate noises.
 const PAUSE_MS: u32 = 1_500;
+/// At most eight times 48,000 level cells (under 4.4 MiB), never decoded samples.
+const RECENT_RECORDINGS: usize = 8;
 
 /// Zero-based transcript position and stable line identity in the selected take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -57,6 +61,7 @@ pub struct RecordingOverview {
 struct Job {
     id: String,
     duration: u32,
+    revision: u64,
     tree: Tree,
     result: Option<Option<Arc<Vec<Level>>>>,
 }
@@ -67,13 +72,17 @@ impl Drop for Job {
     }
 }
 
-/// One disposable decode per reader, shared across takes and cancelled on replacement.
+/// Recent completed envelopes, with at most one pending decode at the back.
 #[derive(Clone, Default)]
-pub(super) struct Envelope(Arc<Mutex<Option<Job>>>);
+pub(super) struct Envelope(Arc<Mutex<VecDeque<Job>>>);
 
 impl Envelope {
     pub(super) fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    pub(super) fn forget(&self, id: &str) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|job| job.id != id);
     }
 
     fn request(
@@ -84,21 +93,39 @@ impl Envelope {
         id: &str,
         duration: u32,
     ) -> Option<Option<Arc<Vec<Level>>>> {
-        let kept = tape::kept(&dir);
-        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(job) = slot.as_ref()
-            && job.id == id
-            && job.duration == duration
-            && kept
-        {
-            return job.result.clone();
-        }
-        *slot = None;
-        if !kept {
+        let revision = tape::revision(&dir).unwrap_or_else(|_| {
+            warn!("overview.failed", code = "audio.file.open");
+            None
+        });
+        let mut jobs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.retain(|job| {
+            if job.id == id {
+                job.duration == duration && Some(job.revision) == revision
+            } else {
+                matches!(job.result, Some(Some(_)))
+            }
+        });
+        let Some(revision) = revision else {
             return Some(None);
+        };
+        if let Some(index) = jobs.iter().position(|job| job.id == id)
+            && let Some(job) = jobs.remove(index)
+        {
+            let result = job.result.clone();
+            jobs.push_back(job);
+            return result;
+        }
+        if jobs.len() == RECENT_RECORDINGS {
+            jobs.pop_front();
         }
         let worker = tree.child("overview");
-        *slot = Some(Job { id: id.to_owned(), duration, tree: worker.clone(), result: None });
+        jobs.push_back(Job {
+            id: id.to_owned(),
+            duration,
+            revision,
+            tree: worker.clone(),
+            result: None,
+        });
         let target = self.clone();
         let id = id.to_owned();
         let runner = worker.clone();
@@ -108,11 +135,11 @@ impl Envelope {
             let result = runner
                 .blocking("overview.audio", move || levels::read(&dir, &read_id, duration, guard))
                 .await;
-            let mut slot = target.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut jobs = target.0.lock().unwrap_or_else(PoisonError::into_inner);
             if runner.is_cancelled() {
                 return;
             }
-            let Some(job) = slot.as_mut() else { return };
+            let Some(job) = jobs.back_mut().filter(|j| j.id == id) else { return };
             job.result = Some(match result {
                 Ok(Ok(data)) => Some(Arc::new(data)),
                 Ok(Err(code)) => {
@@ -124,7 +151,7 @@ impl Envelope {
                     None
                 }
             });
-            drop(slot);
+            drop(jobs);
             engine.invalidate(ViewKind::Recording, Some(id));
         });
         None
@@ -138,9 +165,10 @@ pub(super) fn project(
     envelope: &Envelope,
     reader: &Reader,
     dir: PathBuf,
-    request: (String, u32, u32),
+    request: (String, u32, &About),
 ) -> Result<RecordingOverview, &'static str> {
-    let (id, take, duration) = request;
+    let (id, take, about) = request;
+    let duration = about.length_ms;
     let step = levels::step(duration);
     let cells = duration.div_ceil(step);
     let stride = cells.div_ceil(MAX_BINS);
@@ -172,7 +200,11 @@ pub(super) fn project(
     let sample = envelope.request(engine, tree, dir, &id, duration);
     let pending = sample.is_none();
     if let Some(Some(levels)) = sample {
-        let has_text = bins.iter().any(|b| b.words);
+        let live_draft = take == 0
+            && !about.moved
+            && matches!(about.source.as_str(), "mic" | "system" | "both")
+            && !about.shown.is_empty();
+        let review_sound = last_text_ms.is_some() || live_draft;
         let mut depth = 0;
         let mut start = None;
         let mut active = 0u32;
@@ -184,7 +216,7 @@ pub(super) fn project(
             bin.seen |= level.blocks > 0;
             bin.rms = bin.rms.max(level.peak);
             pause = if level.active == 0 { pause + step } else { 0 };
-            if !has_text || depth > 0 || level.blocks == 0 || pause >= PAUSE_MS {
+            if !review_sound || depth > 0 || level.blocks == 0 || pause >= PAUSE_MS {
                 start = None;
                 active = 0;
                 continue;
