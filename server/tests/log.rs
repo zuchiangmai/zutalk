@@ -1,11 +1,9 @@
 //! What the server's log keeps of a request: the route's code, the status, how long. Nothing
 //! the request carried.
 
-mod common;
-
+use crate::common::*;
 use axum::body::Body;
 use axum::http::StatusCode;
-use common::*;
 use zu::Value;
 use zutalk_log::{Level, capture};
 use zutalk_server::now;

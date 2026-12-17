@@ -1,9 +1,6 @@
-mod common;
-mod hub;
-
-use common::{Plc, Viewer, old_library, serve, serve_with};
+use crate::common::{Plc, Viewer, old_library, serve, serve_with};
+use crate::hub::{self, App, ME, NOWHERE, STORE, config_on as config, store, wav};
 use futures_util::{SinkExt, StreamExt};
-use hub::{App, ME, NOWHERE, STORE, config_on as config, store, wav};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -3550,6 +3547,12 @@ async fn fatal_microphone_permission_denial_ends_recording_out_loud_and_keeps_no
         app.seen.of("notice.said").iter().any(|l| l.text("code") == Some("audio.mic.denied")),
         "expected audio.mic.denied notice"
     );
+    while !hub::shelf(dir.path()).list().expect("shelf list").is_empty() {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         hub::shelf(dir.path()).list().expect("shelf list").is_empty(),
         "empty denied recording must not remain on shelf"

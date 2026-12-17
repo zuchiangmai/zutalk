@@ -1,7 +1,5 @@
-mod hub;
-
+use crate::hub::{App, Asked, STORE, config, signed_in, soniox};
 use futures_util::{SinkExt, StreamExt};
-use hub::{App, Asked, STORE, config, signed_in, soniox};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;

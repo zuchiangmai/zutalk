@@ -1,10 +1,8 @@
 //! login.md § The Relay: one sealed message per room, in memory, for five minutes, open to
 //! every origin.
 
-mod common;
-
+use crate::common::*;
 use axum::http::{StatusCode, header};
-use common::*;
 use http_body_util::BodyExt;
 
 const ROOM: &str = "/.well-known/zu-relay/0123456789abcdef0123456789abcdef";

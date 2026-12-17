@@ -2,12 +2,10 @@
 //! line into this ledger. The old service retires the invite and says what was left, once; the
 //! seconds are worth what live captions cost here. The token is kept nowhere.
 
-mod common;
-
+use crate::common::*;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::{Json, Router, routing};
-use common::*;
 use serde_json::{Value as Said, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

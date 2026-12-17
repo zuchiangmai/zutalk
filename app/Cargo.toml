@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "app_it"
+path = "tests/it/main.rs"
 
 [dependencies]
 arboard = { version = "3.7.0", default-features = false }

@@ -5,7 +5,7 @@
 //! # By hand, on real hardware, before anyone relies on it
 //!
 //! Run one of the `manual_` tests and watch what it prints, second by second:
-//! `cargo test -p zutalk-core --test audio manual_both -- --ignored --nocapture`
+//! `cargo test -p zutalk-core --test core_it audio::manual_both -- --ignored --nocapture`
 //! (`ZUTALK_AUDIO_SECONDS=7200` for a long run, `ZUTALK_AUDIO_DEVICE=<id>` for a named
 //! microphone; `manual_devices` lists the ids). Play a 1 kHz tone while recording system
 //! audio: the printed pitch must stay at 1000 Hz, or the tap runs at the wrong speed.

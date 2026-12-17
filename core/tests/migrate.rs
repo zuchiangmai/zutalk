@@ -2,11 +2,11 @@
 //! itself (its recorder, its import path and its key store; see docs/migrate.md); its text is
 //! made up. Nothing of anyone's is in it.
 
-mod common;
-
+use crate::common;
+use crate::hub::STORE;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use zu::{Pack, SecretKey};
 use zutalk_core::capture::tape::{self, Pass};
 use zutalk_core::id::keys;
@@ -21,13 +21,10 @@ const IMPORTED: &str = "7e2d9a40-1b6c-4f3e-8e7d-5a9c1b2d3e02"; // f32, 48 kHz, s
 const TEXT: &str = "c4a5b6d7-0e1f-4a2b-9c3d-4e5f6a7b8c03"; // its audio destroyed in 0.8
 const NOW: i64 = 1_800_000_000_000;
 
-/// The key store is the process's: every test here shares one, with the tape's secret set.
+/// The key store is the process's: each test locks `STORE` and installs a fresh mock store.
 fn store() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        keyring_core::set_default_store(keyring_core::mock::Store::new().expect("a store"));
-        keys::set("tape", Some(&[7; 32])).expect("the secret is kept");
-    });
+    keyring_core::set_default_store(keyring_core::mock::Store::new().expect("a store"));
+    keys::set("tape", Some(&[7; 32])).expect("the secret is kept");
 }
 
 /// The 0.8 folder, copied where a test may change it, and an empty folder for this app.
@@ -82,6 +79,7 @@ fn edit(path: &Path, change: impl FnOnce(String) -> String) {
 
 #[test]
 fn the_old_library_comes_over_whole_signed_by_the_person() {
+    let _store = STORE.blocking_lock();
     let (old, data) = fixture();
     let (moved, told) = run(old.path(), data.path(), ME);
     assert_eq!(moved, Ok(vec![]));
@@ -151,6 +149,7 @@ fn the_old_library_comes_over_whole_signed_by_the_person() {
 
 #[test]
 fn a_recording_moves_once_however_often_this_runs_even_once_it_is_removed() {
+    let _store = STORE.blocking_lock();
     let (old, data) = fixture();
     assert_eq!(run(old.path(), data.path(), ME).0, Ok(vec![]));
     let (shelf, id) = (shelf(data.path(), ME), here(old.path(), LIVE));
@@ -166,6 +165,7 @@ fn a_recording_moves_once_however_often_this_runs_even_once_it_is_removed() {
 
 #[test]
 fn a_move_cut_short_is_done_again_from_the_start() {
+    let _store = STORE.blocking_lock();
     let (old, data) = fixture();
     let (shelf, id) = (shelf(data.path(), ME), here(old.path(), LIVE));
     // What a crash left: half a tape, and a line, but not the record that makes it a recording.
@@ -183,6 +183,7 @@ fn a_move_cut_short_is_done_again_from_the_start() {
 
 #[test]
 fn what_cannot_move_is_said_with_a_code_and_the_rest_moves() {
+    let _store = STORE.blocking_lock();
     let cases: [Case; 6] = [
         (
             "a chunk is gone",
@@ -266,6 +267,7 @@ fn what_cannot_move_is_said_with_a_code_and_the_rest_moves() {
 
 #[test]
 fn a_library_not_handed_over_is_said_and_it_goes_to_one_person() {
+    let _store = STORE.blocking_lock();
     let (old, data) = fixture();
     fs::remove_dir_all(old.path().join("handover")).unwrap();
     assert_eq!(run(old.path(), data.path(), ME).0, Ok(vec![]), "no 0.8 library: nothing to say");
@@ -335,6 +337,7 @@ fn safe_paths_and_unmoved_cap_rules() {
 
 #[test]
 fn corrupt_audio_edge_cases_are_rejected_without_oom() {
+    let _store = STORE.blocking_lock();
     type AudioCase = (&'static str, fn(&Path));
     let cases: [AudioCase; 3] = [
         ("empty chunks list", |old| {
@@ -376,6 +379,7 @@ fn corrupt_audio_edge_cases_are_rejected_without_oom() {
 
 #[test]
 fn run_report_counts_moved_already_and_skipped_accurately() {
+    let _store = STORE.blocking_lock();
     let (old, data) = fixture();
     fs::remove_file(old.path().join(format!("audio/{LIVE}/chunk.00001.enc"))).unwrap();
 
@@ -452,6 +456,7 @@ fn old_path(old: &Path, session: &str, chunk: &str) -> String {
 fn audio_left_under_the_folders_former_name_is_found_and_handed_over_again() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _store = STORE.blocking_lock();
     let (old, data) = fixture();
     let gone = "0f0f0f0f-0000-4000-8000-000000000009";
     let former =
@@ -508,6 +513,7 @@ fn audio_left_under_the_folders_former_name_is_found_and_handed_over_again() {
 #[test]
 fn the_library_follows_its_device_identity_to_the_person_who_took_it_over() {
     const LOCAL: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _store = STORE.blocking_lock();
     let (old, data) = fixture();
     assert_eq!(run(old.path(), data.path(), LOCAL).0, Ok(vec![]));
     assert_eq!(shelf(data.path(), LOCAL).list().unwrap().len(), 3);

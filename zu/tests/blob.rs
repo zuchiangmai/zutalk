@@ -1,8 +1,6 @@
 //! blob.md, retrieval.md: blob references, the upload, and content fetched by its CID.
 
-mod common;
-
-use common::{cid, fields, hex, map, text};
+use crate::common::{cid, fields, hex, map, text};
 use proptest::prelude::*;
 use zu::blob::{block, check, rasl, refs, upload};
 use zu::{Blob, Cid, Codec, Error, Value};

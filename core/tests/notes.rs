@@ -1,6 +1,4 @@
-mod hub;
-
-use hub::{App, ME, STORE, local_shelf, nobody};
+use crate::hub::{App, ME, STORE, local_shelf, nobody};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;

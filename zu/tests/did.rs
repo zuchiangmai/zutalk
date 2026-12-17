@@ -1,10 +1,9 @@
 //! did.md, did-zu.md: DID syntax, handles, documents, and the `did:zu` operation log.
 
-mod common;
-mod oplog;
-
-use common::{AT, DID, secret};
-use oplog::{Rotation, cid, did, log, operation, rotation, sign, stamp, tombstone, value, with};
+use crate::common::{self, AT, DID, secret};
+use crate::oplog::{
+    self, Rotation, cid, did, log, operation, rotation, sign, stamp, tombstone, value, with,
+};
 use proptest::prelude::*;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;

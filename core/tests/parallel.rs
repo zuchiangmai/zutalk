@@ -2,9 +2,7 @@
 //! decoupled background import vs live capture isolation, single-writer `desk` commits,
 //! elastic `refine_bg` scaling, progressive Soniox polling, per-id cancellation, and water guards.
 
-mod hub;
-
-use hub::{App, ME, NOWHERE, STORE, config, config_on, shelf, signed_in, store, wav};
+use crate::hub::{App, ME, NOWHERE, STORE, config, config_on, shelf, signed_in, store, wav};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;

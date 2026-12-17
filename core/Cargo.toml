@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "core_it"
+path = "tests/it/main.rs"
 
 [dependencies]
 aes-gcm = "0.11.1"

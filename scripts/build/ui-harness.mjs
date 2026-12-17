@@ -11,6 +11,9 @@ const GARDEN_EXEMPT_REL = "scripts/build/garden-exempt.json";
 const UI_EXTS = [".ts", ".tsx"];
 
 let cachedParseAst;
+const parsedAstCache = new Map();
+const repoTextCache = new Map();
+const dirFilesCache = new Map();
 
 async function loadParseAst() {
   if (cachedParseAst) return cachedParseAst;
@@ -21,21 +24,58 @@ async function loadParseAst() {
   return cachedParseAst;
 }
 
+function readRepoText(root, rel) {
+  const full = join(root, rel);
+  let text = repoTextCache.get(full);
+  if (text === undefined) {
+    text = readFileSync(full, "utf8");
+    repoTextCache.set(full, text);
+  }
+  return text;
+}
+
+async function parseCachedTsModule(text, relFile) {
+  const parseAst = await loadParseAst();
+  const lang = relFile.endsWith(".tsx") ? "tsx" : "ts";
+  const key = `${lang}\0${text}`;
+  let entry = parsedAstCache.get(key);
+  if (!entry) {
+    entry = { ast: parseAst(text, { lang }), starts: undefined };
+    parsedAstCache.set(key, entry);
+  }
+  return entry;
+}
+
+function lineStartsFor(entry, text) {
+  if (!entry.starts) entry.starts = buildLineStarts(text);
+  return entry.starts;
+}
+
 function toPosix(p) {
   return p.replace(/\\/g, "/");
 }
 
-function collectFiles(root, relDir, exts, out = []) {
+function walkFiles(root, relDir, exts, out) {
   const full = join(root, relDir);
   if (!statSync(full, { throwIfNoEntry: false })?.isDirectory()) return out;
   for (const name of readdirSync(full).sort()) {
     if (name === "node_modules" || name === "dist" || name === "target") continue;
     const rel = `${relDir}/${name}`;
     const st = statSync(join(root, rel));
-    if (st.isDirectory()) collectFiles(root, rel, exts, out);
+    if (st.isDirectory()) walkFiles(root, rel, exts, out);
     else if (exts.some((ext) => name.endsWith(ext)) && !name.endsWith(".d.ts")) out.push(rel);
   }
   return out;
+}
+
+function collectFiles(root, relDir, exts) {
+  const key = `${root}\0${relDir}\0${exts.join("\0")}`;
+  let files = dirFilesCache.get(key);
+  if (!files) {
+    files = walkFiles(root, relDir, exts, []);
+    dirFilesCache.set(key, files);
+  }
+  return [...files];
 }
 
 function buildLineStarts(text) {
@@ -105,10 +145,9 @@ function isAllowedTauriBus(relFile) {
 
 /** Check a single UI TypeScript/TSX module via Vite OXC `parseAst` and return educator diagnostics. */
 export async function checkUiSource(text, relFile) {
-  const parseAst = await loadParseAst();
-  const lang = relFile.endsWith(".tsx") ? "tsx" : "ts";
-  const ast = parseAst(text, { lang });
-  const starts = buildLineStarts(text);
+  const parsed = await parseCachedTsModule(text, relFile);
+  const { ast } = parsed;
+  const starts = lineStartsFor(parsed, text);
   const problems = [];
   const inBus = isAllowedTauriBus(relFile);
 
@@ -214,7 +253,7 @@ export async function checkUiSource(text, relFile) {
 async function runUiGate(root) {
   const problems = [];
   for (const rel of collectFiles(root, "ui/src", UI_EXTS)) {
-    const text = readFileSync(join(root, rel), "utf8");
+    const text = readRepoText(root, rel);
     problems.push(...(await checkUiSource(text, rel)));
   }
 
@@ -226,7 +265,7 @@ async function runUiGate(root) {
 
   const pkgPath = join(root, "ui/package.json");
   if (statSync(pkgPath, { throwIfNoEntry: false })?.isFile()) {
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const pkg = JSON.parse(readRepoText(root, "ui/package.json"));
     for (const bag of [pkg.dependencies ?? {}, pkg.devDependencies ?? {}]) {
       for (const banned of ["svelte", "svelte-check", "@sveltejs/vite-plugin-svelte"]) {
         if (banned in bag) {
@@ -237,7 +276,7 @@ async function runUiGate(root) {
   }
 
   for (const rel of collectFiles(root, "ui/src", [".css"])) {
-    const lines = readFileSync(join(root, rel), "utf8").split("\n");
+    const lines = readRepoText(root, rel).split("\n");
     for (let i = 0; i < lines.length; i++) {
       if (/@import\s+(?:url\s*\(\s*)?["']?https?:\/\//.test(lines[i])) {
         problems.push(
@@ -358,10 +397,9 @@ function extractTsCommentsWithAst(text, ast) {
 
 /** Count disallowed implementation comments in a TypeScript/TSX module using OXC `parseAst`. */
 export async function countDisallowedTsComments(text, relFile) {
-  const parseAst = await loadParseAst();
-  const lang = relFile.endsWith(".tsx") ? "tsx" : "ts";
-  const ast = parseAst(text, { lang });
-  const starts = buildLineStarts(text);
+  const parsed = await parseCachedTsModule(text, relFile);
+  const { ast } = parsed;
+  const starts = lineStartsFor(parsed, text);
   const exportStarts = [...collectExportedDocTargetStarts(ast)].sort((a, b) => a - b);
   const violations = [];
 
@@ -503,13 +541,13 @@ async function scanAllComments(root) {
   const rustDirs = ["core/src", "core/tests", "app/src", "app/tests", "server/src", "server/tests", "log/src", "zu/src", "zu/tests"];
   for (const dir of rustDirs) {
     for (const rel of collectFiles(root, dir, [".rs"])) {
-      const hits = countDisallowedRustComments(readFileSync(join(root, rel), "utf8"));
+      const hits = countDisallowedRustComments(readRepoText(root, rel));
       if (hits.length > 0) counts.set(rel, hits);
     }
   }
   for (const dir of ["ui/src", "ui/tests", "ui/dev"]) {
     for (const rel of collectFiles(root, dir, UI_EXTS)) {
-      const hits = await countDisallowedTsComments(readFileSync(join(root, rel), "utf8"), rel);
+      const hits = await countDisallowedTsComments(readRepoText(root, rel), rel);
       if (hits.length > 0) counts.set(rel, hits);
     }
   }
@@ -617,8 +655,7 @@ function boundPatternNames(pat, out) {
 }
 
 async function analyzeUiModule(text, relFile) {
-  const parseAst = await loadParseAst();
-  const ast = parseAst(text, { lang: relFile.endsWith(".tsx") ? "tsx" : "ts" });
+  const { ast } = await parseCachedTsModule(text, relFile);
   const declaredExports = [];
   const edges = new Map();
   const recordEdge = (spec, all, names = []) => {
@@ -692,7 +729,7 @@ async function runGardenGate(root, writeBaseline) {
   const analyzed = new Map();
   for (const file of allKnown) {
     if (!statSync(join(root, file), { throwIfNoEntry: false })?.isFile()) continue;
-    analyzed.set(file, await analyzeUiModule(readFileSync(join(root, file), "utf8"), file));
+    analyzed.set(file, await analyzeUiModule(readRepoText(root, file), file));
   }
 
   const adj = new Map();
@@ -772,7 +809,7 @@ async function runGardenGate(root, writeBaseline) {
 
   for (const dir of ["core/src", "app/src", "server/src", "log/src", "zu/src"]) {
     for (const rel of collectFiles(root, dir, [".rs"])) {
-      const lines = readFileSync(join(root, rel), "utf8").split("\n");
+      const lines = readRepoText(root, rel).split("\n");
       for (let i = 0; i < lines.length; i++) {
         if (/^\s*#!\[allow\([^)]*(?:dead_code|unused_imports)|^\s*#\[allow\([^)]*(?:dead_code|unused_imports)/.test(lines[i])) {
           problems.push(
@@ -809,7 +846,13 @@ async function runGardenGate(root, writeBaseline) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const args = new Set(process.argv.slice(2));
   let problems = [];
-  if (args.has("--baseline-comments")) {
+  if (args.has("--check-all")) {
+    problems = [
+      ...(await runUiGate(REPO_ROOT)),
+      ...(await runCommentsGate(REPO_ROOT, false)),
+      ...(await runGardenGate(REPO_ROOT, false)),
+    ];
+  } else if (args.has("--baseline-comments")) {
     problems = await runCommentsGate(REPO_ROOT, true);
   } else if (args.has("--check-comments")) {
     problems = await runCommentsGate(REPO_ROOT, false);
@@ -820,7 +863,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   } else if (args.has("--check-ui")) {
     problems = await runUiGate(REPO_ROOT);
   } else {
-    console.error("Usage: node scripts/build/ui-harness.mjs [--check-ui | --check-comments | --baseline-comments | --check-garden | --baseline-garden]");
+    console.error(
+      "Usage: node scripts/build/ui-harness.mjs [--check-all | --check-ui | --check-comments | --baseline-comments | --check-garden | --baseline-garden]",
+    );
     process.exit(2);
   }
   if (problems.length > 0) {

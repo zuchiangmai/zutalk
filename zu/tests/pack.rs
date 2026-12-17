@@ -1,8 +1,6 @@
 //! pack: the append-only file of records, one per line as JSON text, and what a crash leaves.
 
-mod common;
-
-use common::{AT, cid, header, map, record, seal, secret, text};
+use crate::common::{self, AT, cid, header, map, record, seal, secret, text};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -239,7 +237,7 @@ fn a_failed_write_stops_the_pack() {
         let run = std::process::Command::new("sh")
             .args(["-c", limited])
             .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "a_failed_write_stops_the_pack", "--nocapture"])
+            .args(["--exact", "pack::a_failed_write_stops_the_pack", "--nocapture"])
             .env(INNER, &path)
             .output()
             .unwrap();

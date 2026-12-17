@@ -1,12 +1,10 @@
 //! P6-01 tests: `talk/topic` knowledge model, pinned `always` topic, legacy `talk/term` lossless
 //! migration, bounded UTF-8 file extraction, and sign-in-free commands/queries with safe events.
 
-mod hub;
-
-use futures_util::{SinkExt, StreamExt};
-use hub::{
+use crate::hub::{
     App, Asked, NOWHERE, STORE, config, config_on, nobody, shelf, signed_in, soniox, store, tape,
 };
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -306,10 +304,18 @@ async fn topic_commands_and_queries_work_without_sign_in_and_emit_safe_events() 
 
     // 6. RemoveTopic deletes custom topic cleanly.
     app.send(Command::RemoveTopic { id: created_id.clone() });
+    let remove_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(reply) = app.query(Query::Topic { id: created_id.clone() }).await
-            && let QueryValue::Topic(None) = reply.value
-        {
+        let gone = matches!(
+            app.query(Query::Topic { id: created_id.clone() }).await,
+            Ok(reply) if matches!(reply.value, QueryValue::Topic(None))
+        );
+        let logged = app
+            .seen
+            .of("topic.saved")
+            .iter()
+            .any(|l| l.text("op") == Some("remove") && l.text("code") == Some("ok"));
+        if (gone && logged) || tokio::time::Instant::now() >= remove_deadline {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

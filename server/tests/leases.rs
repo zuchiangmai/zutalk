@@ -1,10 +1,8 @@
 //! Leases: a short-lived key costs what it could spend, drawn on what a resident has left.
 //! Nobody can draw more than was granted, and no key is kept anywhere.
 
-mod common;
-
+use crate::common::*;
 use axum::http::StatusCode;
-use common::*;
 use std::sync::atomic::Ordering;
 use zutalk_server::now;
 

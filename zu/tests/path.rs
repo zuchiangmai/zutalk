@@ -1,8 +1,6 @@
 //! path.md: paths, their `zu://` URIs, and the syntax of DIDs, types and keys.
 
-mod common;
-
-use common::DID;
+use crate::common::DID;
 use zu::{Error, Path};
 
 #[test]

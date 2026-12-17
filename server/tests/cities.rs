@@ -2,10 +2,9 @@
 //! governance chain, verifies every record, and works out from it whether the grant's signer
 //! was a coordinator in office at the grant's `at`. The old list still counts beside it.
 
-mod common;
-
+use crate::common;
+use crate::common::*;
 use axum::http::StatusCode;
-use common::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zu::city::ROLE_TYPE;

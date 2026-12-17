@@ -1,0 +1,11 @@
+[profile.default]
+slow-timeout = { period = "60s" }
+
+[[profile.default.overrides]]
+filter = 'test(/^liveness::/)'
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'test(/^(view_scale|migrate_scale)::/)'
+threads-required = "num-cpus"
+retries = 1

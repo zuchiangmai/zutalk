@@ -1,17 +1,17 @@
 //! Liveness, isolation, recovery, and log-privacy tests over the full-core simulation bench
 //! (`docs/build/phases/P1.md` §2, §3.10, §3.13.13–§3.13.14, `P1-08-bench.md`).
 
-mod bench;
-mod common;
-mod hub;
-
-use bench::mic::encode_block_index;
-use bench::service::{Delays, FINAL_DELAY_MS, Fault, GUESS_DELAY_MS, SILENCE_PROGRESS_MS, Service};
-use bench::speech::{BLOCK_MS, SPEAKERS, Speech, SpeechSpec};
-use bench::{
-    Bench, BenchOptions, MAX_FRAME_BYTES, STORE, TapeMode, check_bundle_dir, check_log_lines,
+use crate::bench::mic::encode_block_index;
+use crate::bench::service::{
+    Delays, FINAL_DELAY_MS, Fault, GUESS_DELAY_MS, SILENCE_PROGRESS_MS, Service,
+};
+use crate::bench::speech::{BLOCK_MS, SPEAKERS, Speech, SpeechSpec};
+use crate::bench::{
+    self, Bench, BenchOptions, MAX_FRAME_BYTES, STORE, TapeMode, check_bundle_dir, check_log_lines,
     summarize_latencies,
 };
+use crate::common;
+use crate::hub;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeMap;
 use std::fs;
@@ -1569,7 +1569,7 @@ fn draft_gap_table_covers_streaks_and_recovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lines_the_draft_could_not_take_become_one_gap_line() {
-    use bench::GatedDraft;
+    use crate::bench::GatedDraft;
     use tokio::io::duplex;
     use tokio_tungstenite::{accept_async, client_async};
     use zutalk_core::app::hub::{Config, DRAFT_QUEUE_LINES};

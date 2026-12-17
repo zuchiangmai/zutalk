@@ -2,9 +2,7 @@
 //! two-step QR sign-in confirmation, identity creation with handle, rotation-key recovery,
 //! and daily quota exhaustion observability.
 
-mod hub;
-
-use hub::{App, NOWHERE, STORE, config_on, store};
+use crate::hub::{self, App, NOWHERE, STORE, config_on, store};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::fs;

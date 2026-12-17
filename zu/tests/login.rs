@@ -1,8 +1,6 @@
 //! login.md: the messages of a login, on the same device and between devices.
 
-mod common;
-
-use common::{AT, DID, fields, hex, map, secret, text};
+use crate::common::{AT, DID, fields, hex, map, secret, text};
 use multibase::Base::Base64Url;
 use proptest::prelude::*;
 use zu::login::{Code, finder, key, page, receive, request, requested, scan};

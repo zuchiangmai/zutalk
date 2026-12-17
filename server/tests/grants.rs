@@ -1,10 +1,8 @@
 //! Grants: a coordinator's signed `talk/grant` record says a resident may spend so much until
 //! a time. Only a coordinator's counts; the record must be theirs and its body the one signed.
 
-mod common;
-
+use crate::common::*;
 use axum::http::StatusCode;
-use common::*;
 use zu::Value;
 use zutalk_server::now;
 

@@ -1,8 +1,6 @@
 //! auth.md: the authentication statement, its `Authorization` header, and its checks.
 
-mod common;
-
-use common::{AT, DID, fields, map, seal, secret, text};
+use crate::common::{self, AT, DID, fields, map, seal, secret, text};
 use multibase::Base;
 use zu::auth::{WINDOW, sign, verify};
 use zu::{Error, PublicKey, Value};

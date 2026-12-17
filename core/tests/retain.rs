@@ -1,6 +1,4 @@
-mod hub;
-
-use hub::{App, Asked, STORE, config, shelf, signed_in, soniox, tape, wav};
+use crate::hub::{self, App, Asked, STORE, config, shelf, signed_in, soniox, tape, wav};
 use std::fs;
 use std::path::Path;
 use zutalk_core::ai::write::Journal;

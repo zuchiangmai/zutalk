@@ -1,7 +1,7 @@
 //! Where secrets live, what the 0.8 app left behind, and an identity made on this device.
 
-mod common;
-
+use crate::common;
+use crate::hub::STORE;
 use std::fs;
 use std::path::Path;
 use wiremock::matchers::method;
@@ -9,8 +9,23 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use zutalk_core::id::keys::{self, Secret};
 use zutalk_core::rt::supervise::End;
 
-/// Where secrets live is the process's: one test at a time has it.
-static STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Runs macOS file-store tests in a child invocation under `cargo test` so `keys::open_store`
+/// does not switch the shared test binary away from `keyring_core::mock::Store`.
+fn isolated_macos_store(test_name: &str) -> bool {
+    if !cfg!(target_os = "macos")
+        || std::env::var_os("NEXTEST_EXECUTION_MODE").is_some()
+        || std::env::var_os("ZUTALK_KEYS_CHILD").is_some()
+    {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .env("ZUTALK_KEYS_CHILD", "1")
+        .args(["--exact", &format!("keys::{test_name}"), "--nocapture"])
+        .status()
+        .expect("isolated child runs");
+    assert!(status.success(), "keys::{test_name} failed in isolated child");
+    true
+}
 
 /// Secrets kept under `dir`, as the app keeps them on macOS; elsewhere a store in memory.
 fn store(dir: &Path) {
@@ -23,6 +38,9 @@ fn store(dir: &Path) {
 
 #[test]
 fn a_secret_is_kept_replaced_and_forgotten_by_its_name() {
+    if isolated_macos_store("a_secret_is_kept_replaced_and_forgotten_by_its_name") {
+        return;
+    }
     let _one = STORE.blocking_lock();
     let dir = tempfile::tempdir().expect("a folder");
     store(dir.path());
@@ -51,6 +69,9 @@ fn a_secret_is_kept_replaced_and_forgotten_by_its_name() {
 #[test]
 fn on_macos_secrets_live_in_one_file_only_this_account_can_read() {
     use std::os::unix::fs::PermissionsExt;
+    if isolated_macos_store("on_macos_secrets_live_in_one_file_only_this_account_can_read") {
+        return;
+    }
     let _one = STORE.blocking_lock();
     let dir = tempfile::tempdir().expect("a folder");
     store(dir.path());
@@ -75,6 +96,11 @@ fn on_macos_secrets_live_in_one_file_only_this_account_can_read() {
 
 #[test]
 fn the_old_apps_invite_is_read_from_its_one_file_left_as_it_is_and_carried_once() {
+    if isolated_macos_store(
+        "the_old_apps_invite_is_read_from_its_one_file_left_as_it_is_and_carried_once",
+    ) {
+        return;
+    }
     let _one = STORE.blocking_lock();
     let dir = tempfile::tempdir().expect("a folder");
     store(dir.path());
@@ -109,6 +135,9 @@ fn the_old_apps_invite_is_read_from_its_one_file_left_as_it_is_and_carried_once(
 /// kept only once the directory took it. Its rotation key is kept too, and reminded of.
 #[tokio::test]
 async fn an_identity_is_made_here_once_the_directory_takes_it() {
+    if isolated_macos_store("an_identity_is_made_here_once_the_directory_takes_it") {
+        return;
+    }
     let _one = STORE.lock().await;
     let dir = tempfile::tempdir().expect("a folder");
     store(dir.path());
@@ -174,6 +203,9 @@ fn who_signs_is_the_person_else_the_device_else_nobody() {
 
 #[test]
 fn the_devices_identity_is_made_once_and_is_the_same_ever_after() {
+    if isolated_macos_store("the_devices_identity_is_made_once_and_is_the_same_ever_after") {
+        return;
+    }
     let _one = STORE.blocking_lock();
     let dir = tempfile::tempdir().expect("a folder");
     store(dir.path());
@@ -208,6 +240,9 @@ fn a_key_comes_from_the_person_from_a_grant_or_from_nowhere() {
         assert_eq!(From::of(own, person), expected, "own={own} person={person}");
     }
 
+    if isolated_macos_store("a_key_comes_from_the_person_from_a_grant_or_from_nowhere") {
+        return;
+    }
     let _one = STORE.blocking_lock();
     let dir = tempfile::tempdir().expect("a folder");
     store(dir.path());
@@ -244,6 +279,11 @@ fn a_key_comes_from_the_person_from_a_grant_or_from_nowhere() {
 async fn chain_leases_own_keys_from_memory_without_touching_secrets_file_on_live_path() {
     use zutalk_core::id::keys::{Chain, Keys, Service};
 
+    if isolated_macos_store(
+        "chain_leases_own_keys_from_memory_without_touching_secrets_file_on_live_path",
+    ) {
+        return;
+    }
     let _one = STORE.lock().await;
     let dir = tempfile::tempdir().expect("a folder");
     store(dir.path());
@@ -321,6 +361,9 @@ async fn chain_resets_live_sent_ms_when_reopening_after_zu_svc_gone() {
     use zu::{SecretKey, Value};
     use zutalk_core::id::keys::{Chain, Keys, Me, Ours, Service};
 
+    if isolated_macos_store("chain_resets_live_sent_ms_when_reopening_after_zu_svc_gone") {
+        return;
+    }
     let _one = STORE.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     store(dir.path());

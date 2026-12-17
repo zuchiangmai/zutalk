@@ -210,10 +210,10 @@ DMG_SIG="$(<Sparkle 工具>/bin/sign_update --account Zulangue -p hop/ZuTalk_0.9
 
 以下项无法在无真麦克风、无真实云端 API 钥匙或无真机图形界面的 CI/沙盒中替代，发 v0.9.0 前须逐项实测勾选：
 
-- [ ] **三平台音频硬件 7 项清单**（逐条对照 `core/tests/audio.rs` 文件头手工清单）：在 macOS、Windows、Linux 实测热插拔麦克风、系统声权限拒绝对话框、合盖睡眠恢复（>60 s 结束并封盘不丢录音）、暂停/继续与采样率切换，并跑通 `cargo test -p zutalk-core --test audio -- --ignored`。
+- [ ] **三平台音频硬件 7 项清单**（逐条对照 `core/tests/audio.rs` 文件头手工清单）：在 macOS、Windows、Linux 实测热插拔麦克风、系统声权限拒绝对话框、合盖睡眠恢复（>60 s 结束并封盘不丢录音）、暂停/继续与采样率切换，并跑通 `cargo test -p zutalk-core --test core_it audio:: -- --ignored`。
 - [ ] **8 小时真机实录压测**：连续录音 8 小时（含屏幕常亮与切后台），核查内存无持续增长、实时字幕与录制尾延迟不漂移、日志轮换（8 MB × 5 份）正常、结束封盘与检索/回放/导出流畅，自检包 `Tally` 紧凑 JSON `≤ 8192 B`、`stats.full == 0`、`zutalk_log::refused() == 0`。
 - [ ] **多显示器字幕窗与 WebView 视觉走查**：在 macOS / Windows / Linux 核查 4 个字幕场合（自看 / 字幕条 / 舞台全屏 / 面对面）的置顶、穿透点击、透明合成、拖拽位置记忆、窄窗/深浅色排版，以及 3 窗口（主窗 / 字幕窗 / 浏览器 `viewer.html`）的字体与对比度。
-- [ ] **真实 Soniox / OpenRouter 钥匙读书会端到端实测**：配好真实钥匙跑通 `cargo test -p zutalk-core --test live -- --ignored` 与 `write -- --ignored`，再实际录制一场带主题包（词表 + 背景）的真实读书会，确认现场字幕、整场精修、自动 AI 标题/话题标签、仅用社区额度触发 `keys.async_refused` 降级提示与城邦交档流程正常。
+- [ ] **真实 Soniox / OpenRouter 钥匙读书会端到端实测**：配好真实钥匙跑通 `cargo test -p zutalk-core --test core_it live:: -- --ignored` 与 `--test core_it write:: -- --ignored`，再实际录制一场带主题包（词表 + 背景）的真实读书会，确认现场字幕、整场精修、自动 AI 标题/话题标签、仅用社区额度触发 `keys.async_refused` 降级提示与城邦交档流程正常。
 - [ ] **`0.8.5 → 0.8.6 → 0.9.0` 升级与自更新实测**：在一台装有 `0.8.5`（带真录音副本）的 Mac 上依次执行「检查更新 → 装 `0.8.6`（写 `handover/`）→ 再检查更新 → 装 `0.9.0`」，核对录音无损搬入、麦克风/录屏授权保留；再在真机实测 Tauri 从 `latest.json` 覆盖 `/Applications/ZuTalk.app` 并重启。
 
 ## 7. 已知后续增强（不阻塞 v0.9.0）

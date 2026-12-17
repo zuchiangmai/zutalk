@@ -51,8 +51,8 @@ pub const NOWHERE: &str = "https://127.0.0.1:9";
 /// Fake WebSocket URL passed to `Dial` (intercepted by the in-memory `Service`).
 const BENCH_WS: &str = "ws://bench.local/transcribe-websocket";
 
-/// Serializes tests that share the process-wide mock key store.
-pub static STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Re-exports the single process-wide mock key store mutex from `crate::hub`.
+pub use crate::hub::STORE;
 
 /// Which tape port to install on a `Bench` run.
 #[derive(Clone, Copy, Debug)]

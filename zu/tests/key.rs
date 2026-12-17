@@ -1,8 +1,6 @@
 //! cryptography.md: Ed25519, the strict verification rules, and the multikey encoding.
 
-mod common;
-
-use common::{hex, secret};
+use crate::common::{hex, secret};
 use curve25519_dalek::constants::EIGHT_TORSION;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::{Scalar, clamp_integer};

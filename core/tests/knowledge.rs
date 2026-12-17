@@ -9,10 +9,10 @@
 //!    `<data>/logs/*.jsonl`, `<data>/diagnose/**/*`, and `<data>/settings.json` verifying zero
 //!    leaks, required structured events, `stats.full == 0`, `refused == 0`, and `Tally <= 8192 B`.
 
-mod hub;
-
+use crate::hub::{
+    self, App, Asked, STORE, config, config_on, shelf, signed_in, soniox, store, tape,
+};
 use futures_util::{SinkExt, StreamExt};
-use hub::{App, Asked, STORE, config, config_on, shelf, signed_in, soniox, store, tape};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;

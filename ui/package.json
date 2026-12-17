@@ -7,7 +7,7 @@
     "dev": "vite",
     "check": "tsc -p tsconfig.json && vite build --emptyOutDir --logLevel warn",
     "build": "npm run check",
-    "test": "vitest run"
+    "test": "vitest run --no-isolate"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4",

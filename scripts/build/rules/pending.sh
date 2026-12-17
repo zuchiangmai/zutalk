@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
-found=$(grep -rnE 'ignore = "P[0-9]' core app server zu ui || true)
+found=$(grep -rnE --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=target 'ignore = "P[0-9]' core app server zu ui || true)
 if [ -n "$found" ]; then
   printf '%s\n' "$found"
   echo "  pending phase-deferred ignored tests (P0–P9) are not allowed"

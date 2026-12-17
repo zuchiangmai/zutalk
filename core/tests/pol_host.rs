@@ -1,8 +1,6 @@
-mod common;
-mod hub;
-
+use crate::common;
+use crate::hub::{App, ME, STORE, config_on, store, wav};
 use futures_util::{SinkExt, StreamExt};
-use hub::{App, ME, STORE, config_on, store, wav};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -411,6 +409,7 @@ async fn pol_host_live_recording_settles_draft_and_titles_then_manual_refine_wri
     );
 
     app2.send(Command::Refine { id: rec_id.clone() });
+    app2.wait_library(|rows| rows.iter().any(|r| r.id == rec_id && !r.draft)).await;
     let refined_view = app2
         .wait_recording(&rec_id, |v| {
             v.is_some_and(|r| r.refine == RefineStatus::Refined { take: 1 } && !r.row.draft)
@@ -1735,6 +1734,10 @@ async fn unsettled_half_line_settles_as_live_draft_and_progress_resets_retry_bac
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
 
+    app.wait_library(|rows| {
+        rows.iter().any(|r| r.id == rec_id && r.title_by == TitleBy::Ai && r.length_ms > 0)
+    })
+    .await;
     let settled = app
         .wait_recording(&rec_id, |v| {
             v.is_some_and(|r| r.row.title_by == TitleBy::Ai && r.row.length_ms > 0)

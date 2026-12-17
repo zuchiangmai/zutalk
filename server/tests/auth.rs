@@ -1,11 +1,9 @@
 //! Who is asking: a request that acts for someone is a record they signed, made for this
 //! server, made now, sent once, with a key that is the DID's for its time.
 
-mod common;
-
+use crate::common::*;
 use axum::body::Body;
 use axum::http::{StatusCode, header};
-use common::*;
 use zu::{Value, auth::WINDOW};
 use zutalk_server::now;
 

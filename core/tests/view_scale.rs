@@ -1,10 +1,8 @@
 //! Scale, I2, I3, and I8 tests for the local SQLite + FTS5 view layer (`P2-07`).
 
-mod bench;
-mod hub;
-
-use bench::speech::{Speech, SpeechSpec};
-use bench::{Bench, BenchOptions, STORE, TapeMode};
+use crate::bench::speech::{Speech, SpeechSpec};
+use crate::bench::{Bench, BenchOptions, STORE, TapeMode};
+use crate::hub;
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 use std::fs;
@@ -1100,7 +1098,7 @@ async fn surgical_edits_on_real_4_hour_zu_pack_avoid_full_reparse_and_preserve_a
 
     // All 4 mutations stay sub-100ms and preserve all 2,560 lines across both takes + FTS5 search!
     assert!(note_ms <= 80, "Note took {note_ms} ms on 4h pack");
-    assert!(title_ms <= 80, "Title took {title_ms} ms on 4h pack");
+    assert!(title_ms <= 80, "Title took {note_ms} ms on 4h pack");
     assert!(spk_ms <= 80, "Speaker took {spk_ms} ms on 4h pack");
     assert!(line_ms <= 80, "Line edit took {line_ms} ms on 4h pack");
 

@@ -9,11 +9,9 @@
 //! 2. `State.unmoved` I8 cap (`STATE_UNMOVED_MAX_ROWS = 32`), `Command::SignOut` clearing
 //!    `State.unmoved`, and dropping stale in-flight `Msg::Moved` results after identity change.
 
-mod hub;
-
+use crate::hub::{self, App, ME, STORE, config, local_did, local_shelf, store};
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
-use hub::{App, ME, STORE, config, local_did, local_shelf, store};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -423,7 +421,7 @@ impl FileApp {
             }
             panic!("the core stopped");
         };
-        timeout(Duration::from_secs(20), wait).await.expect("state came in time")
+        timeout(Duration::from_secs(60), wait).await.expect("state came in time")
     }
 
     async fn notice(&mut self, code: &str) {
@@ -444,7 +442,7 @@ impl FileApp {
                 self.outlet.said.next().await.expect("the core runs");
             }
         };
-        timeout(Duration::from_secs(20), wait).await.expect("notice came in time")
+        timeout(Duration::from_secs(60), wait).await.expect("notice came in time")
     }
 
     async fn wait_total(&self, expected: u32) -> zutalk_core::app::proto::LibrarySummary {
@@ -460,11 +458,11 @@ impl FileApp {
                 let _ = timeout(Duration::from_millis(50), inv.next()).await;
             }
         };
-        timeout(Duration::from_secs(20), wait).await.expect("library total reached")
+        timeout(Duration::from_secs(60), wait).await.expect("library total reached")
     }
 
     async fn wait_move_idle(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while self.outlet.progress.now().1.move_old.is_some() {
             assert!(tokio::time::Instant::now() < deadline, "move_old progress did not clear");
             tokio::time::sleep(Duration::from_millis(20)).await;

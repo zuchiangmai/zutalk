@@ -2,9 +2,9 @@
 //! person's `did:zu` shelf, single-person binding in `adopted.json`, post-seal adoption of an
 //! in-progress local recording, explicit `Command::DiscardLocal`, and zero privacy leakage.
 
-mod hub;
-
-use hub::{App, ME, NOWHERE, STORE, config_on, local_did, local_shelf, shelf, store, tape};
+use crate::hub::{
+    self, App, ME, NOWHERE, STORE, config_on, local_did, local_shelf, shelf, store, tape,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -529,6 +529,7 @@ async fn in_progress_local_recording_adopted_on_seal_refines_into_person_shelf()
         .wait_recording(&rec_id, |v| v.is_some_and(|r| r.take == 1 && !r.row.draft))
         .await
         .expect("refined recording view");
+    app.wait_progress(|p| p.refine.is_none() && p.refines.is_empty()).await;
     assert_eq!(view.take, 1);
     assert!(!view.row.draft);
 

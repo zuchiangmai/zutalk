@@ -1,8 +1,6 @@
 //! query.md: the query, its filter, the answer, and what is discarded from an answer.
 
-mod common;
-
-use common::{AT, CITY, DID, fields, header, map, path, record, seal, secret, text};
+use crate::common::{AT, CITY, DID, fields, header, map, path, record, seal, secret, text};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use zu::query::answer;

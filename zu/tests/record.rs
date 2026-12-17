@@ -1,8 +1,8 @@
 //! record.md: the header, signing, verifying, and which record a path refers to.
 
-mod common;
-
-use common::{AT, CITY, DID, cid, fields, header, hex, map, path, record, seal, secret, text};
+use crate::common::{
+    AT, CITY, DID, cid, fields, header, hex, map, path, record, seal, secret, text,
+};
 use zu::record::{current, resolve};
 use zu::{Cid, Error, PublicKey, Record, Value};
 

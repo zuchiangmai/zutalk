@@ -1,6 +1,4 @@
-mod hub;
-
-use hub::{
+use crate::hub::{
     App, Asked, ME, NOWHERE, STORE, config, config_on, shelf, signed_in, soniox, store, tape,
 };
 use serde_json::json;

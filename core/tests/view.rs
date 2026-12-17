@@ -1,4 +1,4 @@
-mod hub;
+use crate::hub;
 
 use std::collections::BTreeMap;
 use std::fs;

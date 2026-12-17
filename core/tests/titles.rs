@@ -2,9 +2,7 @@
 //! rejection & sanitization, and non-blocking background titling with hand-title protection and
 //! `Command::Remove` safety.
 
-mod hub;
-
-use hub::{App, NOWHERE, STORE, config, shelf, signed_in};
+use crate::hub::{App, NOWHERE, STORE, config, shelf, signed_in};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;

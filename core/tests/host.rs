@@ -3,13 +3,10 @@
 //! local recording alive, cancellation/stop/sign-out teardown, crash recovery on next boot, and
 //! unauthenticated refusal without network traffic (`P5.md` §3.3, `P5-02`).
 
-mod common;
-mod hub;
-
+use crate::common::{Viewer, from_link, serve, serve_handle};
+use crate::hub::{self, App, ME, STORE, config_on as config, store};
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine};
-use common::{Viewer, from_link, serve, serve_handle};
 use futures_util::{SinkExt, StreamExt};
-use hub::{App, ME, STORE, config_on as config, store};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::fs;

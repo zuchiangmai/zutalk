@@ -3,9 +3,7 @@
 //! `< 50 ms` hot space switching without microphone reopen, `Pause 30m` physical mic release,
 //! and incremental `POST /.well-known/zu-recs` + `PUT /.well-known/zu-blob/<cid>` background sync.
 
-mod hub;
-
-use hub::{App, ME, STORE, config_on, signed_in};
+use crate::hub::{App, ME, STORE, config_on, signed_in};
 use ogg::reading::PacketReader;
 use serde_json::json;
 use std::collections::BTreeMap;

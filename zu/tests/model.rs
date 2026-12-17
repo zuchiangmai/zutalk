@@ -1,8 +1,6 @@
 //! data-model.md: DRISL bytes, the strict gate, and the JSON representation.
 
-mod common;
-
-use common::{hex, map, text};
+use crate::common::{hex, map, text};
 use ipld_core::ipld::Ipld;
 use proptest::prelude::*;
 use zu::{Cid, Codec, Error, Value};

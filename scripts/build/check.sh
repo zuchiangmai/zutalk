@@ -15,20 +15,31 @@ cargo clippy --workspace --all-targets --quiet -- -D warnings
 
 step "rules"
 # Added by the tasks that make them hold, e.g. no `unbounded_channel` (CLAUDE.md Rules).
+echo "-- scripts/build/ui-harness.mjs --check-all"
+node scripts/build/ui-harness.mjs --check-all
 for rule in scripts/build/rules/*.sh; do
   [ -e "$rule" ] || continue
   echo "-- $rule"
-  bash "$rule"
+  ZUTALK_HARNESS_BATCHED=1 bash "$rule"
 done
 
 step "cargo test"
 log=$(mktemp)
-if ! cargo test --workspace --quiet >"$log" 2>&1; then
-  grep -E '^(test result|error|failures:|---- )|panicked|FAILED' "$log" | head -80
-  rm -f "$log"
-  exit 1
+if cargo nextest --version >/dev/null 2>&1; then
+  if ! cargo nextest run --workspace --cargo-quiet >"$log" 2>&1; then
+    awk '!/^[[:space:]]*(PASS|SKIP) \[/ { print; if (++n >= 120) exit }' "$log"
+    rm -f "$log"
+    exit 1
+  fi
+  perl -pe 's/\e\[[0-9;]*m//g' "$log" | awk '/Summary \[/ { sub(/^[[:space:]]+/, ""); line = $0 } END { if (line != "") print line }'
+else
+  if ! cargo test --workspace --lib --bins --tests --quiet >"$log" 2>&1; then
+    awk '/^(test result|error|failures:|---- )|panicked|FAILED/ { print; if (++n >= 80) exit }' "$log"
+    rm -f "$log"
+    exit 1
+  fi
+  grep -E '^test result' "$log" | awk '{p+=$4; f+=$6; i+=$8} END {print "passed " p ", failed " f ", ignored " i}'
 fi
-grep -E '^test result' "$log" | awk '{p+=$4; f+=$6; i+=$8} END {print "passed " p ", failed " f ", ignored " i}'
 rm -f "$log"
 
 step "ui"

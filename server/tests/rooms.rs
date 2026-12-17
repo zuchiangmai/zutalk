@@ -2,13 +2,11 @@
 //! Every write is a signed `talk/room` record (`make`/`slot`/`gone`); `log` is rejected, nothing
 //! touches disk, idle rooms expire after 2 minutes, and the sweeper runs on `Tasks`.
 
-mod common;
-
+use crate::common::*;
 use aes_gcm::aead::{Aead, KeyInit};
 use axum::body::Body;
 use axum::http::StatusCode;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use common::*;
 use std::time::Duration;
 use zu::Value;
 use zutalk_log::{Level, capture};

@@ -1,9 +1,7 @@
 //! Filing to a city's archive, end to end: the app, signed in, files a recording to a stand-in
 //! city on a port of this machine, a Zu host as record.md, query.md and blob.md describe it.
 
-mod hub;
-
-use hub::{App, ME, STORE, config, shelf, signed_in};
+use crate::hub::{App, ME, STORE, config, shelf, signed_in};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;

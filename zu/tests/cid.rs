@@ -1,8 +1,6 @@
 //! data-model.md § Link and CID Formats.
 
-mod common;
-
-use common::hex;
+use crate::common::hex;
 use zu::{Cid, Codec, Error};
 
 /// SHA-256 of the empty input (FIPS 180-4), and of `abc`.

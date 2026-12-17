@@ -1,9 +1,7 @@
 //! city.md § Working Out the State, against pol's `vectors/city.json` (`fixtures/city/`): the
 //! same records give the same chain, forks, state, office terms and answers as pol's own code.
 
-mod common;
-
-use common::hex;
+use crate::common::hex;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap};
 use zu::city::{self, Fold, Governance, Invitation, Role};
