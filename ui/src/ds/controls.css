@@ -720,6 +720,7 @@
   }
   .side.settings-side {
     flex-direction: column;
+    flex-wrap: nowrap;
     align-items: stretch;
     padding: 8px 14px;
   }
@@ -731,6 +732,8 @@
     margin-bottom: 6px;
   }
   .side.settings-side .settings-nav {
+    flex: none;
+    width: 100%;
     flex-direction: row;
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -741,6 +744,16 @@
     width: auto;
     flex: none;
     white-space: nowrap;
+  }
+  .side.settings-side .settings-nav-meta {
+    display: none;
+  }
+  .side.settings-side .settings-back-btn,
+  .zt-shell[data-workspace='settings'] .seg-i {
+    min-height: 44px;
+  }
+  .zt-shell[data-workspace='settings'] .seg-i {
+    padding-inline: 9px;
   }
   .side.settings-side .side-foot {
     display: none;

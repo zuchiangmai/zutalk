@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import type { Session } from '$proto/Session';
 import {
   clock,
@@ -52,6 +53,21 @@ export function SettingsSidebar({
 }: SettingsSidebarProps) {
   const activeSection = route.page === 'settings' ? (route.section ?? 'account') : null;
   const accountBadge = me ? (handle ? `@${handle}` : shortDid(me)) : t('identity.local');
+
+  const navigation = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const bar = navigation.current;
+    if (!bar) return;
+    const reveal = () => {
+      if (bar.scrollWidth <= bar.clientWidth) return;
+      const active = bar.querySelector('button[aria-current="page"]');
+      active?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    };
+    reveal();
+    const resize = new ResizeObserver(reveal);
+    resize.observe(bar);
+    return () => resize.disconnect();
+  }, [route.page, activeSection]);
 
   const items: NavEntry[] = [
     {
@@ -127,7 +143,7 @@ export function SettingsSidebar({
         <h2 className="settings-side-title">{t('nav.settings')}</h2>
       </div>
 
-      <nav className="list settings-nav" aria-label={t('nav.settings')}>
+      <nav ref={navigation} className="list settings-nav" data-hscroll="" aria-label={t('nav.settings')}>
         {items.map((item) => (
           <button
             key={item.key}

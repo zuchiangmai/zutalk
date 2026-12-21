@@ -118,7 +118,7 @@
   "from.Granted": "已授予额度",
   "left": "还剩 {0}",
   "keep.tip": "录音的音频在这台设备上留多久。整场文字稿写好之前一律保留。对每一场录音都适用，在启动时和每次写好文字稿后执行。",
-  "keep.always": "一直保留，直到你销毁",
+  "keep.always": "保留至手动删除",
   "quality.title": "录音音质",
   "quality.Meeting": "会议",
   "quality.Podcast": "播客",
