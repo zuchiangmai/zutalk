@@ -1,10 +1,16 @@
 import type { From } from '$proto/From';
 import type { Health } from '$proto/Health';
 import type { RefineStatus } from '$proto/RefineStatus';
+import type { State } from '$proto/State';
 import type { Status } from '$proto/Status';
 import type { Writing } from '$proto/Writing';
 import type { Key } from '../bus/words';
 import { quotaLimit } from '../bus/quota';
+
+/** Manual requests work in both installed modes, independent of cloud credentials. */
+export function titleModelInstalled(model: State['title_model']): boolean {
+  return model === 'Ready' || model === 'Manual';
+}
 
 /** Finds active `Writing` work for `id` in a multi-slot lane array, falling back to a single slot. */
 export function findWriting(

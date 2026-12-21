@@ -1,341 +1,287 @@
-//! P6-03 tests: `ai/titles.rs` decision table, O(1) 4-hour sampling, OpenRouter HTTP 200 error
-//! rejection & sanitization, and non-blocking background titling with hand-title protection and
-//! `Command::Remove` safety.
+//! Offline title lifecycle, disclosure boundaries and stale-result handling.
 
-use crate::hub::{App, NOWHERE, STORE, config, shelf, signed_in};
-use serde_json::json;
-use std::collections::BTreeMap;
+use crate::hub::{App, STORE, config, local_shelf, nobody};
+use futures_util::future::BoxFuture;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
-use zutalk_core::ai::titles::{
-    TITLES_MAX_CANDIDATES, TITLES_MAX_INPUT_CHARS, TITLES_MAX_TAG_CHARS, TITLES_MAX_TAGS,
-    TITLES_MAX_TITLE_CHARS, TitleAction, build_candidates, parse_reply, request as title_request,
-    sample_transcript, title_plan,
-};
-use zutalk_core::ai::write::MODELS;
+use tokio_util::sync::CancellationToken;
+use wiremock::MockServer;
+use zutalk_core::ai::titles::{GeneratedMeta, LocalTitles, ModelAction, Qwen, TitleModelStatus};
 use zutalk_core::app::hub::Config;
-use zutalk_core::app::proto::{Change, Command, ContentTag, Query, QueryValue, TitleBy};
+use zutalk_core::app::proto::{Change, Command, Query, QueryValue, TitleBy};
 use zutalk_core::id::keys;
+use zutalk_core::knowledge::title_excerpt::TitleExcerpt;
 use zutalk_core::live::lines::Line;
 use zutalk_core::record::shelf::{About, LINE, RECORDING, Said};
-use zutalk_core::rt::supervise::End;
 
 const NOW: i64 = 1_800_000_000_000;
+const ID: &str = "19a00000001titleone";
+const OTHER: &str = "19a00000002titletwo";
+const THIRD: &str = "19a00000003titlethree";
 
-#[test]
-fn title_plan_covers_every_provenance_and_key_combination() {
-    let all_provenances = [
-        TitleBy::None,
-        TitleBy::Hand,
-        TitleBy::Event,
-        TitleBy::File,
-        TitleBy::Ai,
-        TitleBy::Opening,
-    ];
-    for by in all_provenances {
-        for manual in [false, true] {
-            for has_lines in [false, true] {
-                for has_key in [false, true] {
-                    for title_empty in [false, true] {
-                        for tags_empty in [false, true] {
-                            let action =
-                                title_plan(has_lines, has_key, by, title_empty, tags_empty, manual);
-                            if !has_lines {
-                                assert_eq!(action, TitleAction::Skip("titles.empty"));
-                                continue;
-                            }
-                            if !has_key {
-                                assert_eq!(action, TitleAction::Skip("keys.none"));
-                                continue;
-                            }
-                            if !manual && by == TitleBy::Hand && !title_empty && !tags_empty {
-                                assert_eq!(action, TitleAction::Skip("titles.manual"));
-                                continue;
-                            }
-                            let TitleAction::Generate { overwrite_title } = action else {
-                                panic!(
-                                    "expected Generate for by={by:?} manual={manual} title_empty={title_empty} tags_empty={tags_empty}, got {action:?}"
-                                );
-                            };
-                            // Hand-edited title is NEVER overwritten in any combination.
-                            if by == TitleBy::Hand {
-                                assert!(
-                                    !overwrite_title,
-                                    "TitleBy::Hand must never overwrite_title (manual={manual}, title_empty={title_empty})"
-                                );
-                            }
-                            // Non-empty File or Event title is never overwritten.
-                            if matches!(by, TitleBy::File | TitleBy::Event) && !title_empty {
-                                assert!(!overwrite_title);
-                            }
-                            if matches!(by, TitleBy::None | TitleBy::Ai | TitleBy::Opening) {
-                                assert!(overwrite_title);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+fn seed(data: &Path, id: &str) {
+    let shelf = local_shelf(data);
+    let about = About {
+        started: NOW,
+        length_ms: 30_000,
+        spoken: vec!["zh".into()],
+        shown: vec!["zh".into()],
+        source: "mic".into(),
+        take: 1,
+        ..About::default()
+    };
+    shelf.put(id, RECORDING, &[(id.into(), Some(about))], NOW).unwrap();
+    for (i, s) in [
+        "编号 AB-4391，今天讨论双语字幕延迟问题。",
+        "同声传译需要降低字幕延迟，检查麦克风回声。",
+        "记录字幕延迟以便后续对比。",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let said = Said {
+            line: Line {
+                t0: i as u32 * 1000,
+                t1: i as u32 * 1000 + 950,
+                speaker: "private-speaker".into(),
+                language: "zh".into(),
+                text: s.to_string(),
+                translations: std::collections::BTreeMap::from([(
+                    "en".into(),
+                    "private translation".into(),
+                )]),
+                ..Line::default()
+            },
+            via: Default::default(),
+        };
+        shelf.put(id, LINE, &[(format!("{id}.1.{i:05}"), Some(said))], NOW + i as i64 + 1).unwrap();
     }
 }
 
-#[test]
-fn sample_transcript_bounds_four_hour_recording_in_o1_chars() {
-    // 2,560 lines (~4 hours at ~5.6 s/line) with distinctive head, mid, and tail markers.
-    let total = 2_560usize;
-    let lines: Vec<Line> = (0..total)
-        .map(|i| {
-            let marker = if i == 0 {
-                "HEAD_KEY_OPENING_TOPIC"
-            } else if i == total / 2 {
-                "MID_KEY_CORE_DISCUSSION"
-            } else if i == total - 1 {
-                "TAIL_KEY_FINAL_DECISION"
-            } else {
-                "ordinary meeting speech discussing logistics and schedules in detail"
-            };
-            Line {
-                t0: (i as u32) * 5_600,
-                t1: (i as u32) * 5_600 + 5_000,
-                speaker: format!("{}", (i % 3) + 1),
-                language: "en".into(),
-                text: format!("Line {i}: {marker} with enough extra text to exceed naive budgets."),
-                ..Line::default()
+#[derive(Default)]
+struct Controlled {
+    calls: AtomicUsize,
+    started: Notify,
+    release: Notify,
+}
+
+impl LocalTitles for Controlled {
+    fn manage(
+        &self,
+        action: ModelAction,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<TitleModelStatus, &'static str>> {
+        Box::pin(async move {
+            match action {
+                ModelAction::Automatic(false) => Ok(TitleModelStatus::Manual),
+                ModelAction::Remove => Ok(TitleModelStatus::Missing),
+                ModelAction::Download => {
+                    cancel.cancelled().await;
+                    Err("titles.cancelled")
+                }
+                _ => Ok(TitleModelStatus::Ready),
             }
         })
-        .collect();
-    let refs: Vec<&Line> = lines.iter().collect();
-
-    let excerpt = sample_transcript(&refs);
-    let char_len = excerpt.chars().count();
-    assert!(
-        char_len <= TITLES_MAX_INPUT_CHARS,
-        "excerpt exceeded O(1) ceiling: {char_len} > {TITLES_MAX_INPUT_CHARS}"
-    );
-    assert!(excerpt.contains("HEAD_KEY_OPENING_TOPIC"), "missing head marker in excerpt");
-    assert!(excerpt.contains("MID_KEY_CORE_DISCUSSION"), "missing mid marker in excerpt");
-    assert!(excerpt.contains("TAIL_KEY_FINAL_DECISION"), "missing tail marker in excerpt");
-}
-
-#[test]
-fn parse_reply_rejects_http_200_error_body_and_sanitizes_titles_and_tags() {
-    // OpenRouter HTTP 200 with embedded top-level error.
-    let err_top = json!({ "error": { "code": 502, "message": "upstream" } });
-    assert!(matches!(parse_reply(&err_top, 60_000), Err(End::Retry(_))));
-
-    // OpenRouter HTTP 200 with finish_reason == "error".
-    let err_finish = json!({
-        "choices": [{
-            "finish_reason": "error",
-            "message": { "content": "" }
-        }]
-    });
-    assert!(matches!(parse_reply(&err_finish, 60_000), Err(End::Retry(_))));
-
-    // Valid response with overlong title, quotes, newlines, duplicate tags, >4 tags, and OOB at_ms.
-    let long_title = format!("  “{}\n第二行”  ", "超长标题内容".repeat(30));
-    let payload = json!({
-        "titles": [
-            long_title,
-            "第三夜读书会",
-            "第三夜读书会",
-            "洞穴比喻与城邦",
-            "第四个多余候选"
-        ],
-        "tags": [
-            { "label": "  押金  ", "at_ms": 12_000 },
-            { "label": "押金", "at_ms": 15_000 },
-            { "label": "读书会讨论非常非常非常非常非常非常长的标签", "at_ms": 999_999 },
-            { "label": "洞穴比喻", "at_ms": 20_000 },
-            { "label": "城邦治理", "at_ms": 30_000 },
-            { "label": "第五个多余标签", "at_ms": 40_000 }
-        ]
-    });
-    let reply = json!({
-        "choices": [{
-            "finish_reason": "stop",
-            "message": { "content": payload.to_string() }
-        }]
-    });
-    let meta = parse_reply(&reply, 45_000).expect("valid meta");
-    assert_eq!(meta.titles.len(), TITLES_MAX_CANDIDATES);
-    assert!(meta.titles[0].chars().count() <= TITLES_MAX_TITLE_CHARS);
-    assert!(!meta.titles[0].contains('\n'));
-    assert!(!meta.titles[0].starts_with('“'));
-    assert_eq!(meta.tags.len(), TITLES_MAX_TAGS);
-    for tag in &meta.tags {
-        assert!(tag.label.chars().count() <= TITLES_MAX_TAG_CHARS);
-        assert!(tag.at_ms <= 45_000, "at_ms must be clamped to max_t_ms");
     }
-    assert_eq!(meta.tags[0], ContentTag { label: "押金".into(), at_ms: 12_000 });
-
-    // Candidate builder combines AI + optional file/event + opening, capped at 4.
-    let cands = build_candidates(
-        &meta.titles,
-        Some("今天我们先从理想国第三卷开始聊。"),
-        Some((TitleBy::File, "handout-night3")),
-    );
-    assert!(cands.len() <= 4);
-    assert_eq!(cands[0].by, TitleBy::Ai);
+    fn generate(&self, sample: TitleExcerpt) -> BoxFuture<'_, Result<GeneratedMeta, &'static str>> {
+        Box::pin(async move {
+            assert!(sample.text.contains("字幕"));
+            assert!(!sample.text.contains("private"));
+            assert!(!sample.text.contains("4391"));
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(GeneratedMeta { titles: vec!["双语字幕延迟优化".into()], tags: sample.tags })
+        })
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn background_titling_never_blocks_refining_protects_hand_title_and_respects_remove() {
+async fn no_model_never_requests_a_title_even_with_cloud_credentials() {
     let _store = STORE.lock().await;
-    signed_in();
-    keys::set("openrouter", Some(b"or-own-test-key")).expect("openrouter key");
-    let dir = tempfile::tempdir().expect("tempdir");
+    nobody();
+    keys::set("openrouter", Some(b"or-own-test-key")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path(), ID);
+    let remote = MockServer::start().await;
+    let mut app = App::with(Config { openrouter: remote.uri(), ..config(dir.path()) });
+    app.wait_library(|rows| rows.len() == 1).await;
+    app.send(Command::GenerateTitle { id: ID.into() });
+    app.notice("titles.unavailable").await;
+    assert!(remote.received_requests().await.unwrap().is_empty());
+    assert_eq!(app.recording(ID).await.unwrap().row.title_by, TitleBy::None);
+}
 
-    // Seed two recordings with lines on disk (no audio so auto-refine won't hit Soniox).
-    let s = shelf(dir.path());
-    let rec_hand = "19a00000001titlehand";
-    let rec_gone = "19a00000002titlegone";
-    for (id, offset) in [(rec_hand, 0), (rec_gone, 100)] {
-        let about = About {
-            started: NOW + offset,
-            length_ms: 30_000,
-            title: String::new(),
-            spoken: vec!["zh".into()],
-            shown: vec!["zh".into()],
-            source: "mic".into(),
-            take: 1,
-            ..About::default()
-        };
-        s.put(id, RECORDING, &[(id.into(), Some(about))], NOW + offset).expect("seed about");
-        let said = Said {
-            line: Line {
-                t0: 1_000,
-                t1: 5_000,
-                speaker: "1".into(),
-                language: "zh".into(),
-                text: "今天讨论押金和读书会安排。".into(),
-                ..Line::default()
-            },
-            via: BTreeMap::from([("text".into(), "stt-async-v6".into())]),
-        };
-        s.put(id, LINE, &[(format!("{id}.1.00000"), Some(said))], NOW + offset + 1)
-            .expect("seed line");
+#[tokio::test(flavor = "multi_thread")]
+async fn local_titles_are_bounded_cancelable_and_cannot_overwrite_newer_edits() {
+    let _store = STORE.lock().await;
+    nobody();
+    let dir = tempfile::tempdir().unwrap();
+    for id in [ID, OTHER, THIRD] {
+        seed(dir.path(), id);
     }
-
-    // Controlled OpenRouter server that pauses until released so we can test in-flight concurrency,
-    // mid-flight hand rename, and mid-flight recording removal.
-    let started_notify = Arc::new(Notify::new());
-    let release_notify = Arc::new(Notify::new());
-    let started_tap = started_notify.clone();
-    let release_tap = release_notify.clone();
-
-    let openrouter = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/chat/completions"))
-        .respond_with(move |_req: &wiremock::Request| {
-            started_tap.notify_one();
-            // Block on a dedicated thread handle or sleep? Wiremock respond_with is sync!
-            // Use std::sync barrier/condvar via Wait inside respond_with? No, wiremock's
-            // ResponseTemplate::set_delay handles non-blocking delay cleanly, or we can release via
-            // atomic flag with short spin-sleep in sync respond_with since wiremock runs on worker.
-            let body = json!({
-                "titles": ["AI生成的标题", "备选标题二"],
-                "tags": [{ "label": "押金", "at_ms": 1_000 }, { "label": "读书会", "at_ms": 2_000 }]
-            });
-            let _ = &release_tap;
-            ResponseTemplate::new(200).set_delay(Duration::from_millis(600)).set_body_json(json!({
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": { "content": body.to_string() }
-                }]
-            }))
-        })
-        .mount(&openrouter)
-        .await;
-
-    let mut app = App::with(Config {
-        openrouter: format!("{}/api/v1", openrouter.uri()),
-        soniox: NOWHERE.into(),
-        ..config(dir.path())
-    });
-    app.wait_library(|rows| rows.len() == 2).await;
-
-    // --- Scenario A & B: Start title generation for `rec_hand`, verify Progress.title & non-blocking
-    // Query::Topics while in-flight, and hand-rename mid-flight so TitleBy::Hand wins! ---
-    app.send(Command::GenerateTitle { id: rec_hand.into() });
-    tokio::time::timeout(Duration::from_secs(5), started_notify.notified())
-        .await
-        .expect("title request reached mock openrouter");
-
-    // Progress.title is visible while titling is in flight.
-    let progress = app.wait_progress(|p| p.title.as_ref().is_some_and(|w| w.id == rec_hand)).await;
-    assert_eq!(progress.title.as_ref().unwrap().step, "titling");
-
-    // Query::Topics and recording queries remain responsive (never blocked by title semaphore).
-    let topics_reply = app.query(Query::Topics).await.expect("Query::Topics responsive");
-    assert!(matches!(topics_reply.value, QueryValue::Topics(_)));
-
-    // User renames `rec_hand` by hand while AI title generation is still in flight.
+    let model = Arc::new(Controlled::default());
+    let mut app = App::with(Config { title_model: Some(model.clone()), ..config(dir.path()) });
+    app.wait_library(|rows| rows.len() == 3).await;
+    app.until(|state| state.title_model == TitleModelStatus::Ready).await;
+    let generate = |id: &str| Command::GenerateTitle { id: id.into() };
+    app.send(generate(ID));
+    model.started.notified().await;
+    app.wait_progress(|p| p.title.as_ref().is_some_and(|v| v.id == ID)).await;
+    assert!(matches!(app.query(Query::Topics).await.unwrap().value, QueryValue::Topics(_)));
+    app.send(generate(OTHER));
+    app.send(generate(THIRD));
+    app.notice("titles.busy").await;
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     app.send(Command::Change {
-        id: rec_hand.into(),
-        change: Change::Title { text: "我手写的标题".into() },
+        id: ID.into(), change: Change::Title { text: "手写标题".into() }
     });
-
-    // Wait for Progress.title to clear once AI response lands and ApplyTitles commits.
+    app.wait_recording(ID, |r| r.is_some_and(|r| r.row.title_by == TitleBy::Hand)).await;
+    model.release.notify_one();
+    app.notice("titles.stale").await;
+    model.started.notified().await;
+    app.send(Command::Remove { id: OTHER.into() });
     app.wait_progress(|p| p.title.is_none()).await;
-
-    let view = app
-        .wait_recording(rec_hand, |v| v.is_some_and(|r| !r.row.tags.is_empty()))
+    app.wait_library(|rows| rows.len() == 2).await;
+    assert!(app.recording(OTHER).await.is_none());
+    assert!(app.recording(ID).await.unwrap().title_candidates.is_empty());
+    app.send(generate(ID));
+    model.started.notified().await;
+    model.release.notify_one();
+    let v = app
+        .wait_recording(ID, |v| v.is_some_and(|r| !r.title_candidates.is_empty()))
         .await
-        .expect("rec_hand view");
-    assert_eq!(view.row.title, "我手写的标题", "hand title must NEVER be overwritten by AI");
-    assert_eq!(view.row.title_by, TitleBy::Hand);
-    assert!(view.row.tags.iter().any(|t| t.label == "押金"));
-    assert!(view.title_candidates.iter().any(|c| c.text == "AI生成的标题"));
-    assert!(app.seen.of("titles.done").iter().any(|l| {
-        l.text("rec") == Some(rec_hand)
-            && l.text("code") == Some("ok")
-            && l.bool("applied") == Some(false)
-    }));
-
-    // --- Scenario C: Start title generation for `rec_gone`, delete it mid-flight -> must not resurrect! ---
-    app.send(Command::GenerateTitle { id: rec_gone.into() });
-    tokio::time::timeout(Duration::from_secs(5), started_notify.notified())
-        .await
-        .expect("second title request reached mock openrouter");
-    app.send(Command::Remove { id: rec_gone.into() });
+        .unwrap();
+    assert_eq!(v.row.title, "手写标题");
+    assert_eq!(v.title_candidates[0].text, "双语字幕延迟优化");
+    assert!(!v.row.tags.is_empty());
+    app.send(generate(THIRD));
+    model.started.notified().await;
+    app.send(Command::Start);
+    app.session(|s| s.is_some()).await;
     app.wait_progress(|p| p.title.is_none()).await;
-
-    assert!(app.recording(rec_gone).await.is_none(), "deleted recording must never resurrect");
-    assert!(
-        app.seen
-            .of("titles.done")
-            .iter()
-            .any(|l| { l.text("rec") == Some(rec_gone) && l.text("code") == Some("gone") })
-    );
-
-    // Privacy check: neither AI titles nor tags nor hand title appear in structured logs.
-    let dumped = format!("{:?}", app.seen.all());
-    for secret in ["AI生成的标题", "备选标题二", "我手写的标题", "押金", "读书会"]
-    {
-        assert!(!dumped.contains(secret), "title/tag secret `{secret}` leaked into logs");
+    app.send(generate(THIRD));
+    app.notice("titles.busy").await;
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    assert_eq!(app.recording(THIRD).await.unwrap().row.title_by, TitleBy::None);
+    let logs = format!("{:?}", app.seen.all());
+    for sentinel in ["手写标题", "双语字幕", "private-speaker", "4391"] {
+        assert!(!logs.contains(sentinel));
     }
     assert_eq!(app.seen.refused(), 0);
 }
 
-#[test]
-fn title_request_locks_every_model_to_amazon_bedrock_zdr_without_fallbacks() {
-    let spoken = vec!["zh".into(), "en".into()];
-    for model in MODELS {
-        let body = title_request(model, &spoken, "governance", "[00:01] Hello");
-        let provider = &body["provider"];
-        assert_eq!(body["model"], model.id);
-        assert_eq!(provider["zdr"], true);
-        assert_eq!(provider["data_collection"], "deny");
-        assert_eq!(provider["require_parameters"], true);
-        assert_eq!(provider["allow_fallbacks"], false);
-        assert_eq!(provider["only"], json!(["amazon-bedrock"]));
-        assert_eq!(body["reasoning"]["effort"], model.reasoning);
-        assert_eq!(body["reasoning"]["exclude"], true);
-        assert_eq!(body["response_format"]["type"], "json_schema");
-        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+#[tokio::test(flavor = "multi_thread")]
+async fn model_controls_work_without_an_account_and_cancel_does_not_enable_download() {
+    let _store = STORE.lock().await;
+    nobody();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::with(Config {
+        title_model: Some(Arc::new(Controlled::default())),
+        ..config(dir.path())
+    });
+    app.wait_library(|rows| rows.is_empty()).await;
+    app.until(|s| s.title_model == TitleModelStatus::Ready).await;
+    app.send(Command::SetAutoTitles { enabled: false });
+    app.until(|s| s.title_model == TitleModelStatus::Manual).await;
+    app.send(Command::RemoveTitleModel);
+    app.until(|s| s.title_model == TitleModelStatus::Missing).await;
+    app.send(Command::DownloadTitleModel);
+    app.until(|s| s.title_model == TitleModelStatus::Downloading).await;
+    app.send(Command::CancelTitleDownload);
+    app.until(|s| s.title_model == TitleModelStatus::Missing).await;
+}
+
+#[tokio::test]
+async fn partial_or_corrupt_model_never_activates() {
+    let dir = tempfile::tempdir().unwrap();
+    let qwen = Qwen::new(dir.path(), dir.path().join("absent"), || true);
+    let token = CancellationToken::new();
+    assert_eq!(
+        qwen.manage(ModelAction::Inspect, token.clone()).await,
+        Ok(TitleModelStatus::Missing)
+    );
+    token.cancel();
+    assert_eq!(qwen.manage(ModelAction::Download, token).await, Err("titles.cancelled"));
+    assert_eq!(
+        qwen.manage(ModelAction::Inspect, CancellationToken::new()).await,
+        Ok(TitleModelStatus::Missing)
+    );
+    let sample = TitleExcerpt { text: "双语字幕".into(), language: "zh".into(), tags: vec![] };
+    assert!(matches!(qwen.generate(sample).await, Err("titles.unavailable")));
+    let broken = dir.path().join("models/qwen3-0.6b-4bit-73e3e38d981303bc594367cd910ea6eb48349da8");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("model.safetensors"), b"partial").unwrap();
+    assert_eq!(
+        qwen.manage(ModelAction::Inspect, CancellationToken::new()).await,
+        Err("titles.failed")
+    );
+    assert_eq!(
+        qwen.manage(ModelAction::Remove, CancellationToken::new()).await,
+        Ok(TitleModelStatus::Missing)
+    );
+    assert!(!broken.exists());
+}
+
+#[tokio::test]
+async fn automatic_titles_require_an_explicit_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("models/qwen3-0.6b-4bit-73e3e38d981303bc594367cd910ea6eb48349da8");
+    std::fs::create_dir_all(&pack).unwrap();
+    for (name, bytes) in
+        [("config.json", 937), ("tokenizer.json", 11_422_654), ("model.safetensors", 335_450_584)]
+    {
+        std::fs::File::create(pack.join(name)).unwrap().set_len(bytes).unwrap();
     }
+    let fresh = || Qwen::new(dir.path(), dir.path().join("absent"), || true);
+    for (action, expected) in [
+        (ModelAction::Inspect, TitleModelStatus::Manual),
+        (ModelAction::Automatic(true), TitleModelStatus::Ready),
+        (ModelAction::Inspect, TitleModelStatus::Ready),
+        (ModelAction::Automatic(false), TitleModelStatus::Manual),
+        (ModelAction::Inspect, TitleModelStatus::Manual),
+    ] {
+        assert_eq!(fresh().manage(action, CancellationToken::new()).await, Ok(expected));
+    }
+}
+
+#[tokio::test]
+async fn resource_pressure_rejects_inference_before_loading_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Qwen::new(dir.path(), dir.path().join("absent"), || false);
+    let sample = TitleExcerpt { text: "字幕延迟".into(), language: "zh".into(), tags: vec![] };
+    assert!(matches!(model.generate(sample).await, Err("titles.busy")));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn native_title_install_generate_restart_and_remove() {
+    let Some(helper) = std::env::var_os("ZUTALK_TEST_TITLE_HELPER") else { return };
+    let _store = STORE.lock().await;
+    nobody();
+    let data = tempfile::tempdir().unwrap();
+    seed(data.path(), ID);
+    let provider = Arc::new(Qwen::new(data.path(), helper.into(), || true));
+    let token = CancellationToken::new();
+    assert_eq!(
+        provider.manage(ModelAction::Download, token.clone()).await,
+        Ok(TitleModelStatus::Manual)
+    );
+    let mut app = App::with(Config { title_model: Some(provider.clone()), ..config(data.path()) });
+    app.wait_library(|rows| rows.len() == 1).await;
+    app.until(|s| s.title_model == TitleModelStatus::Manual).await;
+    app.send(Command::GenerateTitle { id: ID.into() });
+    let view =
+        app.wait_recording(ID, |v| v.is_some_and(|r| r.row.title_by == TitleBy::Ai)).await.unwrap();
+    assert!(view.row.title.contains("字幕"));
+    assert!(!view.row.title.contains("4391"));
+    assert!(!view.row.tags.is_empty());
+    assert!(!format!("{:?}", app.seen.all()).contains("字幕"));
+    app.send(Command::RemoveTitleModel);
+    app.until(|s| s.title_model == TitleModelStatus::Missing).await;
+    assert_eq!(provider.manage(ModelAction::Inspect, token).await, Ok(TitleModelStatus::Missing));
+    assert_eq!(app.recording(ID).await.unwrap().row.title, view.row.title);
 }

@@ -6,6 +6,7 @@
 
 use crate::capture::clock::wall_ms;
 use crate::capture::tape;
+use crate::knowledge::title_excerpt::{self, TitleExcerpt};
 use crate::live::lang::profile;
 use crate::live::lines::Line;
 use crate::out::city::Filing;
@@ -45,6 +46,15 @@ pub const SEARCH_DEFAULT_HITS: u32 = 100;
 pub const SEARCH_MAX_HITS: u32 = 200;
 /// Maximum UTF-8 byte length kept for each stored search snippet (`P2.md` §3.4).
 pub const SEARCH_SNIPPET_MAX_BYTES: usize = 240;
+
+/// The opening often contains the agenda, so give it half the sample.
+const TITLE_HEAD_LINES: i64 = 40;
+/// Keep a window at the midpoint and one at the end for decisions.
+const TITLE_EDGE_LINES: i64 = 20;
+/// Seek only these rows, even when a recording spans many hours.
+const TITLE_SAMPLE_LINES: i64 = TITLE_HEAD_LINES + 2 * TITLE_EDGE_LINES;
+/// Split the source budget among sampled rows so one long line cannot displace the rest.
+const TITLE_SAMPLE_CHARS: i64 = 6_000;
 
 const SCHEMA_TABLES_SQL: &str = r#"
 CREATE TABLE meta (
@@ -310,6 +320,11 @@ impl Reader {
     /// Total number of indexed lines for `(id, take)`.
     pub fn take_line_count(&self, id: &str, take: u32) -> Result<u32, &'static str> {
         query_take_line_count(&self.0, id, take)
+    }
+
+    /// Reads only bounded windows of the current take in a single snapshot.
+    pub fn title_excerpt(&self, id: &str, take: u32) -> Result<TitleExcerpt, &'static str> {
+        query_title_excerpt(&self.0, id, take)
     }
 
     /// Fetches a bounded slice of lines for `(id, take)` ordered by `seq`.
@@ -974,6 +989,11 @@ impl Index {
 
     pub fn take_line_count(&self, id: &str, take: u32) -> Result<u32, &'static str> {
         query_take_line_count(&self.conn, id, take)
+    }
+
+    /// Reads only bounded windows of the current take in a single snapshot.
+    pub fn title_excerpt(&self, id: &str, take: u32) -> Result<TitleExcerpt, &'static str> {
+        query_title_excerpt(&self.conn, id, take)
     }
 
     pub fn take_lines_slice(
@@ -1698,6 +1718,60 @@ fn said_from_sqlite(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Said)> {
         incomplete: incomplete != 0,
     };
     Ok((key, Said { line, via }))
+}
+
+fn query_title_excerpt(
+    conn: &Connection,
+    id: &str,
+    take: u32,
+) -> Result<TitleExcerpt, &'static str> {
+    let tx = conn.unchecked_transaction().map_err(|_| "index")?;
+    let last: Option<u32> = tx
+        .query_row(
+            "SELECT (SELECT seq FROM take_lines WHERE recording_id=?1 AND take=?2
+                 ORDER BY seq DESC LIMIT 1)
+         FROM recordings WHERE id=?1 AND take=?2",
+            params![id, take],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| "index")?
+        .flatten();
+    let Some(last) = last else {
+        return Ok(TitleExcerpt::default());
+    };
+    let mut lines = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT t0, substr(language, 1, 8), substr(text, 1, ?5)
+             FROM take_lines WHERE recording_id=?1 AND take=?2 AND seq>=?3 AND seq<?4
+             ORDER BY seq",
+            )
+            .map_err(|_| "index")?;
+        let end = i64::from(last) + 1;
+        let budget = TITLE_SAMPLE_CHARS / end.min(TITLE_SAMPLE_LINES);
+        let first = end.min(TITLE_HEAD_LINES);
+        let tail = (end - TITLE_EDGE_LINES).max(first);
+        let middle = ((end - TITLE_EDGE_LINES) / 2).max(first);
+        for (start, stop) in
+            [(0, first), (middle, tail.min(middle + TITLE_EDGE_LINES)), (tail, end)]
+        {
+            if start >= stop {
+                continue;
+            }
+            let rows = stmt
+                .query_map(params![id, take, start, stop, budget], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|_| "index")?;
+            for row in rows {
+                lines.push(row.map_err(|_| "index")?);
+            }
+        }
+    }
+    tx.commit().map_err(|_| "index")?;
+    Ok(title_excerpt::extract(lines))
 }
 
 fn query_take_line_count(conn: &Connection, id: &str, take: u32) -> Result<u32, &'static str> {

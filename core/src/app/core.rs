@@ -71,6 +71,8 @@ pub struct Config {
     /// Optional bundled 0.8 handover helper binary (`zutalk-handover-08`) used when a user
     /// upgrades directly from 0.8.5/0.8.6 to 0.9 without passing through 0.8.7.
     pub handover_helper: Option<PathBuf>,
+    /// Optional on-device title provider. No account or cloud capability is required.
+    pub title_model: Option<Arc<dyn crate::ai::titles::LocalTitles>>,
     /// How sound is heard: real audio capture in production, fake microphone in tests.
     pub hear: Hear,
     /// How the system's audio input devices are listed.
@@ -118,6 +120,7 @@ impl Config {
             directory,
             old,
             handover_helper: None,
+            title_model: None,
             hear,
             devices,
             dial,

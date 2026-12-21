@@ -2,6 +2,7 @@
 //! live captions, sent as they come; commands, going the other way. The interface holds
 //! nothing of its own but what is being typed. The TypeScript is written by `cargo test`.
 
+pub use crate::ai::titles::TitleModelStatus;
 pub use crate::capture::audio::Device;
 pub use crate::id::identity::AuthFlow;
 pub use crate::id::keys::From;
@@ -62,6 +63,7 @@ pub struct State {
     pub rotation_unsaved: bool, // the identity made here has a rotation key not saved elsewhere
     pub update: Option<String>, // a newer version of the app, downloaded and ready to install
     pub diagnostics: crate::app::diagnostics::Diagnostics,
+    pub title_model: TitleModelStatus,
     pub update_status: UpdateStatus, // explicit update check / download / ready state machine
     pub keys: Vec<(String, From)>,
     #[ts(type = "number | null")]
@@ -689,6 +691,12 @@ pub enum Command {
     SignOut,
     RotationSaved,
     CopyRotation,
+    DownloadTitleModel,
+    CancelTitleDownload,
+    RemoveTitleModel,
+    SetAutoTitles {
+        enabled: bool,
+    },
     CheckUpdate,
     Update,
     OwnKey {
@@ -816,6 +824,10 @@ impl std::fmt::Debug for Command {
             Command::SignOut => f.write_str("SignOut"),
             Command::RotationSaved => f.write_str("RotationSaved"),
             Command::CopyRotation => f.write_str("CopyRotation"),
+            Command::DownloadTitleModel => f.write_str("DownloadTitleModel"),
+            Command::CancelTitleDownload => f.write_str("CancelTitleDownload"),
+            Command::RemoveTitleModel => f.write_str("RemoveTitleModel"),
+            Command::SetAutoTitles { .. } => f.write_str("SetAutoTitles"),
             Command::CheckUpdate => f.write_str("CheckUpdate"),
             Command::Update => f.write_str("Update"),
             Command::OwnKey { service, key } => f
@@ -918,6 +930,10 @@ impl Command {
             Command::SignOut => "SignOut",
             Command::RotationSaved => "RotationSaved",
             Command::CopyRotation => "CopyRotation",
+            Command::DownloadTitleModel => "DownloadTitleModel",
+            Command::CancelTitleDownload => "CancelTitleDownload",
+            Command::RemoveTitleModel => "RemoveTitleModel",
+            Command::SetAutoTitles { .. } => "SetAutoTitles",
             Command::CheckUpdate => "CheckUpdate",
             Command::Update => "Update",
             Command::OwnKey { .. } => "OwnKey",
@@ -979,6 +995,10 @@ impl Command {
             | Command::SignOut
             | Command::RotationSaved
             | Command::CopyRotation
+            | Command::DownloadTitleModel
+            | Command::CancelTitleDownload
+            | Command::RemoveTitleModel
+            | Command::SetAutoTitles { .. }
             | Command::CheckUpdate
             | Command::Update
             | Command::OwnKey { .. }

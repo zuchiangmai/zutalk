@@ -4,7 +4,7 @@ import type { SearchHit } from '$proto/SearchHit';
 import type { SearchHitKind } from '$proto/SearchHitKind';
 import { useQuery } from '../bus/query';
 import { go } from '../bus/route';
-import { langName, t, word } from '../bus/words';
+import { langName, t, when, word } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Tag } from '../ds/primitives';
 
@@ -238,10 +238,10 @@ export function CommandPalette({ open, recentRows = [], onClose }: CommandPalett
   const titleById = useMemo(() => {
     const map = new Map<string, string>();
     for (const row of recentRows) {
-      map.set(row.id, row.title || row.preview || t('untitled'));
+      map.set(row.id, row.title || when(row.started));
     }
     for (const row of recentTitlesQuery.data?.rows ?? []) {
-      map.set(row.id, row.title || row.preview || t('untitled'));
+      map.set(row.id, row.title || when(row.started));
     }
     for (const hit of hits) {
       if (hit.kind === 'Title' && hit.snippet && !map.has(hit.recording_id)) {

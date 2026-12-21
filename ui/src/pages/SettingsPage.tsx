@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import type { Command } from '$proto/Command';
 import type { Quality } from '$proto/Quality';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
@@ -28,7 +29,7 @@ import {
 import { Icon } from '../ds/icons';
 import { DiagnosticButton, DiagnosticResult } from '../shell/DiagnosticExport';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
-import { keyFromView } from '../ds/stateView';
+import { keyFromView, titleModelInstalled } from '../ds/stateView';
 import { captionLanesFor, captionLimit, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
 
 /** All four audio retention policies exposed by Settings (null = forever, 30d, 7d, 0 = delete after refined). */
@@ -106,6 +107,9 @@ export type SettingsViewProps = {
   onOpenKnowledge: () => void;
   onDiagnose: () => void;
   onToggleOverlay: () => void;
+  onTitleModel: (command: Extract<Command, {
+    do: 'DownloadTitleModel' | 'CancelTitleDownload' | 'RemoveTitleModel' | 'SetAutoTitles';
+  }>) => void;
   onCheckUpdate?: () => void;
   onUpdate: () => void;
   onOpenOutbound?: () => void;
@@ -136,6 +140,7 @@ export function SettingsView({
   onOpenKnowledge,
   onDiagnose,
   onToggleOverlay,
+  onTitleModel,
   onCheckUpdate = () => {},
   onUpdate,
   onOpenOutbound,
@@ -177,6 +182,8 @@ export function SettingsView({
   const updateBlocked = recording || importing;
 
   const showAll = section === 'all';
+  const model = state.title_model;
+  const installed = titleModelInstalled(model);
   const limit = captionLimit(state, nowMs);
   const lowMinutes = lowQuotaMinutes(state, nowMs);
   const streams = captionLanesFor(state.setup.shown);
@@ -392,6 +399,51 @@ export function SettingsView({
                 onChange={onThemeChange}
               />
             </div>
+          </section>
+
+          <section className="group">
+            <h2 className="h">{t('titles.local')}</h2>
+            {model === 'Unsupported' ? (
+              <div className="line">{t('titles.unsupported')}</div>
+            ) : (
+              <div className="line">
+                <span className="grow">{t('titles.model')}</span>
+                {(installed || model === 'Failed') && (
+                  <InlineConfirm
+                    label={t('titles.remove')}
+                    confirmLabel={t('titles.confirm_remove')}
+                    onConfirm={() => onTitleModel({ do: 'RemoveTitleModel' })}
+                  />
+                )}
+                {model === 'Downloading' ? (
+                  <>
+                    <span role="status">{t('titles.downloading')}</span>
+                    <Pill onClick={() => onTitleModel({ do: 'CancelTitleDownload' })}>
+                      {t('reader.cancel')}
+                    </Pill>
+                  </>
+                ) : !installed && (
+                  <>
+                    {model === 'Failed' && <span role="status">{t('titles.download_failed')}</span>}
+                    <Pill onClick={() => onTitleModel({ do: 'DownloadTitleModel' })}>
+                      <Icon name="download" size="s" />
+                      {model === 'Failed' ? t('city.retry') : t('titles.download')}
+                    </Pill>
+                  </>
+                )}
+              </div>
+            )}
+            {installed && (
+              <div className="line">
+                <span className="grow">{t('titles.automatic')}</span>
+                <Seg
+                  options={onOffOptions}
+                  value={model === 'Ready' ? 'on' : 'off'}
+                  ariaLabel={t('titles.automatic')}
+                  onChange={(value) => onTitleModel({ do: 'SetAutoTitles', enabled: value === 'on' })}
+                />
+              </div>
+            )}
           </section>
 
           <section className="group">
@@ -761,6 +813,7 @@ export function SettingsPage({ section = 'all', nowMs }: { section?: SettingsSec
       onOpenKnowledge={() => go({ page: 'knowledge' })}
       onDiagnose={() => void diagnose()}
       onToggleOverlay={() => setOverlay(!overlayOpen)}
+      onTitleModel={(command) => void send(command)}
       onCheckUpdate={() => void send({ do: 'CheckUpdate' })}
       onUpdate={() => void send({ do: 'Update' })}
       onOpenOutbound={() => go({ page: 'outbound' })}

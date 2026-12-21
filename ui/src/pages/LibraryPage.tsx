@@ -20,6 +20,7 @@ import {
   useQueries,
   useQuery,
   useSource,
+  when,
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
@@ -402,10 +403,10 @@ export function LibraryView({
                         <button
                           type="button"
                           className="lrow-title-btn"
-                          title={row.title || row.preview || t('untitled')}
+                          title={row.title || when(row.started)}
                           onClick={() => onOpenRecording(row.id)}
                         >
-                          <span className="lrow-t">{row.title || row.preview || t('untitled')}</span>
+                          <span className="lrow-t">{row.title || when(row.started)}</span>
                         </button>
                         {row.tags.length > 0 ? (
                           <div className="lrow-s lrow-tags">

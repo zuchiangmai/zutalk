@@ -13,7 +13,8 @@ import type { Said } from '$proto/Said';
 import type { Writing } from '$proto/Writing';
 import { EMPTY } from '../dev/mock';
 import { type Bus, flushPendingSignals, noticesSource, overviewSource, resetChannel, startBus } from '../src/bus/channel';
-import { ui } from '../src/bus/words';
+import { ui, when } from '../src/bus/words';
+import { routeSource } from '../src/bus/route';
 import { parseLineIndex, READER_FONT_STORAGE_KEY, ReaderPage, ReaderView, REFINE_STEPS, refineStepIndex } from '../src/pages/ReaderPage';
 import { FileArchiveView } from '../src/pages/FileArchiveCard';
 import { ResultPage } from '../src/pages/ResultPage';
@@ -414,6 +415,48 @@ describe('Just-saved reader refine states', () => {
 });
 
 describe('ReaderPage virtualization, inline edits, notes, and confirmable actions', () => {
+  it('uses the date instead of transcript content as the empty title placeholder', async () => {
+    const recording = makeRecording();
+    recording.row.title = '';
+    recording.row.title_by = 'None';
+    recording.row.preview = 'Private opening words';
+    const harness = createTestBus({ recording, totalLines: 8 });
+    stopBus = startBus(harness.bus);
+    render(<ReaderPage id={recording.row.id} />);
+    expect(await screen.findByPlaceholderText(when(recording.row.started))).toBeTruthy();
+    expect(screen.queryByPlaceholderText(recording.row.preview)).toBeNull();
+    expect(harness.sent).toEqual([]);
+  });
+
+  it('retains saved candidates and only offers local generation when the model is installed', async () => {
+    const recording = makeRecording({ title_candidates: [{ by: 'Ai', text: 'Saved suggestion' }] });
+    const harness = createTestBus({ recording, totalLines: 8 });
+    stopBus = startBus(harness.bus);
+    render(<ReaderPage id={recording.row.id} />);
+    const menu = await screen.findByRole('button', { name: 'Pick another title' });
+    fireEvent.click(menu);
+    expect(screen.getByText('Saved suggestion')).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Generate Locally' })).toBeNull();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Title Settings…' }));
+    expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'general' });
+    expect(harness.sent).toEqual([]);
+    for (const title_model of ['Manual', 'Ready'] as const) {
+      act(() => {
+        harness.emit({ kind: 'State', is: { ...EMPTY, title_model } });
+      });
+      fireEvent.click(menu);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Generate Locally' }));
+      expect(harness.sent.pop()).toEqual({ do: 'GenerateTitle', id: recording.row.id });
+    }
+    act(() => {
+      harness.emit({ kind: 'State', is: { ...EMPTY, title_model: 'Unsupported' } });
+    });
+    fireEvent.click(menu);
+    expect(screen.getByText('Saved suggestion')).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Generate Locally' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: 'Title Settings…' })).toBeNull();
+  });
+
   it('still waits for duration when the same recording is reopened from the sidebar after Stop', async () => {
     const rec = makeRecording();
     const recording = makeRecording({ row: { ...rec.row, draft: true, length_ms: 0 }, take: 0,

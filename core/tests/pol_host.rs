@@ -1,5 +1,6 @@
 use crate::common;
 use crate::hub::{App, ME, STORE, config_on, store, wav};
+use crate::knowledge::{forbid_cloud_titles, generated, local_titles};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -10,6 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zu::{SecretKey, Value, auth};
+use zutalk_core::ai::titles::TitleModelStatus;
 use zutalk_core::app::hub::Config;
 use zutalk_core::app::proto::{Command, HostState, RefineStatus, Setup};
 use zutalk_core::record::shelf::TitleBy;
@@ -24,7 +26,6 @@ struct PolCalls {
     settled: Vec<(String, i64)>,
     uploads: Vec<(usize, bool)>,
     jobs: usize,
-    titles: usize,
     translates: usize,
 }
 
@@ -138,40 +139,7 @@ async fn mock_pol_host(calls: Arc<Mutex<PolCalls>>) -> MockServer {
             .await;
     }
 
-    {
-        let calls = calls.clone();
-        let origin = origin.clone();
-        Mock::given(method("POST"))
-            .and(path("/.well-known/zu-svc/zutalk/titles"))
-            .respond_with(move |req: &Request| {
-                verify_zu_auth(req, &origin);
-                let Value::Map(args) = Value::decode(&req.body).expect("DRISL titles args") else {
-                    panic!("expected map");
-                };
-                let Some(Value::Str(excerpt)) = args.get("excerpt") else {
-                    panic!("missing excerpt");
-                };
-                assert!(!excerpt.trim().is_empty());
-                calls.lock().expect("lock").titles += 1;
-                let tag = Value::Map(BTreeMap::from([
-                    ("label".into(), Value::Str("清迈".into())),
-                    ("atMs".into(), Value::Int(200)),
-                ]));
-                drisl_reply(Value::Map(BTreeMap::from([
-                    (
-                        "titles".into(),
-                        Value::List(vec![
-                            Value::Str("清迈 Zuzalu 讨论".into()),
-                            Value::Str("Zuzalu Chiang Mai".into()),
-                        ]),
-                    ),
-                    ("tags".into(), Value::List(vec![tag])),
-                    ("model".into(), Value::Str("deepseek-flash".into())),
-                ])))
-            })
-            .mount(&server)
-            .await;
-    }
+    forbid_cloud_titles(&server).await;
 
     {
         let calls = calls.clone();
@@ -334,13 +302,19 @@ async fn pol_host_live_recording_settles_draft_and_titles_then_manual_refine_wri
     });
 
     let dir = tempfile::tempdir().expect("data dir");
+    let title_model = local_titles(|sample| {
+        assert!(sample.text.contains("Zuzalu"));
+        generated(&["Zuzalu 讨论"], &[("Zuzalu", 200)])
+    });
     let cfg = Config {
+        title_model: Some(title_model.clone()),
+        openrouter: format!("{}/api/v1", pol.uri()),
         realtime: realtime.clone(),
         rooms: rooms_origin.clone(),
         ..config_on(dir.path(), &pol.uri())
     };
     let mut app = App::with(cfg);
-    app.until(|s| s.left == Some(720_000)).await;
+    app.until(|s| s.left == Some(720_000) && s.title_model == TitleModelStatus::Ready).await;
 
     let setup = Setup {
         spoken: vec!["en".into()],
@@ -382,8 +356,8 @@ async fn pol_host_live_recording_settles_draft_and_titles_then_manual_refine_wri
     assert!(settled_view.row.draft);
     assert_eq!(settled_view.take, 0);
     assert_eq!(settled_view.refine, RefineStatus::Draft { why: None });
-    assert_eq!(settled_view.row.title, "清迈 Zuzalu 讨论");
-    assert!(settled_view.row.tags.iter().any(|t| t.label == "清迈"));
+    assert_eq!(settled_view.row.title, "Zuzalu 讨论");
+    assert!(settled_view.row.tags.iter().any(|t| t.label == "Zuzalu"));
 
     {
         let snap = calls.lock().expect("lock");
@@ -394,13 +368,17 @@ async fn pol_host_live_recording_settles_draft_and_titles_then_manual_refine_wri
         assert_eq!(snap.settled[0].0, "sess-pol-1");
         assert!(snap.settled[0].1 >= 1);
         assert!(snap.uploads.is_empty(), "live draft on pol host must NOT auto-upload");
-        assert!(snap.titles >= 1);
     }
 
     ws_task.abort();
     drop(app);
 
-    let app2 = App::with(Config { rooms: rooms_origin, ..config_on(dir.path(), &pol.uri()) });
+    let app2 = App::with(Config {
+        title_model: Some(title_model),
+        openrouter: format!("{}/api/v1", pol.uri()),
+        rooms: rooms_origin,
+        ..config_on(dir.path(), &pol.uri())
+    });
     app2.wait_library(|rows| rows.iter().any(|r| r.id == rec_id)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
@@ -426,6 +404,14 @@ async fn pol_host_live_recording_settles_draft_and_titles_then_manual_refine_wri
         Some("Zuzalu 在清迈。")
     );
 
+    pol.verify().await;
+    for request in pol.received_requests().await.unwrap() {
+        let title = settled_view.row.title.as_bytes();
+        assert!(
+            !request.body.windows(title.len()).any(|bytes| bytes == title),
+            "local title must not be reused as cloud context"
+        );
+    }
     let snap = calls.lock().expect("lock");
     assert!(!snap.uploads.is_empty());
     assert!(snap.jobs >= 1);
@@ -610,8 +596,20 @@ async fn pol_host_import_waits_for_manual_transcription_even_after_restart() {
     let pol = mock_pol_host(calls.clone()).await;
 
     let dir = tempfile::tempdir().expect("data dir");
-    let mut app = App::with(config_on(dir.path(), &pol.uri()));
-    app.until(|s| s.left == Some(720_000)).await;
+    let local_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tap = local_calls.clone();
+    let title_model = local_titles(move |sample| {
+        assert!(sample.text.contains("Zuzalu"));
+        tap.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        generated(&["Imported discussion"], &[("Zuzalu", 200)])
+    });
+    let config = || Config {
+        title_model: Some(title_model.clone()),
+        openrouter: format!("{}/api/v1", pol.uri()),
+        ..config_on(dir.path(), &pol.uri())
+    };
+    let mut app = App::with(config());
+    app.until(|s| s.left == Some(720_000) && s.title_model == TitleModelStatus::Ready).await;
 
     let setup = Setup {
         spoken: vec!["en".into()],
@@ -632,17 +630,43 @@ async fn pol_host_import_waits_for_manual_transcription_even_after_restart() {
     assert!(app.recording(&id).await.unwrap().row.draft);
     drop(app);
 
-    let mut app = App::with(config_on(dir.path(), &pol.uri()));
-    app.until(|s| s.left == Some(720_000)).await;
+    let mut app = App::with(config());
+    app.until(|s| s.left == Some(720_000) && s.title_model == TitleModelStatus::Ready).await;
     app.wait_library(|rows| rows.iter().any(|r| r.id == id && r.audio && r.draft)).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(calls.lock().unwrap().uploads.is_empty(), "restart submitted audio");
     app.send(Command::Refine { id: id.clone() });
-    let rows = app.wait_library(|rows| rows.iter().any(|r| !r.draft && !r.tags.is_empty())).await;
-    let rec_id = rows[0].id.clone();
-    let imported_view = app.recording(&rec_id).await.expect("imported recording view");
+    app.wait_library(|rows| rows.iter().any(|r| r.id == id && !r.draft)).await;
+    app.wait_progress(|p| p.refine.is_none() && p.title.is_none()).await;
+    let rec_id = id;
+    let protected = app.recording(&rec_id).await.expect("imported recording view");
+    assert_eq!(protected.row.title_by, TitleBy::File);
+    assert!(!protected.row.title.is_empty());
+    assert!(protected.row.tags.is_empty());
+    assert!(!protected.title_candidates.iter().any(|c| c.by == TitleBy::Ai));
+    assert_eq!(local_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    app.send(Command::GenerateTitle { id: rec_id.clone() });
+    let imported_view = app
+        .wait_recording(&rec_id, |v| {
+            v.is_some_and(|r| r.row.tags.iter().any(|t| t.label == "Zuzalu"))
+        })
+        .await
+        .expect("explicit title request");
+    assert_eq!(local_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(imported_view.row.title, protected.row.title);
     assert_eq!(imported_view.row.title_by, TitleBy::File);
-    assert!(imported_view.title_candidates.iter().any(|c| c.by == TitleBy::Ai));
+    assert!(
+        imported_view
+            .title_candidates
+            .iter()
+            .any(|c| c.by == TitleBy::Ai && c.text == "Imported discussion")
+    );
+    assert!(
+        imported_view
+            .title_candidates
+            .iter()
+            .any(|c| c.by == TitleBy::File && c.text == protected.row.title)
+    );
 
     let chunk = app.transcript(&rec_id, Some(1), 0).await;
     assert_eq!(chunk.lines.len(), 1);
@@ -652,11 +676,11 @@ async fn pol_host_import_waits_for_manual_transcription_even_after_restart() {
         Some("Zuzalu 在清迈。")
     );
 
+    pol.verify().await;
     let snap = calls.lock().expect("lock");
     assert!(!snap.uploads.is_empty());
     assert!(snap.jobs >= 1);
     assert!(snap.translates >= 1);
-    assert!(snap.titles >= 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1560,25 +1584,7 @@ async fn unsettled_half_line_settles_as_live_draft_and_progress_resets_retry_bac
             .mount(&pol)
             .await;
     }
-    {
-        let origin = origin.clone();
-        Mock::given(method("POST"))
-            .and(path("/.well-known/zu-svc/zutalk/titles"))
-            .respond_with(move |req: &Request| {
-                verify_zu_auth(req, &origin);
-                let tag = Value::Map(BTreeMap::from([
-                    ("label".into(), Value::Str("现场".into())),
-                    ("atMs".into(), Value::Int(120)),
-                ]));
-                drisl_reply(Value::Map(BTreeMap::from([
-                    ("titles".into(), Value::List(vec![Value::Str("未封口半句现场稿".into())])),
-                    ("tags".into(), Value::List(vec![tag])),
-                    ("model".into(), Value::Str("deepseek-flash".into())),
-                ])))
-            })
-            .mount(&pol)
-            .await;
-    }
+    forbid_cloud_titles(&pol).await;
     {
         let calls = calls.clone();
         let origin = origin.clone();
@@ -1717,8 +1723,16 @@ async fn unsettled_half_line_settles_as_live_draft_and_progress_resets_retry_bac
     });
 
     let dir = tempfile::tempdir().expect("data dir");
-    let mut app = App::with(Config { realtime, ..config_on(dir.path(), &pol.uri()) });
-    app.until(|s| s.left == Some(720_000)).await;
+    let mut app = App::with(Config {
+        realtime,
+        title_model: Some(local_titles(|sample| {
+            assert!(sample.text.contains("Speaking"));
+            generated(&["未封口半句现场稿"], &[("现场", 120)])
+        })),
+        openrouter: format!("{}/api/v1", pol.uri()),
+        ..config_on(dir.path(), &pol.uri())
+    });
+    app.until(|s| s.left == Some(720_000) && s.title_model == TitleModelStatus::Ready).await;
     app.send(Command::Setup {
         setup: Setup {
             spoken: vec!["en".into()],
@@ -1745,6 +1759,7 @@ async fn unsettled_half_line_settles_as_live_draft_and_progress_resets_retry_bac
         .await
         .expect("settled live draft");
     assert!(settled.row.draft);
+    assert_eq!(settled.row.title, "未封口半句现场稿");
     assert_eq!(settled.take, 0);
     assert_eq!(settled.refine, RefineStatus::Draft { why: None });
     let draft_chunk = app.transcript(&rec_id, Some(0), 0).await;
@@ -1778,6 +1793,7 @@ async fn unsettled_half_line_settles_as_live_draft_and_progress_resets_retry_bac
         "25 lines must split into 20+5 batches and retry only the uncheckpointed 5-line batch"
     );
     assert_eq!(calls.lock().expect("lock").jobs, 1, "audio must not be re-transcribed on retry");
+    pol.verify().await;
     let again_logs = app.seen.of("job.again");
     let write_agains: Vec<_> =
         again_logs.iter().filter(|l| l.text("kind") == Some("write")).collect();

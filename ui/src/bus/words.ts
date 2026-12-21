@@ -64,8 +64,15 @@ export const clock = (ms: number) => {
   return `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${String(s % 60).padStart(2, '0')}`;
 };
 
-export const when = (ms: number, lang = langCell.getSnapshot()) =>
-  new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(ms);
+let dateFormat: { lang: string; formatter: Intl.DateTimeFormat } | undefined;
+
+/** Format the recording time without building a new formatter for every untitled row. */
+export function when(ms: number, lang = langCell.getSnapshot()): string {
+  if (!dateFormat || dateFormat.lang !== lang) {
+    dateFormat = { lang, formatter: new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }) };
+  }
+  return dateFormat.formatter.format(ms);
+}
 
 /** Formats a local `YYYY-MM` bucket into a readable month label in `lang`. */
 export function formatMonth(ym: string, lang = langCell.getSnapshot()): string {

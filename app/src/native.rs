@@ -230,3 +230,29 @@ pub async fn output(app: AppHandle, action: Value) -> Result<(), &'static str> {
 pub fn shutdown() {
     unsafe { zt_captions_end() }
 }
+
+#[cfg(target_arch = "aarch64")]
+pub fn title_model(
+    data: &std::path::Path,
+) -> Option<Arc<dyn zutalk_core::ai::titles::LocalTitles>> {
+    unsafe extern "C" {
+        fn zt_titles_supported() -> bool;
+        fn zt_titles_available() -> bool;
+    }
+    if !unsafe { zt_titles_supported() } {
+        return None;
+    }
+    let executable = std::env::current_exe().ok()?;
+    let path = executable.parent()?.parent()?.join("Helpers/zutalk-title");
+    #[cfg(debug_assertions)]
+    let path = if path.is_file() {
+        path
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/title-helper/zutalk-title")
+    };
+    path.is_file().then(|| {
+        Arc::new(zutalk_core::ai::titles::Qwen::new(data, path, || unsafe {
+            zt_titles_available()
+        })) as Arc<dyn zutalk_core::ai::titles::LocalTitles>
+    })
+}

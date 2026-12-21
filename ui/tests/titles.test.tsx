@@ -221,9 +221,8 @@ describe('ReaderView titles, tag jump, and remember term', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: /Valdrada and mirror cities/ }));
     expect(onPickTitle).toHaveBeenCalledWith('Valdrada and mirror cities', 'Ai');
 
-    // Re-open popover and click Regenerate.
     fireEvent.click(screen.getByRole('button', { name: 'Pick another title' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Generate Locally' }));
     expect(onGenerateTitle).toHaveBeenCalledTimes(1);
 
     // Hand-written title drops .auto class; titling progress displays subtle loading tag.

@@ -36,7 +36,7 @@ import {
 } from '../bus';
 import { Icon } from '../ds/icons';
 import { InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
-import { findWriting, refineStatusView } from '../ds/stateView';
+import { findWriting, refineStatusView, titleModelInstalled } from '../ds/stateView';
 import { quotaLimit } from '../bus/quota';
 import { FileArchiveCard } from './FileArchiveCard';
 import { RecordingOverview } from './RecordingOverview';
@@ -124,6 +124,7 @@ export type ReaderViewProps = {
   onChangeTitle: (text: string) => void;
   onPickTitle?: (title: string, by: TitleBy) => void;
   onGenerateTitle?: () => void;
+  onOpenTitleSettings?: () => void;
   onEditLine: (key: string, language: string, text: string) => void;
   onEditSpeaker: (label: string, name: string) => void;
   onAddNote: (
@@ -163,6 +164,7 @@ export function ReaderView({
   onChangeTitle,
   onPickTitle,
   onGenerateTitle,
+  onOpenTitleSettings,
   onEditLine,
   onEditSpeaker,
   onAddNote,
@@ -364,6 +366,7 @@ export function ReaderView({
   };
 
   const isTitling = progressTitle?.id === row.id;
+  const titleAction = onGenerateTitle ?? onOpenTitleSettings;
 
   const handleLoadedLines = useCallback(
     (lines: [string, Said][]) => {
@@ -457,14 +460,14 @@ export function ReaderView({
           className={row.title_by === 'Hand' ? 'title' : 'title auto'}
           type="text"
           aria-label={t('title')}
-          placeholder={row.preview || t('untitled')}
+          placeholder={when(row.started)}
           value={titleDraft}
           onChange={(e) => setTitleDraft(e.target.value)}
           onBlur={commitTitle}
           onKeyDown={onTitleKeyDown}
         />
         {isTitling && <Tag>{t('step.titling')}</Tag>}
-        {canManage && (onPickTitle || onGenerateTitle) && (
+        {canManage && (titleAction || (onPickTitle && recording.title_candidates.length > 0)) && (
           <button
             type="button"
             className="icon-btn"
@@ -557,7 +560,7 @@ export function ReaderView({
                   {t('titles.empty_candidates')}
                 </div>
               )}
-              {onGenerateTitle && (
+              {titleAction && (
                 <>
                   <hr />
                   <button
@@ -567,11 +570,11 @@ export function ReaderView({
                     disabled={isTitling}
                     onClick={() => {
                       setOpenMenu(null);
-                      onGenerateTitle();
+                      titleAction();
                     }}
                   >
-                    <Icon name="sparkles" size="s" />
-                    {isTitling ? t('step.titling') : t('titles.regenerate')}
+                    <Icon name={onGenerateTitle ? 'sparkles' : 'settings'} size="s" />
+                    {isTitling ? t('step.titling') : onGenerateTitle ? t('titles.regenerate') : t('titles.settings')}
                   </button>
                 </>
               )}
@@ -987,6 +990,8 @@ export function ReaderPage({ id, tab, take, lineKey, justSaved, hostEvent }: Rea
   const recQuery = useQuery({ view: 'Recording', id });
 
   const recording = recQuery.data;
+  const model = state?.title_model ?? 'Unsupported';
+  const installed = titleModelInstalled(model);
   const overview = useQuery(recording?.row?.length_ms && session?.id !== id
     ? { view: 'Overview', id, take: take ?? recording.take } : null);
   if (!recording || !recording.row) {
@@ -1044,7 +1049,10 @@ export function ReaderPage({ id, tab, take, lineKey, justSaved, hostEvent }: Rea
       highlightLineKey={lineKey ?? null}
       onChangeTitle={(text) => void send({ do: 'Change', id, change: { what: 'Title', text } })}
       onPickTitle={(title, by) => void send({ do: 'PickTitle', id, title, by })}
-      onGenerateTitle={() => void send({ do: 'GenerateTitle', id })}
+      onGenerateTitle={installed && !session ? () => void send({ do: 'GenerateTitle', id }) : undefined}
+      onOpenTitleSettings={!installed && model !== 'Unsupported'
+        ? () => go({ page: 'settings', section: 'general' })
+        : undefined}
       onEditLine={(key, language, text) =>
         void send({ do: 'Change', id, change: { what: 'Line', key, language, text } })
       }

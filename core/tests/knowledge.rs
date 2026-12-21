@@ -1,10 +1,10 @@
 //! P6-05 acceptance & privacy gate:
 //! 1. Book-club end-to-end flow: legacy `talk/term` migration -> topic CRUD & `.md` handout
 //!    extraction -> selected vs unselected topic context isolation across live WS, async Soniox,
-//!    and OpenRouter -> auto AI titles & tags -> 2-char & >=3-char `SearchHitKind::Tag` +
+//!    and OpenRouter -> automatic local titles & tags -> 2-char & >=3-char `SearchHitKind::Tag` +
 //!    `LibraryFilter.tag` -> hand title protection across subsequent `GenerateTitle`.
 //! 2. Quota-only async 403 refusal (`keys.async_refused`, `DECISIONS.md` #4) preserves the live
-//!    draft and still automatically titles the draft via OpenRouter.
+//!    draft and still automatically titles the draft on the device.
 //! 3. Real-disk `zutalk_log::files` byte-level privacy & observability audit across
 //!    `<data>/logs/*.jsonl`, `<data>/diagnose/**/*`, and `<data>/settings.json` verifying zero
 //!    leaks, required structured events, `stats.full == 0`, `refused == 0`, and `Tally <= 8192 B`.
@@ -12,6 +12,7 @@
 use crate::hub::{
     self, App, Asked, STORE, config, config_on, shelf, signed_in, soniox, store, tape,
 };
+use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -24,8 +25,10 @@ use std::sync::{
 use std::time::Duration;
 use tokio::time::timeout;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use zutalk_core::ai::titles::{GeneratedMeta, LocalTitles, ModelAction, TitleModelStatus};
 use zutalk_core::app::hub::{Config, Core, Outlet};
 use zutalk_core::app::proto::{
     Change, Command, LibraryFilter, Query, QueryValue, RecordingView, RefineStatus, SearchHitKind,
@@ -34,11 +37,70 @@ use zutalk_core::app::proto::{
 use zutalk_core::capture::tape as audio_tape;
 use zutalk_core::id::keys;
 use zutalk_core::knowledge::glossary::{self, Term};
+use zutalk_core::knowledge::title_excerpt::TitleExcerpt;
 use zutalk_core::knowledge::topic::{ALWAYS_TOPIC_ID, Topic, TopicFact, TranslationPair};
 use zutalk_core::live::lines::Line;
-use zutalk_core::record::shelf::{About, LINE, RECORDING, Said};
+use zutalk_core::record::shelf::{About, ContentTag, LINE, RECORDING, Said};
 
 const NOW: i64 = 1_800_000_000_000;
+
+pub(crate) fn local_titles(
+    generate: impl Fn(TitleExcerpt) -> GeneratedMeta + Send + Sync + 'static,
+) -> Arc<dyn LocalTitles> {
+    struct Local<F>(F);
+
+    impl<F: Fn(TitleExcerpt) -> GeneratedMeta + Send + Sync> LocalTitles for Local<F> {
+        fn manage(
+            &self,
+            action: ModelAction,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<TitleModelStatus, &'static str>> {
+            assert_eq!(action, ModelAction::Inspect);
+            Box::pin(async { Ok(TitleModelStatus::Ready) })
+        }
+
+        fn generate(
+            &self,
+            sample: TitleExcerpt,
+        ) -> BoxFuture<'_, Result<GeneratedMeta, &'static str>> {
+            Box::pin(async move {
+                assert!(!sample.text.is_empty());
+                Ok((self.0)(sample))
+            })
+        }
+    }
+
+    Arc::new(Local(generate))
+}
+
+pub(crate) fn generated(titles: &[&str], tags: &[(&str, u32)]) -> GeneratedMeta {
+    GeneratedMeta {
+        titles: titles.iter().map(|s| s.to_string()).collect(),
+        tags: tags
+            .iter()
+            .map(|&(label, at_ms)| ContentTag { label: label.to_owned(), at_ms })
+            .collect(),
+    }
+}
+
+pub(crate) async fn forbid_cloud_titles(server: &MockServer) {
+    Mock::given(path("/.well-known/zu-svc/zutalk/titles"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(0)
+        .mount(server)
+        .await;
+    Mock::given(path("/api/v1/chat/completions"))
+        .and(|req: &Request| {
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            body.pointer("/response_format/json_schema/name").and_then(Value::as_str)
+                != Some("translations")
+        })
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(1)
+        .expect(0)
+        .mount(server)
+        .await;
+}
 
 fn owned(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
@@ -188,90 +250,63 @@ async fn book_club_end_to_end_topics_context_titles_tags_and_search() {
     )
     .expect("seed legacy term 2");
 
-    // Stand-in Soniox Async HTTP + OpenRouter HTTP (dispatching translations vs titles).
     let asked_soniox = Asked::default();
     let stt = soniox(&asked_soniox).await;
 
     let asked_translate: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let asked_titles: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let title_calls = Arc::new(AtomicUsize::new(0));
-    let translate_tap = asked_translate.clone();
-    let titles_tap = asked_titles.clone();
     let title_calls_tap = title_calls.clone();
-
+    let title_model = local_titles(move |sample| {
+        assert!(sample.text.contains("Zuzalu"));
+        assert!(!sample.text.contains("PRIVATE_FINANCE"));
+        if title_calls_tap.fetch_add(1, Ordering::SeqCst) == 0 {
+            generated(
+                &["读书会：看不见的城第三夜", "瓦尔德拉达与记忆里的城"],
+                &[("押金", 200), ("读书会讨论", 600), ("瓦尔德拉达", 900)],
+            )
+        } else {
+            generated(
+                &["重生成的读书会候选标题", "湖中倒影之城讨论"],
+                &[("押金", 200), ("读书会讨论", 600), ("湖中倒影", 900)],
+            )
+        }
+    });
+    let translate_tap = asked_translate.clone();
     let openrouter = MockServer::start().await;
+    forbid_cloud_titles(&openrouter).await;
     Mock::given(method("POST"))
         .and(path("/api/v1/chat/completions"))
         .respond_with(move |req: &Request| {
-            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-            let schema_name = body
-                .pointer("/response_format/json_schema/name")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if schema_name == "recording_titles_and_tags" {
-                titles_tap.lock().unwrap().push(body);
-                let call = title_calls_tap.fetch_add(1, Ordering::SeqCst);
-                let payload = if call == 0 {
-                    json!({
-                        "titles": [
-                            "读书会：看不见的城第三夜",
-                            "瓦尔德拉达与记忆里的城"
-                        ],
-                        "tags": [
-                            { "label": "押金", "at_ms": 200 },
-                            { "label": "读书会讨论", "at_ms": 600 },
-                            { "label": "瓦尔德拉达", "at_ms": 900 }
-                        ]
-                    })
-                } else {
-                    json!({
-                        "titles": [
-                            "重生成的读书会候选标题",
-                            "湖中倒影之城讨论"
-                        ],
-                        "tags": [
-                            { "label": "押金", "at_ms": 200 },
-                            { "label": "读书会讨论", "at_ms": 600 },
-                            { "label": "湖中倒影", "at_ms": 900 }
-                        ]
-                    })
-                };
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "choices": [{
-                        "finish_reason": "stop",
-                        "message": { "content": payload.to_string() }
-                    }]
-                }))
-            } else {
-                translate_tap.lock().unwrap().push(body);
-                let reply = json!({
-                    "lines": [{
-                        "id": 0,
-                        "unclear": false,
-                        "facts": [],
-                        "to": { "zh": "今晚读书会聊《看不见的城》与瓦尔德拉达。" }
-                    }]
-                });
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "choices": [{
-                        "finish_reason": "stop",
-                        "message": { "content": reply.to_string() }
-                    }]
-                }))
-            }
+            let body: Value = req.body_json().expect("translation request");
+            translate_tap.lock().unwrap().push(body);
+            let reply = json!({
+                "lines": [{
+                    "id": 0,
+                    "unclear": false,
+                    "facts": [],
+                    "to": { "zh": "今晚读书会聊《看不见的城》与瓦尔德拉达。" }
+                }]
+            });
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "content": reply.to_string() }
+                }]
+            }))
         })
         .mount(&openrouter)
         .await;
 
     let realtime = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
     let cfg = Config {
+        title_model: Some(title_model),
         soniox: format!("{}/v1", stt.uri()),
         openrouter: format!("{}/api/v1", openrouter.uri()),
         realtime: format!("ws://{}", realtime.local_addr().expect("ws addr")),
         ..config(dir.path())
     };
     let mut app = App::with(cfg);
-    app.until(|s| s.me.is_some()).await;
+    app.until(|s| s.me.is_some() && s.title_model == TitleModelStatus::Ready).await;
 
     // Verify legacy `talk/term` migrated automatically into pinned `always` topic.
     let always = match app.query(Query::Topic { id: ALWAYS_TOPIC_ID.into() }).await.unwrap().value {
@@ -457,13 +492,7 @@ async fn book_club_end_to_end_topics_context_titles_tags_and_search() {
         assert!(!translate_dump.contains(secret), "OpenRouter translate leaked `{secret}`");
     }
 
-    // Verify OpenRouter titles request enforced zero data retention.
-    let title_req = asked_titles.lock().unwrap()[0].clone();
-    assert_eq!(title_req.pointer("/provider/zdr"), Some(&json!(true)));
-    assert_eq!(title_req.pointer("/provider/data_collection"), Some(&json!("deny")));
-    assert_eq!(title_req.pointer("/provider/require_parameters"), Some(&json!(true)));
-    assert_eq!(title_req.pointer("/provider/allow_fallbacks"), Some(&json!(false)));
-    assert_eq!(title_req.pointer("/provider/only"), Some(&json!(["amazon-bedrock"])));
+    assert_eq!(title_calls.load(Ordering::SeqCst), 1);
 
     // 5. Verify Query::Search hits both 2-char ("押金") and >=3-char ("读书会讨论") Tag hits,
     //    and Query::LibraryRecent filters accurately by LibraryFilter.tag.
@@ -538,12 +567,14 @@ async fn book_club_end_to_end_topics_context_titles_tags_and_search() {
         .expect("regenerated candidates & tags");
     assert_eq!(after_regen.row.title, "我手写的读书会标题");
     assert_eq!(after_regen.row.title_by, TitleBy::Hand);
+    assert_eq!(title_calls.load(Ordering::SeqCst), 2);
+    openrouter.verify().await;
     assert!(after_regen.title_candidates.iter().any(|c| c.text == "重生成的读书会候选标题"));
     assert_eq!(app.seen.refused(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn quota_async_refusal_still_titles_draft_with_openrouter() {
+async fn quota_async_refusal_still_titles_draft_locally() {
     let _store = STORE.lock().await;
     store(true);
     let dir = tempfile::tempdir().expect("tempdir");
@@ -595,28 +626,22 @@ async fn quota_async_refusal_still_titles_draft_with_openrouter() {
         .mount(&refusing_soniox)
         .await;
 
-    // OpenRouter accepts granted key and titles the live draft automatically!
     let openrouter = MockServer::start().await;
-    let payload = json!({
-        "titles": ["第三夜读书会草稿标题", "押金与读书会安排"],
-        "tags": [{ "label": "第三夜", "at_ms": 500 }, { "label": "押金", "at_ms": 1_500 }]
-    });
-    Mock::given(method("POST"))
-        .and(path("/api/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{
-                "finish_reason": "stop",
-                "message": { "content": payload.to_string() }
-            }]
-        })))
-        .mount(&openrouter)
-        .await;
-
+    forbid_cloud_titles(&our_server).await;
+    forbid_cloud_titles(&openrouter).await;
     let mut app = App::with(Config {
+        title_model: Some(local_titles(|sample| {
+            assert!(sample.text.contains("押金"));
+            generated(
+                &["第三夜读书会草稿标题", "押金与读书会安排"],
+                &[("第三夜", 500), ("押金", 1_500)],
+            )
+        })),
         soniox: format!("{}/v1", refusing_soniox.uri()),
         openrouter: format!("{}/api/v1", openrouter.uri()),
         ..config_on(dir.path(), &our_server.uri())
     });
+    app.until(|s| s.title_model == TitleModelStatus::Ready).await;
 
     app.wait_library(|rows| rows.iter().any(|r| r.id == rec_id && r.draft)).await;
     app.send(Command::Refine { id: rec_id.into() });
@@ -633,6 +658,8 @@ async fn quota_async_refusal_still_titles_draft_with_openrouter() {
         .await
         .expect("draft titled despite Soniox async 403 refusal");
 
+    our_server.verify().await;
+    assert!(openrouter.received_requests().await.unwrap().is_empty());
     assert_eq!(view.row.title, "第三夜读书会草稿标题");
     assert_eq!(view.row.title_by, TitleBy::Ai);
     assert!(view.row.tags.iter().any(|t| t.label == "押金"));
@@ -694,53 +721,36 @@ async fn knowledge_and_ai_titles_never_leak_to_logs_diagnose_or_settings() {
     let asked_soniox = Asked::default();
     let stt = soniox(&asked_soniox).await;
 
-    let ai_title_for_mock = ai_title_sentinel.to_string();
-    let ai_cand_for_mock = ai_cand_sentinel.to_string();
-    let ai_tag_for_mock = ai_tag_sentinel.to_string();
+    let title_model = local_titles(move |_| {
+        generated(&[ai_title_sentinel, ai_cand_sentinel], &[(ai_tag_sentinel, 200)])
+    });
     let openrouter = MockServer::start().await;
+    forbid_cloud_titles(&openrouter).await;
+    let reply = json!({
+        "lines": [{ "id": 0, "unclear": false, "facts": [], "to": { "zh": "翻译测试句。" } }]
+    });
     Mock::given(method("POST"))
         .and(path("/api/v1/chat/completions"))
-        .respond_with(move |req: &Request| {
-            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-            let schema_name = body
-                .pointer("/response_format/json_schema/name")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if schema_name == "recording_titles_and_tags" {
-                let payload = json!({
-                    "titles": [ai_title_for_mock, ai_cand_for_mock],
-                    "tags": [{ "label": ai_tag_for_mock, "at_ms": 200 }]
-                });
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "choices": [{
-                        "finish_reason": "stop",
-                        "message": { "content": payload.to_string() }
-                    }]
-                }))
-            } else {
-                let reply = json!({
-                    "lines": [{ "id": 0, "unclear": false, "facts": [], "to": { "zh": "翻译测试句。" } }]
-                });
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "choices": [{
-                        "finish_reason": "stop",
-                        "message": { "content": reply.to_string() }
-                    }]
-                }))
-            }
-        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": reply.to_string() }
+            }]
+        })))
+        .expect(1..)
         .mount(&openrouter)
         .await;
 
     let realtime = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
     let cfg = Config {
+        title_model: Some(title_model),
         soniox: format!("{}/v1", stt.uri()),
         openrouter: format!("{}/api/v1", openrouter.uri()),
         realtime: format!("ws://{}", realtime.local_addr().expect("ws addr")),
         ..config(data_dir.path())
     };
     let mut app = FileApp::start(&scope, cfg);
-    app.until(|s| s.me.is_some()).await;
+    app.until(|s| s.me.is_some() && s.title_model == TitleModelStatus::Ready).await;
 
     // 1. Save topic, import `.md` file from nested sentinel dir, and remember term.
     app.send(
@@ -884,6 +894,7 @@ async fn knowledge_and_ai_titles_never_leak_to_logs_diagnose_or_settings() {
     // Drop core and file-log guard so every event flushes cleanly to disk.
     drop(app);
     drop(guard);
+    openrouter.verify().await;
 
     // 4. Byte-scan `<data>/logs/*.jsonl`, `<data>/diagnose/**/*`, and `<data>/settings.json`.
     let sentinels = [

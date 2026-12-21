@@ -1,13 +1,13 @@
-//! Network and cloud background tasks (`cloud_bg` refinement, `title_bg` AI titling, quota/profile
+//! Network and cloud background tasks (`cloud_bg` refinement, quota/profile
 //! refresh, invite claim, identity creation, and hosted room slot publishing).
 
 use super::desk::Job;
 use super::local::{ProgressBook, ProgressLane, writing};
+use super::titling::{TitlePool, TitleTask};
 use super::{
     ActiveHost, Desk, IndexSync, REFINE_CITY_DEFAULT_JOBS, REFINE_MAX_JOBS, REFINE_OWN_JOBS,
     RecordingSealOutcome, clear_active_if_gen, clear_host_busy_if_idle, code, now, replace_signing,
 };
-use crate::ai::titles::{self, TitleAction, TitleInput};
 use crate::ai::write::{self, MAX_TRANSCRIBE_WAIT_MS};
 use crate::app::core::{Config, Voice};
 use crate::app::hub::Msg;
@@ -19,22 +19,21 @@ use crate::id::keys::{self, Chain, Ours, Secret, Service, Who};
 use crate::id::quota;
 use crate::knowledge::topic;
 use crate::live::frame::Frame;
-use crate::live::lines::Line;
 use crate::out::city::Filing;
 use crate::out::host::{self, HOST_ARM_POLL_MS, HOST_KEEPALIVE_MS, HOST_SLOT_MS, Write};
-use crate::record::shelf::{FILING, Shelf, TitleBy};
+use crate::record::shelf::{FILING, Shelf};
 use crate::record::takes::{RefineEvent, RefineFailure, RefineStatus, refine_step};
 use crate::rt::queue::Tx;
 use crate::rt::signal::{Reading, Register};
 use crate::rt::stats::Counter;
 use crate::rt::supervise::{End, Tree, again, again_wait_ms};
 use crate::view::query::ViewEngine;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 use zutalk_log::{Id, info, warn};
@@ -676,293 +675,6 @@ async fn host_slot_loop(
     }
 }
 
-pub(super) struct TitleTask {
-    pub id: String,
-    pub manual: bool,
-    pub shelf: Arc<Shelf>,
-    pub keys: Arc<Chain>,
-    pub http: reqwest::Client,
-    pub openrouter: String,
-    pub work_tree: Tree,
-    pub desk: Desk<Job>,
-    pub progress: Arc<ProgressBook>,
-    pub said: Voice,
-    pub next_seq: Arc<AtomicU64>,
-    pub jobs_done: Counter,
-    pub jobs_failed: Counter,
-}
-
-struct TitlePoolState {
-    active: usize,
-    titling: BTreeSet<String>,
-    queue: VecDeque<(TitleTask, tokio::time::Instant)>,
-}
-
-/// Bounded worker pool for background AI title/tag generation (`title_bg`), keeping at most
-/// `TITLE_AT_ONCE_JOBS` `job.titles` tasks spawned on `Tree`.
-pub(super) struct TitlePool {
-    limit: usize,
-    state: Mutex<TitlePoolState>,
-}
-
-impl TitlePool {
-    pub(super) fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit: limit.max(1),
-            state: Mutex::new(TitlePoolState {
-                active: 0,
-                titling: BTreeSet::new(),
-                queue: VecDeque::new(),
-            }),
-        })
-    }
-
-    pub(super) fn enqueue(self: &Arc<Self>, task: TitleTask) {
-        let mut to_spawn = Vec::new();
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if !state.titling.insert(task.id.clone()) {
-                return;
-            }
-            task.progress.queue(ProgressLane::Title, &task.id);
-            state.queue.push_back((task, tokio::time::Instant::now()));
-            while state.active < self.limit {
-                let Some(next) = state.queue.pop_front() else {
-                    break;
-                };
-                if next.0.work_tree.is_cancelled() {
-                    state.queue.clear();
-                    state.titling.clear();
-                    break;
-                }
-                state.active += 1;
-                to_spawn.push(next);
-            }
-        }
-        for (next, queued_at) in to_spawn {
-            spawn_title_worker(self.clone(), next, queued_at);
-        }
-    }
-
-    pub(super) fn cancel(&self, id: &str) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = state.queue.len();
-        state.queue.retain(|(task, _)| task.id != id);
-        if state.queue.len() < before {
-            state.titling.remove(id);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn drain_auto(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut kept = VecDeque::with_capacity(state.queue.len());
-        while let Some((task, queued_at)) = state.queue.pop_front() {
-            if task.manual {
-                kept.push_back((task, queued_at));
-            } else {
-                state.titling.remove(&task.id);
-                task.progress.remove(ProgressLane::Title, &task.id);
-            }
-        }
-        state.queue = kept;
-    }
-
-    fn release_and_pump(self: &Arc<Self>, finished_id: &str) {
-        let mut to_spawn = Vec::new();
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.titling.remove(finished_id);
-            state.active = state.active.saturating_sub(1);
-            while state.active < self.limit {
-                let Some(next) = state.queue.pop_front() else {
-                    break;
-                };
-                if next.0.work_tree.is_cancelled() {
-                    state.queue.clear();
-                    state.titling.clear();
-                    break;
-                }
-                state.active += 1;
-                to_spawn.push(next);
-            }
-        }
-        for (next, queued_at) in to_spawn {
-            spawn_title_worker(self.clone(), next, queued_at);
-        }
-    }
-}
-
-struct TitlingGuard {
-    pool: Arc<TitlePool>,
-    id: String,
-    progress: Arc<ProgressBook>,
-}
-
-impl Drop for TitlingGuard {
-    fn drop(&mut self) {
-        self.progress.remove(ProgressLane::Title, &self.id);
-        self.pool.release_and_pump(&self.id);
-    }
-}
-
-fn spawn_title_worker(pool: Arc<TitlePool>, task: TitleTask, queued_at: tokio::time::Instant) {
-    let work_tree = task.work_tree.clone();
-    work_tree.spawn("job.titles", async move {
-        let _guard = TitlingGuard {
-            pool: pool.clone(),
-            id: task.id.clone(),
-            progress: task.progress.clone(),
-        };
-        let waited_ms = queued_at.elapsed().as_millis() as u64;
-        let read_shelf = task.shelf.clone();
-        let read_id = task.id.clone();
-        let loaded = task
-            .work_tree
-            .blocking("titles.read", move || {
-                let rec = read_shelf.read(&read_id).map_err(|_| "shelf")?;
-                let topics = topic::list(&read_shelf).unwrap_or_default();
-                Ok::<_, &'static str>((rec, topics))
-            })
-            .await;
-        let (rec, all_topics) = match loaded {
-            Ok(Ok((Some(rec), topics))) => (rec, topics),
-            Ok(Ok((None, _))) => {
-                info!(
-                    "titles.done",
-                    rec = Id(&task.id),
-                    code = "gone",
-                    applied = false,
-                    tags = 0usize,
-                    ms = 0u64
-                );
-                return;
-            }
-            _ => return,
-        };
-
-        let has_lines = rec.lines.iter().any(|(_, s)| !s.line.text.trim().is_empty());
-        let has_key = task.keys.from(Service::OpenRouter) != From::Nowhere;
-        let title_empty = rec.about.title.trim().is_empty();
-        let tags_empty = rec.about.tags.is_empty();
-        match titles::title_plan(
-            has_lines,
-            has_key,
-            rec.about.title_by,
-            title_empty,
-            tags_empty,
-            task.manual,
-        ) {
-            TitleAction::Skip(why) => {
-                info!(
-                    "titles.done",
-                    rec = Id(&task.id),
-                    code = "skipped",
-                    applied = false,
-                    tags = 0usize,
-                    ms = 0u64
-                );
-                if task.manual {
-                    task.said.say(why);
-                }
-                return;
-            }
-            TitleAction::Generate { .. } => {}
-        }
-
-        let seq = task.next_seq.fetch_add(1, Ordering::Relaxed);
-        info!("job.start", kind = "titles", job = seq, waited_ms = waited_ms);
-        task.progress.set(
-            ProgressLane::Title,
-            Writing { id: task.id.clone(), step: "titling".into(), done: 0, of: 1 },
-        );
-
-        let line_refs: Vec<&Line> = rec.lines.iter().map(|(_, s)| &s.line).collect();
-        let excerpt = titles::sample_transcript(&line_refs);
-        let max_t_ms = line_refs.iter().map(|l| l.t1).max().unwrap_or(rec.about.length_ms);
-        let first_line =
-            line_refs.iter().map(|l| l.text.trim()).find(|t| !t.is_empty()).map(str::to_owned);
-        let file_or_event: Option<(TitleBy, String)> =
-            if matches!(rec.about.title_by, TitleBy::File | TitleBy::Event)
-                && !rec.about.title.trim().is_empty()
-            {
-                Some((rec.about.title_by, rec.about.title.clone()))
-            } else {
-                rec.about
-                    .title_candidates
-                    .iter()
-                    .find(|c| {
-                        matches!(c.by, TitleBy::Event | TitleBy::File) && !c.text.trim().is_empty()
-                    })
-                    .map(|c| (c.by, c.text.clone()))
-            };
-
-        let ctx = topic::assemble_context(&all_topics, &rec.about.topics, "");
-        let topic_hint = ctx
-            .general
-            .iter()
-            .filter(|(k, _)| k == "domain")
-            .map(|(_, v)| v.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let input = TitleInput { spoken: rec.about.spoken.clone(), topic_hint, excerpt, max_t_ms };
-        let started = std::time::Instant::now();
-        let generated = titles::generate(&task.http, &task.openrouter, &*task.keys, &input).await;
-        let ms = started.elapsed().as_millis() as u64;
-
-        match generated {
-            Ok(meta) => {
-                let fe_ref = file_or_event.as_ref().map(|(by, text)| (*by, text.as_str()));
-                let candidates =
-                    titles::build_candidates(&meta.titles, first_line.as_deref(), fe_ref);
-                let (done_tx, done_rx) = oneshot::channel();
-                let apply_job = Job::ApplyTitles {
-                    id: task.id.clone(),
-                    shelf_by: task.shelf.by().to_owned(),
-                    titles: meta.titles,
-                    tags: meta.tags,
-                    candidates,
-                    elapsed_ms: ms,
-                    done: done_tx,
-                };
-                if task.desk.send(apply_job).await.is_ok() {
-                    let _ = done_rx.await; // dropped: desk ended on shutdown
-                }
-                info!("job.done", kind = "titles", job = seq, code = "ok", ms = ms);
-                task.jobs_done.add(1);
-            }
-            Err(end) => {
-                let c = code(end);
-                warn!(
-                    "titles.done",
-                    rec = Id(&task.id),
-                    code = c,
-                    applied = false,
-                    tags = 0usize,
-                    ms = ms
-                );
-                warn!("job.done", kind = "titles", job = seq, code = c, ms = ms);
-                task.jobs_failed.add(1);
-                if matches!(
-                    end,
-                    End::Retry("busy")
-                        | End::Fatal(
-                            "keys.quota" | "keys.quota.daily" | "keys.none" | "keys.refused"
-                        )
-                ) {
-                    pool.drain_auto();
-                }
-                if task.manual {
-                    task.said.say(c);
-                }
-            }
-        }
-    });
-}
-
 pub(super) struct WriteCtx {
     pub id: String,
     pub epoch: u64,
@@ -1019,16 +731,10 @@ impl WriteCtx {
     }
 
     fn spawn_auto_titles(&self) {
-        if self.keys.from(Service::OpenRouter) == From::Nowhere {
-            return;
-        }
-        self.title_bg.enqueue(TitleTask {
+        if let Err(code) = self.title_bg.enqueue(TitleTask {
             id: self.id.clone(),
             manual: false,
             shelf: self.shelf.clone(),
-            keys: self.keys.clone(),
-            http: self.http.clone(),
-            openrouter: self.config.openrouter.clone(),
             work_tree: self.work_tree.clone(),
             desk: self.desk.clone(),
             progress: self.progress.clone(),
@@ -1036,7 +742,16 @@ impl WriteCtx {
             next_seq: self.next_seq.clone(),
             jobs_done: self.jobs_done.clone(),
             jobs_failed: self.jobs_failed.clone(),
-        });
+        }) {
+            info!(
+                "titles.done",
+                rec = Id(&self.id),
+                code = code,
+                applied = false,
+                tags = 0usize,
+                ms = 0u64
+            );
+        }
     }
 
     fn tape(&self) -> PathBuf {
@@ -1217,7 +932,8 @@ impl WriteCtx {
                         .set_active_refine(self.id.clone(), Some((prev_step, prev_done, prev_of)));
                 }
                 let all_topics = topic::list(&self.shelf).unwrap_or_default();
-                let ctx = topic::assemble_context(&all_topics, &about.topics, &about.title);
+                let title = super::context_title(&about).to_owned();
+                let ctx = topic::assemble_context(&all_topics, &about.topics, &title);
                 info!(
                     "topic.context",
                     rec = Id(&self.id),
@@ -1238,7 +954,7 @@ impl WriteCtx {
                     spoken: about.spoken,
                     into: about.shown,
                     terms,
-                    topic: about.title,
+                    topic: title,
                     general: ctx.general,
                     background: ctx.text,
                     translation_pairs,

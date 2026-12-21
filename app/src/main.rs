@@ -146,8 +146,9 @@ fn main() {
                 level = base.log.code()
             );
             keys::open_store(&data).map_err(|end| format!("{end:?}"))?;
-            // Where the 0.8 app, which ran on macOS alone, kept its data.
-            let old = cfg!(target_os = "macos").then_some(app.path().data_dir()?.join("ZuTalk"));
+            let primary = app.config().identifier == "xyz.voice.zutalk";
+            let old = (cfg!(target_os = "macos") && primary)
+                .then_some(app.path().data_dir()?.join("ZuTalk"));
             let handover_helper = find_handover_helper();
             let clipboard = app.handle().clone();
             let clip: Clip = Arc::new(move |text| {
@@ -171,6 +172,8 @@ fn main() {
                 rooms: rooms.into(),
                 old,
                 handover_helper,
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                title_model: native::title_model(&data),
                 clip,
                 check_update,
                 install,
@@ -311,7 +314,7 @@ fn main() {
                     shell.stats().clone(),
                 ),
             );
-            updates::start(&shell, app.handle().clone(), update_rx, !tauri::is_dev());
+            updates::start(&shell, app.handle().clone(), update_rx, primary && !tauri::is_dev());
             #[cfg(target_os = "macos")]
             if let Ok(menu) = tauri::menu::Menu::default(app.handle()) {
                 if let Ok(items) = menu.items()

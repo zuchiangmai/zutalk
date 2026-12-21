@@ -1229,3 +1229,169 @@ async fn live_draft_cache_12h_stays_o1_and_concurrent_chunks_do_not_cancel() {
     tree.cancel();
     tree.wait().await;
 }
+
+#[test]
+fn title_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    let reader = zutalk_core::view::index::Reader::open(&db).unwrap();
+    for (id, seconds) in [("short", 600), ("long", 14_400)] {
+        let lines = seconds / 5;
+        seed_two_take_recording(&mut conn, id, 0, seconds * 1000, lines);
+        conn.execute(
+            "UPDATE take_lines SET t0=-1, text='Noise', translations_json='invalid', via_json='invalid'
+              WHERE recording_id=?1 AND take=1", [id],
+        ).unwrap();
+        let mut bounded_rows = 0;
+        for (start, count, text) in [
+            (0, 40, "Planning bicycle safety beside the library"),
+            (lines / 2 - 10, 20, "Crosswalk safety at the bicycle crossing"),
+            (lines - 20, 20, "Reviewing bicycle safety after the trial"),
+        ] {
+            bounded_rows += conn.execute(
+                "UPDATE take_lines SET t0=seq*5000, text=?4 WHERE recording_id=?1 AND take=1 AND seq>=?2 AND seq<?3",
+                params![id,start,start+count,text],
+            ).unwrap();
+        }
+        assert_eq!(bounded_rows, 80);
+        let title = reader.title_excerpt(id, 1).unwrap();
+        assert_eq!(title.language, "en");
+        assert!(title.text.contains("Planning"));
+        assert!(title.text.contains("Crosswalk"));
+        assert!(title.text.contains("Reviewing"));
+        assert!(title.text.chars().count() <= 512);
+        assert_eq!(title.text, idx.title_excerpt(id, 1).unwrap().text);
+        assert!(title.tags.iter().any(|tag| tag.label == "bicycle" && tag.at_ms == 0));
+        assert!(title.tags.len() <= 4);
+        for tag in &title.tags {
+            let original: String = conn
+                .query_row(
+                    "SELECT text FROM take_lines WHERE recording_id=?1 AND take=1 AND t0=?2",
+                    params![id, tag.at_ms],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(original.contains(&tag.label));
+        }
+        assert!(reader.title_excerpt(id, 0).unwrap().text.is_empty());
+    }
+    assert!(reader.title_excerpt("gone", 1).unwrap().text.is_empty());
+    let mut samples = [vec![], vec![]];
+    for pass in 0..30 {
+        for sample in 0..2 {
+            let slot = (sample + pass) % 2;
+            let start = Instant::now();
+            let title = reader.title_excerpt(["short", "long"][slot], 1).unwrap();
+            samples[slot].push(start.elapsed().as_micros());
+            assert!(title.text.contains("Crosswalk"));
+        }
+    }
+    for mut times in samples {
+        times.sort_unstable();
+        eprintln!(
+            "title windows in microseconds, 30 runs min={} median={} max={}",
+            times[0], times[15], times[29]
+        );
+    }
+}
+
+#[test]
+fn title_windows_skip_filler_and_redact_identifiers_before_selecting_keywords() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "demo", 0, 20_000, 4);
+    conn.execute("UPDATE take_lines SET language='zh', text='嗯，好的。'", []).unwrap();
+    assert!(idx.title_excerpt("demo", 1).unwrap().text.is_empty());
+    conn.execute(
+        "UPDATE take_lines SET text='编号 ZX-4601 电池采购尚未批准。请核查运输费用。' WHERE seq=1",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE take_lines SET text='电池采购还要再询价，联系方式 x@y.invalid，电话 123456789。' WHERE seq=3", []).unwrap();
+    let title = idx.title_excerpt("demo", 1).unwrap();
+    assert_eq!(title.language, "zh");
+    assert!(title.text.contains("尚未批准"));
+    assert!(title.tags.iter().any(|tag| tag.label.contains("电池") && tag.at_ms == 5_000));
+    for needle in ["ZX", "4601", "invalid", "123456", "嗯"] {
+        assert!(!title.text.contains(needle));
+        assert!(title.tags.iter().all(|tag| !tag.label.contains(needle)));
+    }
+    conn.execute("UPDATE take_lines SET text=?1", ["双语字幕使用方式。".repeat(5000)]).unwrap();
+    let title = idx.title_excerpt("demo", 1).unwrap();
+    assert!(!title.text.is_empty() && title.text.chars().count() <= 512);
+    conn.execute("UPDATE take_lines SET language='th', text='บันทึกการประชุม'", []).unwrap();
+    assert!(idx.title_excerpt("demo", 1).unwrap().text.is_empty());
+}
+
+#[test]
+fn title_output_requires_a_short_safe_name() {
+    use zutalk_core::knowledge::title_excerpt::clean_title;
+    assert_eq!(clean_title("  《双语字幕隐私保护》  ").as_deref(), Some("双语字幕隐私保护"));
+    assert_eq!(clean_title("“Bicycle   Safety”").as_deref(), Some("Bicycle Safety"));
+    for raw in [
+        "好",
+        "OK",
+        "...",
+        "Repeated\nTitle",
+        "Title: Case study",
+        "Rain is at risk. Screening is scheduled.",
+        "降雨预案。放映时间。",
+        "标题：花园",
+        "<think>text</think>Title",
+        "<|im_start|>",
+        "Case XQ-8192",
+        "入场码 １２３４５６",
+        "Agenda\u{202e}xyz",
+        "Notes x@y.invalid",
+        "Visit https://test.invalid",
+        &"宽".repeat(81),
+    ] {
+        assert!(clean_title(raw).is_none());
+    }
+}
+
+#[test]
+fn title_windows_preserve_each_section_when_rows_are_sparse() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "sparse", 0, 14_400_000, 3);
+    conn.execute(
+        "UPDATE take_lines SET seq=seq*10000,
+        text=CASE seq WHEN 0 THEN 'Case XQ-8192. Outdoor screening.'
+                      WHEN 1 THEN 'Indoor screening in case of rain.'
+                      ELSE 'Do not cancel screening before the forecast.' END",
+        [],
+    )
+    .unwrap();
+    let title = idx.title_excerpt("sparse", 1).unwrap();
+    assert!(title.text.contains("Outdoor screening"));
+    assert!(title.text.contains("Indoor screening"));
+    assert!(title.text.contains("Do not cancel"));
+    assert!(!title.text.contains("XQ"));
+    seed_two_take_recording(&mut conn, "dense", 0, 600_000, 8);
+    for (seq, word) in ["entrance", "route", "tickets", "guide", "doors", "groups", "seats", "exit"]
+        .iter()
+        .enumerate()
+    {
+        let line = format!("{word} {}", "accessibility and safety ".repeat(20));
+        conn.execute(
+            "UPDATE take_lines SET text=?1 WHERE recording_id='dense' AND seq=?2",
+            params![line, seq],
+        )
+        .unwrap();
+    }
+    let title = idx.title_excerpt("dense", 1).unwrap();
+    assert!(title.text.chars().count() <= 512);
+    assert!(title.text.contains("entrance") && title.text.contains("exit"));
+    conn.execute("DELETE FROM take_lines WHERE take=1", []).unwrap();
+    assert!(idx.title_excerpt("sparse", 1).unwrap().text.is_empty());
+}

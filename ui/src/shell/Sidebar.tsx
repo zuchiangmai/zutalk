@@ -5,7 +5,7 @@ import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
 import { shortDid } from '../bus/identity';
 import type { Route } from '../bus/route';
-import { clock, formatMonth, langName, t, word } from '../bus/words';
+import { clock, formatMonth, langName, t, when, word } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Tag } from '../ds/primitives';
 import { findWriting, recordingIssueLabel } from '../ds/stateView';
@@ -211,8 +211,8 @@ export function Sidebar({
                   className={`row${active ? ' on' : ''}`}
                   onClick={() => goAndCloseDrawer({ page: 'reader', id: r.id })}
                 >
-                  <span className="row-t" title={r.title || r.preview || t('untitled')}>
-                    {r.title || r.preview || t('untitled')}
+                  <span className="row-t" title={r.title || when(r.started)}>
+                    {r.title || when(r.started)}
                   </span>
                   <span className="row-m">
                     {r.length_ms > 0 && <span className="num">{clock(r.length_ms)}</span>}

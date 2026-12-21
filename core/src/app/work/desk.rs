@@ -132,11 +132,13 @@ pub(super) enum Job {
     ApplyTitles {
         id: String,
         shelf_by: String,
+        before: Box<About>,
+        cancel: CancellationToken,
         titles: Vec<String>,
         tags: Vec<ContentTag>,
         candidates: Vec<TitleCandidate>,
         elapsed_ms: u64,
-        done: oneshot::Sender<()>,
+        done: oneshot::Sender<Result<(), &'static str>>,
     },
     DestroyAudio {
         id: String,
@@ -748,43 +750,30 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             env.views.invalidate(ViewKind::Recording, Some(id));
             Ok(DeskOut::Silent)
         }
-        Job::ApplyTitles { id, shelf_by, titles, tags, candidates, elapsed_ms, done } => {
+        Job::ApplyTitles {
+            id,
+            shelf_by,
+            before,
+            cancel,
+            titles,
+            tags,
+            candidates,
+            elapsed_ms,
+            done,
+        } => {
             let commit_res = (|| -> Result<(), &'static str> {
-                let snap = snapshot(identity);
-                let Ok(shelf) = snap.shelf else {
-                    info!(
-                        "titles.done",
-                        rec = Id(&id),
-                        code = "gone",
-                        applied = false,
-                        tags = 0usize,
-                        ms = elapsed_ms
-                    );
-                    return Ok(());
-                };
+                let shelf = snapshot(identity).shelf.map_err(|_| "recording.gone")?;
                 if shelf.by() != shelf_by {
-                    info!(
-                        "titles.done",
-                        rec = Id(&id),
-                        code = "gone",
-                        applied = false,
-                        tags = 0usize,
-                        ms = elapsed_ms
-                    );
-                    return Ok(());
+                    return Err("recording.gone");
                 }
-                let Some(rec) = shelf.about(&id).map_err(fail)? else {
-                    info!(
-                        "titles.done",
-                        rec = Id(&id),
-                        code = "gone",
-                        applied = false,
-                        tags = 0usize,
-                        ms = elapsed_ms
-                    );
-                    return Ok(());
-                };
-                let mut next = rec.about;
+                let mut next = shelf.about(&id).map_err(fail)?.ok_or("recording.gone")?.about;
+                if cancel.is_cancelled()
+                    || next.take != before.take
+                    || next.title != before.title
+                    || next.title_by != before.title_by
+                {
+                    return Err("titles.stale");
+                }
                 let hand_protected = next.title_by == TitleBy::Hand
                     || (matches!(next.title_by, TitleBy::File | TitleBy::Event)
                         && !next.title.trim().is_empty());
@@ -817,8 +806,8 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 );
                 Ok(())
             })();
-            let _ = done.send(()); // dropped: background titling caller was cancelled
-            commit_res?;
+            let _ = done.send(commit_res); // dropped: background titling caller was cancelled
+
             Ok(DeskOut::Silent)
         }
         Job::DestroyAudio { id, under_way } => {

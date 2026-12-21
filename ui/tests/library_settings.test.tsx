@@ -369,6 +369,58 @@ describe('LibraryPage month rail, filters, debounced search, and undo remove', (
 });
 
 describe('SettingsPage', () => {
+  it('manages local titles without signing in, including cancellation, retry and confirmed removal', () => {
+    const sent: Command[] = [];
+    stopBus = startBus({
+      async send(command) {
+        sent.push(command);
+      },
+      listen(on) {
+        on({ kind: 'State', is: { ...EMPTY, title_model: 'Missing' } });
+        return () => {};
+      },
+    });
+    const model = (title_model: State['title_model']) => {
+      act(() => { take({ kind: 'State', is: { ...EMPTY, title_model } }); });
+    };
+    const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    render(<SettingsPage section="general" />);
+    expect(screen.getByText('Qwen3 0.6B · 347 MB')).toBeTruthy();
+    expect(sent).toEqual([]);
+    press('Download & Enable');
+    expect(sent.pop()).toEqual({ do: 'DownloadTitleModel' });
+    model('Downloading');
+    expect(screen.getByText('Downloading…')).toBeTruthy();
+    press('Cancel');
+    expect(sent.pop()).toEqual({ do: 'CancelTitleDownload' });
+    model('Failed');
+    expect(screen.getByText('Couldn’t download the model.')).toBeTruthy();
+    press('Remove Model');
+    expect(sent).toEqual([]);
+    press('Confirm Removal');
+    expect(sent.pop()).toEqual({ do: 'RemoveTitleModel' });
+    press('Retry');
+    expect(sent.pop()).toEqual({ do: 'DownloadTitleModel' });
+    model('Ready');
+    const auto = within(screen.getByRole('group', { name: 'Automatic titles' }));
+    expect(auto.getByRole('button', { name: 'On' }).getAttribute('aria-pressed')).toBe('true');
+    press('Off');
+    expect(sent.pop()).toEqual({ do: 'SetAutoTitles', enabled: false });
+    model('Manual');
+    expect(auto.getByRole('button', { name: 'Off' }).getAttribute('aria-pressed')).toBe('true');
+    press('On');
+    expect(sent.pop()).toEqual({ do: 'SetAutoTitles', enabled: true });
+    press('Remove Model');
+    expect(sent).toEqual([]);
+    press('Confirm Removal');
+    expect(sent.pop()).toEqual({ do: 'RemoveTitleModel' });
+    model('Missing');
+    expect(screen.queryByRole('group', { name: 'Automatic titles' })).toBeNull();
+    model('Unsupported');
+    expect(screen.queryByRole('button', { name: 'Download & Enable' })).toBeNull();
+    expect(screen.getByText('Unavailable on this device.')).toBeTruthy();
+  });
+
   it('keeps the ZIP available after the notice and warns when logs are missing', () => {
     const file = {
       name: 'ZuTalk-20261212-172500-000Z.zip',

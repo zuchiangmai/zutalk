@@ -4,6 +4,7 @@
 //! external action is handed to [`Work`] and its result arrives back as a [`Msg`]. The only
 //! `.await` in this file receives the next message from the mailbox.
 
+use crate::ai::titles::{ModelAction, TitleModelStatus};
 pub(crate) use crate::app::core::Voice;
 pub use crate::app::core::{
     CheckUpdate, Clip, Config, Core, Devices, Install, Outlet, UpdateReport,
@@ -140,6 +141,7 @@ pub(crate) enum Msg {
     HostViewers { host_gen: u64, viewers: u32 },
     HostGone { host_gen: u64, code: &'static str },
     HostStopped { host_gen: u64 },
+    TitleModelChanged(TitleModelStatus),
     UpdateReported(UpdateReport),
     City(Result<Calendar, End>),
     FilingReady(String, Filing),
@@ -186,6 +188,7 @@ impl Msg {
             Msg::HostViewers { .. } => "HostViewers",
             Msg::HostGone { .. } => "HostGone",
             Msg::HostStopped { .. } => "HostStopped",
+            Msg::TitleModelChanged(_) => "TitleModelChanged",
             Msg::UpdateReported(_) => "UpdateReported",
             Msg::City(_) => "City",
             Msg::FilingReady(_, _) => "FilingReady",
@@ -769,6 +772,7 @@ impl Hub {
                     self.set_host(HostStepEvent::Stopped, "stopped");
                 }
             }
+            Msg::TitleModelChanged(status) => self.state.title_model = status,
             Msg::UpdateReported(report) => match report {
                 UpdateReport::Checking => {
                     if self.state.update.is_none() {
@@ -1178,6 +1182,15 @@ impl Hub {
                 self.work.generate_title(id)?;
             }
             Command::PickTitle { id, title, by } => self.work.pick_title(id, title, by)?,
+            Command::DownloadTitleModel => {
+                self.work.manage_titles(ModelAction::Download)?;
+                self.state.title_model = TitleModelStatus::Downloading;
+            }
+            Command::CancelTitleDownload => self.work.cancel_title_download(),
+            Command::RemoveTitleModel => self.work.manage_titles(ModelAction::Remove)?,
+            Command::SetAutoTitles { enabled } => {
+                self.work.manage_titles(ModelAction::Automatic(enabled))?
+            }
             Command::CheckUpdate => {
                 if let Some(version) = self.state.update.clone() {
                     self.state.update_status = UpdateStatus::Ready { version };

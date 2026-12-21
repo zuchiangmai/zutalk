@@ -2,4 +2,5 @@
 //! transcript. Read when a recording opens, never per block on the live path.
 
 pub mod glossary;
+pub mod title_excerpt;
 pub mod topic;

@@ -5,12 +5,13 @@
 mod cloud;
 mod desk;
 mod local;
+mod titling;
+use self::titling::{TitlePool, TitleTask};
 
 pub use self::cloud::refine_limit_for;
 use self::cloud::{
-    RefineGate, RefineJob, RefineMode, TitlePool, TitleTask, WriteCtx, spawn_claim_net,
-    spawn_create_net, spawn_host_recover, spawn_host_slot, spawn_profile_net, spawn_quota_net,
-    sync_refine_limit,
+    RefineGate, RefineJob, RefineMode, WriteCtx, spawn_claim_net, spawn_create_net,
+    spawn_host_recover, spawn_host_slot, spawn_profile_net, spawn_quota_net, sync_refine_limit,
 };
 use self::desk::{DeskEnv, DeskOut, ImportOpenItem, Job, run_desk_job};
 use self::local::{ProgressBook, ProgressLane, spawn_adopt, spawn_export_write, writing};
@@ -58,9 +59,6 @@ pub const DESK_QUEUE_JOBS: usize = 64;
 pub const IMPORT_AT_ONCE_JOBS: usize = 2;
 /// Concurrent city archive upload workers (`file_bg`), ordered through single-writer `desk`.
 pub const FILE_AT_ONCE_JOBS: usize = 4;
-/// Independent concurrent semaphore for background AI title/tag generation (`title_bg`),
-/// kept single-lane so startup auto-titling never bursts host POST rate limits.
-pub const TITLE_AT_ONCE_JOBS: usize = 1;
 /// Local disk background jobs (0.8 migration, deferred local-shelf adoption) run one at a time
 /// independently of cloud/import pools (`K1`).
 pub const LOCAL_AT_ONCE_JOBS: usize = 1;
@@ -1074,7 +1072,7 @@ impl Work {
         let file_pool = FilePool::new(FILE_AT_ONCE_JOBS);
         let local_bg = Arc::new(Semaphore::new(LOCAL_AT_ONCE_JOBS));
         let local_shelf_lock = Arc::new(Mutex::new(()));
-        let title_bg = TitlePool::new(TITLE_AT_ONCE_JOBS);
+        let title_bg = TitlePool::new(&config, tree.clone(), results.clone());
         let import_cancels = Arc::new(Mutex::new(BTreeMap::new()));
         let refine_cancels = Arc::new(Mutex::new(BTreeMap::new()));
         let file_cancels = Arc::new(Mutex::new(BTreeMap::new()));
@@ -2015,6 +2013,9 @@ impl Work {
     }
 
     pub(crate) fn change(&self, id: String, change: Change) -> Result<(), &'static str> {
+        if matches!(change, Change::Line { .. }) {
+            self.title_bg.cancel(&id);
+        }
         self.desk.offer(Job::Change { id, change }).map(|_| ())
     }
 
@@ -2072,6 +2073,17 @@ impl Work {
         self.desk.offer(Job::PickTitle { id, title, by }).map(|_| ())
     }
 
+    pub(crate) fn manage_titles(
+        &self,
+        action: crate::ai::titles::ModelAction,
+    ) -> Result<(), &'static str> {
+        self.title_bg.manage(action)
+    }
+
+    pub(crate) fn cancel_title_download(&self) {
+        self.title_bg.cancel_download();
+    }
+
     pub(crate) fn generate_title(&self, id: String) -> Result<(), &'static str> {
         let snap = snapshot(&self.identity);
         let shelf = snap.shelf?;
@@ -2079,9 +2091,6 @@ impl Work {
             id,
             manual: true,
             shelf,
-            keys: snap.keys,
-            http: self.http.clone(),
-            openrouter: self.config.openrouter.clone(),
             work_tree: self.tree.clone(),
             desk: self.desk.clone(),
             progress: self.progress.clone(),
@@ -2089,8 +2098,7 @@ impl Work {
             next_seq: self.next_seq.clone(),
             jobs_done: self.jobs_done.clone(),
             jobs_failed: self.jobs_failed.clone(),
-        });
-        Ok(())
+        })
     }
 
     pub(crate) fn destroy_audio(
@@ -2392,9 +2400,7 @@ impl Work {
             cancel.cancel();
         }
         self.progress.remove(ProgressLane::File, id);
-        if self.title_bg.cancel(id) {
-            self.progress.remove(ProgressLane::Title, id);
-        }
+        self.title_bg.cancel(id);
     }
 
     /// Opens a batch of imported recording placeholders on `desk` and enqueues background file
@@ -2480,7 +2486,7 @@ impl Work {
         let shelf = snap.shelf?;
         let keys = snap.keys;
         let topics = self.current_topics();
-        let context = topic::assemble_context(&topics, &about.topics, &about.title);
+        let context = topic::assemble_context(&topics, &about.topics, context_title(&about));
         let index_sync = self.index_sync();
         let cancel = self.register_refine_cancel(&id, refine_epoch);
         let rec_start = recording::Start {
@@ -2541,9 +2547,11 @@ impl Work {
             live_active: self.live_active.clone(),
             busy: self.recording_busy.clone(),
         };
+        let title_pause = self.title_bg.recording();
         self.root.spawn("recording", async move {
             let _guard = recording_guard;
             let done = recording::run(rec_start).await;
+            drop(title_pause);
             post.after_seal(done.sealed).await;
         });
         Ok(())
@@ -2878,6 +2886,14 @@ pub(super) fn cancel_signing(
 pub(super) fn snapshot(identity: &Mutex<Identity>) -> Snapshot {
     let id = identity.lock().unwrap_or_else(PoisonError::into_inner);
     Snapshot { shelf: id.shelf(), ours: id.ours.clone(), keys: id.keys.clone() }
+}
+
+/// Keep transcript-derived titles out of transcription and translation requests.
+fn context_title(about: &About) -> &str {
+    match about.title_by {
+        TitleBy::Ai | TitleBy::Opening => "",
+        TitleBy::None | TitleBy::Hand | TitleBy::Event | TitleBy::File => &about.title,
+    }
 }
 
 pub(super) fn index_path(data: &Path, shelf_by: &str) -> PathBuf {

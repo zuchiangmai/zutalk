@@ -302,3 +302,19 @@ private final class CaptionController: NSObject, NSMenuDelegate {
     controller?.shutdown()
     controller = nil
 }
+
+@_cdecl("zt_titles_supported")
+public func ztTitlesSupported() -> Bool {
+    if #available(macOS 14, *) { return true }
+    return false
+}
+
+@_cdecl("zt_titles_available")
+public func ztTitlesAvailable() -> Bool {
+    let thermal = ProcessInfo.processInfo.thermalState
+    guard thermal == .nominal || thermal == .fair else { return false }
+    var pressure: Int32 = 0
+    var size = MemoryLayout.size(ofValue: pressure)
+    let result = sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nil, 0)
+    return result != 0 || pressure <= 1
+}

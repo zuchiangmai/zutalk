@@ -102,6 +102,7 @@ export const EMPTY: State = {
   update: null,
   diagnostics: { is: 'Idle' },
   update_status: { is: 'Idle' },
+  title_model: 'Missing',
   keys: [
     ['soniox', 'Nowhere'],
     ['openrouter', 'Nowhere'],
@@ -1162,7 +1163,23 @@ export function mockBus(recording = false, preview = false): Bus {
       if (target.pinned) emitInvalidate('Glossary');
       on({ kind: 'Notice', is: 'topic.remembered' });
     },
+    DownloadTitleModel: () => {
+      s.title_model = 'Downloading';
+      later(1_500, () => {
+        if (s.title_model === 'Downloading') s.title_model = 'Manual';
+      });
+    },
+    CancelTitleDownload: () => {
+      if (s.title_model === 'Downloading') s.title_model = 'Missing';
+    },
+    RemoveTitleModel: () => {
+      s.title_model = 'Missing';
+    },
+    SetAutoTitles: (c) => {
+      s.title_model = c.enabled ? 'Ready' : 'Manual';
+    },
     GenerateTitle: (c) => {
+      if (s.title_model !== 'Manual' && s.title_model !== 'Ready') return;
       const rec = recs.find((r) => r.row.id === c.id);
       if (!rec) return;
       progress.title = { id: c.id, step: 'titling', done: 0, of: 1 };

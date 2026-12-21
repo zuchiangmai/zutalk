@@ -5,6 +5,14 @@ use std::process::Command;
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         build_panels();
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            println!("cargo:rerun-if-changed=title-helper");
+            let status = Command::new("bash")
+                .args(["title-helper/build.sh", "../target/title-helper"])
+                .status()
+                .expect("build local title helper");
+            assert!(status.success(), "compile local title helper");
+        }
     }
     tauri_build::build();
 }
