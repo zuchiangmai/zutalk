@@ -1,6 +1,6 @@
 //! Device-only title inference. Model installation is the sole network operation.
 
-use crate::knowledge::title_excerpt::{TitleExcerpt, clean_title};
+use crate::knowledge::title_excerpt::TitleExcerpt;
 use crate::record::shelf::ContentTag;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,11 @@ const MAX_REPLY_BYTES: u64 = 2048;
 const PRESSURE_CHECK_MS: u64 = 150;
 /// Allow a slow network to fetch the weights while bounding a hung installation.
 const MAX_DOWNLOAD_MS: u64 = 1_800_000;
+/// Bound local conversion of the vocabulary before the download is installed.
+const PACK_TIMEOUT_MS: u64 = 30_000;
+const PACKED_TABLE: &str = "tokenizer.bin";
+/// The pinned tokenizer contains 303,030 little-endian word IDs and a 110-byte pattern.
+const PACKED_BYTES: u64 = 1_212_230;
 
 struct Asset {
     name: &'static str,
@@ -109,9 +114,13 @@ impl Qwen {
             return Ok(TitleModelStatus::Missing);
         }
         for asset in ASSETS {
-            let stat =
-                fs::symlink_metadata(self.root.join(asset.name)).await.map_err(|_| FAILED)?;
-            if !stat.is_file() || stat.len() != asset.size {
+            let (name, size) = if asset.name == "tokenizer.json" {
+                (PACKED_TABLE, PACKED_BYTES)
+            } else {
+                (asset.name, asset.size)
+            };
+            let stat = fs::symlink_metadata(self.root.join(name)).await.map_err(|_| FAILED)?;
+            if !stat.is_file() || stat.len() != size {
                 return Err(FAILED);
             }
         }
@@ -160,7 +169,26 @@ impl Qwen {
             file.flush().await.map_err(|_| FAILED)?;
             file.sync_all().await.map_err(|_| FAILED)?;
         }
-        Ok(())
+        let packed = fs::File::create_new(stage.join(PACKED_TABLE)).await.map_err(|_| FAILED)?;
+        let mut pack = Command::new(&self.helper);
+        pack.arg("--pack")
+            .arg(stage)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(packed.into_std().await)
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(Duration::from_millis(PACK_TIMEOUT_MS), pack.status())
+            .await
+            .map_err(|_| FAILED)?
+            .map_err(|_| FAILED)?;
+        if !status.success()
+            || fs::metadata(stage.join(PACKED_TABLE)).await.map_err(|_| FAILED)?.len()
+                != PACKED_BYTES
+        {
+            return Err(FAILED);
+        }
+        fs::remove_file(stage.join("tokenizer.json")).await.map_err(|_| FAILED)
     }
 
     async fn infer(&self, sample: TitleExcerpt) -> Result<GeneratedMeta, &'static str> {
@@ -213,7 +241,7 @@ impl Qwen {
             title: String,
         }
         let reply: Reply = serde_json::from_slice(&buf).map_err(|_| FAILED)?;
-        let title = clean_title(&reply.title).ok_or(FAILED)?;
+        let title = sample.validated_title(&reply.title).ok_or("titles.empty")?;
         Ok(GeneratedMeta { titles: vec![title], tags: sample.tags })
     }
 }

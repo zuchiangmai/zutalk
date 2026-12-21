@@ -2000,7 +2000,7 @@ async fn command_file_during_refining_queues_and_auto_uploads_after_write_while_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn manual_re_refine_automatically_overwrites_prior_city_archive() {
+async fn manual_re_refine_stays_local_until_another_explicit_filing() {
     let _store = STORE.lock().await;
     signed_in();
 
@@ -2065,7 +2065,8 @@ async fn manual_re_refine_automatically_overwrites_prior_city_archive() {
     app.send(Command::City { address: city_server.uri() });
     app.wait_calendar(|c| c.is_some()).await;
 
-    app.send(Command::File { id: rec_id.clone(), event, audio: false });
+    app.send(Command::File { id: rec_id.clone(), event: event.clone(), audio: true });
+    app.notice("city.filed").await;
     let first_view = app
         .wait_recording(&rec_id, |v| {
             v.is_some_and(|r| r.filed.as_ref().is_some_and(|f| f.state == "city.filed"))
@@ -2076,29 +2077,38 @@ async fn manual_re_refine_automatically_overwrites_prior_city_archive() {
     let first_records = city.0.lock().expect("city lock").held.records.len();
 
     app.send(Command::Refine { id: rec_id.clone() });
-    let city_check = city.clone();
+
+    app.wait_recording(&rec_id, |v| {
+        v.is_some_and(|r| r.take == 2 && r.row.preview == "Second pass transcript." && !r.row.draft)
+    })
+    .await;
+    app.wait_progress(|p| p.refines.is_empty() && p.queued_refines == 0).await;
+    let local = app.recording(&rec_id).await.expect("refined recording");
+    assert_eq!(local.filed.as_ref(), first_view.filed.as_ref());
+    {
+        let held = city.0.lock().expect("city lock");
+        assert_eq!(held.held.records.len(), first_records);
+        assert!(
+            !held.files.values().any(|bytes| {
+                String::from_utf8_lossy(bytes).contains("Second pass transcript.")
+            })
+        );
+    }
+    app.send(Command::File { id: rec_id.clone(), event, audio: false });
+    app.notice("city.filed").await;
     let second_view = app
-        .wait_recording(&rec_id, move |v| {
-            v.is_some_and(|r| {
-                r.take == 2
-                    && r.row.preview == "Second pass transcript."
-                    && r.filed.as_ref().is_some_and(|f| f.state == "city.filed")
-                    && !r.row.draft
-            }) && city_check
-                .0
-                .lock()
-                .expect("city lock")
-                .files
-                .values()
-                .any(|bytes| String::from_utf8_lossy(bytes).contains("Second pass transcript."))
+        .wait_recording(&rec_id, |v| {
+            v.is_some_and(|r| r.filed.as_ref().is_some_and(|f| f.state == "city.filed" && !f.audio))
         })
         .await
-        .expect("manual re-refine automatically overwrote existing filing");
-
+        .expect("manual submission of refined recording");
     let second_key = second_view.filed.as_ref().expect("re-filed info").key.clone();
     assert_eq!(second_key, first_key, "re-filing must keep the original archive key to overwrite");
     let hold = city.0.lock().expect("city lock");
-    assert!(hold.held.records.len() > first_records, "re-refine must post updated records to city");
+    assert!(
+        hold.held.records.len() > first_records,
+        "explicit filing must post updated records to city"
+    );
     assert!(
         hold.files
             .values()

@@ -113,7 +113,7 @@ pub(crate) enum Msg {
     Booted(Box<BootOut>),
     Devices(Vec<Device>),
     Ended(String),
-    Wrote { id: String, epoch: u64, ok: bool, refile: Option<Filing> },
+    Wrote { id: String, epoch: u64, ok: bool },
     ImportSealed { id: String, epoch: u64 },
     ImportFailed { id: String, epoch: u64, code: &'static str },
     ImportCancelled { id: String, epoch: u64 },
@@ -490,13 +490,6 @@ impl Hub {
         if survey.sweep || !unsealed.is_empty() {
             self.work.recover(unsealed, survey.sweep);
         }
-        for (id, filing) in survey.filings {
-            if self.busy(&id) {
-                self.pending_filings.insert(id, filing);
-            } else if let Err(c) = self.start_filing(id, filing) {
-                self.said.say(c);
-            }
-        }
     }
 
     fn apply_signed(&mut self, out: SignedOut) {
@@ -553,7 +546,7 @@ impl Hub {
                 self.stop();
             }
             Msg::Ended(_) => {} // from a recording that has stopped
-            Msg::Wrote { id, epoch, ok, refile } => {
+            Msg::Wrote { id, epoch, ok } => {
                 if let Some(&(pending, phase)) = self.refining.get(&id)
                     && pending == epoch
                 {
@@ -564,7 +557,7 @@ impl Hub {
                         if phase == RecordingPhase::Requested {
                             self.work.refine(id.clone())?;
                         }
-                        if let Some(filing) = self.pending_filings.remove(&id).or(refile)
+                        if let Some(filing) = self.pending_filings.remove(&id)
                             && let Err(c) = self.start_filing(id.clone(), filing.clone())
                         {
                             self.work.fail_filing(id, filing, c);

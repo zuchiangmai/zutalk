@@ -47,12 +47,12 @@ pub const SEARCH_MAX_HITS: u32 = 200;
 /// Maximum UTF-8 byte length kept for each stored search snippet (`P2.md` §3.4).
 pub const SEARCH_SNIPPET_MAX_BYTES: usize = 240;
 
-/// The opening often contains the agenda, so give it half the sample.
-const TITLE_HEAD_LINES: i64 = 40;
-/// Keep a window at the midpoint and one at the end for decisions.
-const TITLE_EDGE_LINES: i64 = 20;
-/// Seek only these rows, even when a recording spans many hours.
-const TITLE_SAMPLE_LINES: i64 = TITLE_HEAD_LINES + 2 * TITLE_EDGE_LINES;
+/// Evenly distributed seeks include both ends without scanning a long take.
+const TITLE_WINDOWS: i64 = 8;
+/// Number of consecutive rows examined at each seek.
+const TITLE_WINDOW_LINES: i64 = 10;
+/// Maximum number of source rows for a title.
+const TITLE_SAMPLE_LINES: i64 = TITLE_WINDOWS * TITLE_WINDOW_LINES;
 /// Split the source budget among sampled rows so one long line cannot displace the rest.
 const TITLE_SAMPLE_CHARS: i64 = 6_000;
 
@@ -1744,29 +1744,28 @@ fn query_title_excerpt(
     {
         let mut stmt = tx
             .prepare_cached(
-                "SELECT t0, substr(language, 1, 8), substr(text, 1, ?5)
-             FROM take_lines WHERE recording_id=?1 AND take=?2 AND seq>=?3 AND seq<?4
-             ORDER BY seq",
+                "SELECT seq, t0, substr(language, 1, 8), substr(text, 1, ?5)
+             FROM take_lines WHERE recording_id=?1 AND take=?2 AND seq>=?3
+             ORDER BY seq LIMIT ?4",
             )
             .map_err(|_| "index")?;
         let end = i64::from(last) + 1;
         let budget = TITLE_SAMPLE_CHARS / end.min(TITLE_SAMPLE_LINES);
-        let first = end.min(TITLE_HEAD_LINES);
-        let tail = (end - TITLE_EDGE_LINES).max(first);
-        let middle = ((end - TITLE_EDGE_LINES) / 2).max(first);
-        for (start, stop) in
-            [(0, first), (middle, tail.min(middle + TITLE_EDGE_LINES)), (tail, end)]
-        {
-            if start >= stop {
-                continue;
+        let mut next = 0;
+        for window in 0..TITLE_WINDOWS {
+            let start = (window * (end - TITLE_WINDOW_LINES) / (TITLE_WINDOWS - 1)).max(next);
+            if start >= end {
+                break;
             }
             let rows = stmt
-                .query_map(params![id, take, start, stop, budget], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                .query_map(params![id, take, start, TITLE_WINDOW_LINES, budget], |row| {
+                    Ok((row.get::<_, i64>(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
                 })
                 .map_err(|_| "index")?;
             for row in rows {
-                lines.push(row.map_err(|_| "index")?);
+                let (seq, line) = row.map_err(|_| "index")?;
+                next = seq + 1;
+                lines.push(line);
             }
         }
     }

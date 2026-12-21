@@ -383,6 +383,83 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(onStop).not.toHaveBeenCalled();
   });
 
+  it('shows the event action, requires an explicit destination and resets audio on cancel and retry', async () => {
+    vi.useFakeTimers();
+    const submit = vi.fn(async () => false);
+    const props = {
+      recording: makeRecording(),
+      calendar: SAMPLE_CALENDAR,
+      signedIn: true,
+      onLoadCity: vi.fn(),
+      onConfirmFile: submit,
+      onRequireSignIn: vi.fn(),
+    };
+    const { rerender } = render(<FileArchiveView {...props} />);
+    const button = (name: string) => screen.getByRole('button', { name });
+    expect(button('File to an event').textContent).toContain('File to an event');
+    fireEvent.click(button('File to an event'));
+    expect(screen.getByText('Choose an event')).toBeTruthy();
+    expect(button('Hold to file').hasAttribute('disabled')).toBe(true);
+    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText(/transcript, translations and speaker names/i)).toBeTruthy();
+    expect(screen.queryByText(/approx\. .* MB/)).toBeNull();
+    fireEvent.click(button('Event'));
+    fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
+    fireEvent.click(button('Include audio'));
+    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText(/audio can’t be removed/i)).toBeTruthy();
+    expect(screen.getByText(/approx\. .* MB/)).toBeTruthy();
+    fireEvent.click(button('Don’t file'));
+    fireEvent.click(button('File to an event'));
+    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(button('Event'));
+    fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
+    fireEvent.click(button('Include audio'));
+    fireEvent.pointerDown(button('Hold to file'));
+    act(() => { vi.advanceTimersByTime(HOLD_TO_FILE_MS); });
+    await act(async () => { vi.advanceTimersByTime(FILE_GRACE_MS); });
+    expect(submit).toHaveBeenCalledWith(SAMPLE_CALENDAR.events[0].path, true);
+    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+    rerender(<FileArchiveView {...props} recording={makeRecording({ filed: {
+      city: SAMPLE_EVENT.city, did: SAMPLE_CALENDAR.did, title: SAMPLE_EVENT.title,
+      event: SAMPLE_EVENT.event, audio: true, key: 'f2', state: 'city.interrupted',
+    } })} />);
+    expect(screen.getByText('Upload interrupted. Review and submit again.')).toBeTruthy();
+    fireEvent.click(button('Try filing again'));
+    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it.each(['city', 'event', 'account', 'take', 'refine', 'import'])('cancels the filing countdown if %s changes', change => {
+    vi.useFakeTimers();
+    const props = {
+      recording: makeRecording(),
+      hostEvent: SAMPLE_EVENT,
+      calendar: SAMPLE_CALENDAR,
+      signedIn: true,
+      defaultOpen: true,
+      onLoadCity: vi.fn(),
+      onConfirmFile: vi.fn(),
+      onRequireSignIn: vi.fn(),
+    };
+    const { rerender } = render(<FileArchiveView {...props} />);
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Hold to file' }));
+    act(() => { vi.advanceTimersByTime(HOLD_TO_FILE_MS); });
+    expect(screen.getByText('Filing in 8s')).toBeTruthy();
+    const update = {
+      city: { calendar: { ...SAMPLE_CALENDAR, did: 'did:zu:other' } },
+      event: { calendar: { ...SAMPLE_CALENDAR, events: [SAMPLE_CALENDAR.events[0]] } },
+      account: { signedIn: false },
+      take: { recording: makeRecording({ take: 2 }) },
+      refine: { refining: true },
+      import: { importing: true },
+    }[change];
+    rerender(<FileArchiveView {...props} {...update} />);
+    act(() => { vi.advanceTimersByTime(FILE_GRACE_MS); });
+    expect(props.onConfirmFile).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Filing in/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
+  });
+
   it('FileArchiveView_requires_1400ms_hold_and_8s_undo_cancels_before_dispatch', () => {
     vi.useFakeTimers();
     const onConfirmFile = vi.fn();
@@ -444,7 +521,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       vi.advanceTimersByTime(FILE_GRACE_MS);
     });
     expect(onConfirmFile).toHaveBeenCalledTimes(1);
-    expect(onConfirmFile).toHaveBeenCalledWith(SAMPLE_EVENT.event, true);
+    expect(onConfirmFile).toHaveBeenCalledWith(SAMPLE_EVENT.event, false);
   });
 
   it('FileArchiveView_resets_and_cancels_grace_when_recording_id_changes', () => {
@@ -596,7 +673,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         onRequireSignIn={vi.fn()}
       />,
     );
-    expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
 
     // Once calendar is loaded and not refining, a rejected confirm recovers back to review.
     rerender(
@@ -777,7 +854,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       />,
     );
 
-    // Open event dropdown and verify all 4 events + Nearest badge + search filter work.
+    expect(screen.getByText('No event selected')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Event' }));
     expect(screen.getByRole('listbox', { name: 'Event' })).toBeTruthy();
     expect(screen.getByText('4 events')).toBeTruthy();
@@ -942,7 +1019,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(screen.getAllByText('Sending to archive…')).toHaveLength(2);
   });
 
-  it('FileArchiveView_allows_arming_archive_while_importing_or_refining_and_resolves_progressFiles', () => {
+  it('FileArchiveView blocks filing during refinement and resolves progressFiles', () => {
     vi.useFakeTimers();
     const onConfirmFile = vi.fn();
     const rec = makeRecording();
@@ -950,6 +1027,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       <FileArchiveView
         recording={rec}
         calendar={SAMPLE_CALENDAR}
+        hostEvent={SAMPLE_EVENT}
         defaultOpen
         refining
         signedIn
@@ -960,19 +1038,11 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     );
 
     const holdBtn = screen.getByRole('button', { name: 'Hold to file' }) as HTMLButtonElement;
-    expect(holdBtn.disabled).toBe(false);
-    expect(screen.getByText('Will file automatically after refine…')).toBeTruthy();
-
+    expect(holdBtn.disabled).toBe(true);
+    expect(screen.getByText('Review the transcript when processing finishes.')).toBeTruthy();
     fireEvent.pointerDown(holdBtn);
-    act(() => {
-      vi.advanceTimersByTime(1_450);
-    });
-    expect(screen.getByText(/Filing in \d+s/)).toBeTruthy();
-    act(() => {
-      vi.advanceTimersByTime(8_100);
-    });
-    expect(onConfirmFile).toHaveBeenCalledWith(expect.any(String), true);
-    expect(screen.getByText('Will file automatically after refine…')).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(HOLD_TO_FILE_MS + FILE_GRACE_MS); });
+    expect(onConfirmFile).not.toHaveBeenCalled();
     vi.useRealTimers();
 
     rerender(

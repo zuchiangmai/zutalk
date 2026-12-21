@@ -979,7 +979,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 env.views.invalidate(ViewKind::Library, None);
             }
             let survey = if service == Service::Soniox && has_soniox {
-                Some(run_survey(env, &snap, &busy, false)?)
+                Some(run_survey(env, &snap, &busy)?)
             } else {
                 None
             };
@@ -1621,6 +1621,13 @@ fn run_sign(
 
     let has_soniox = snap.keys.from(Service::Soniox) != From::Nowhere;
     if let Ok(shelf) = &snap.shelf {
+        if snap.ours.is_some() {
+            match interrupt_stale_filings(env, shelf) {
+                Ok(true) => say.push("city.interrupted"),
+                Ok(false) => {}
+                Err(code) => say.push(code),
+            }
+        }
         let path = index_path(&config.data, shelf.by());
         let tapes = config.tapes();
         let opened_path = match Index::open(&path, shelf, &tapes, env.root.stats()) {
@@ -1653,11 +1660,11 @@ fn run_sign(
 
     env.views.invalidate_all();
 
-    let survey = match run_survey(env, &snap, busy, true) {
+    let survey = match run_survey(env, &snap, busy) {
         Ok(survey) => survey,
         Err(c) => {
             say.push(c);
-            Survey { unsealed: Vec::new(), sweep: false, filings: Vec::new() }
+            Survey { unsealed: Vec::new(), sweep: false }
         }
     };
 
@@ -1733,14 +1740,27 @@ fn run_refresh(
     Ok(Refreshed { rev, keys, left, quota })
 }
 
-fn run_survey(
-    env: &DeskEnv,
-    snap: &Snapshot,
-    busy: &[String],
-    include_filings: bool,
-) -> Result<Survey, &'static str> {
+fn interrupt_stale_filings(env: &DeskEnv, shelf: &Shelf) -> Result<bool, &'static str> {
+    let interrupted: Vec<_> = shelf
+        .kept::<Filing>(FILING)
+        .map_err(fail)?
+        .into_iter()
+        .filter(|(id, f)| f.state.is_empty() && !env.is_audio_busy(id))
+        .map(|(id, filing)| {
+            let stopped = Filing { state: "city.interrupted".into(), audio: false, ..filing };
+            (id, Some(stopped))
+        })
+        .collect();
+    if interrupted.is_empty() {
+        return Ok(false);
+    }
+    shelf.put("", FILING, &interrupted, now()).map_err(fail)?;
+    Ok(true)
+}
+
+fn run_survey(env: &DeskEnv, snap: &Snapshot, busy: &[String]) -> Result<Survey, &'static str> {
     let Ok(shelf) = &snap.shelf else {
-        return Ok(Survey { unsealed: Vec::new(), sweep: false, filings: Vec::new() });
+        return Ok(Survey { unsealed: Vec::new(), sweep: false });
     };
     let tapes = env.config.tapes();
     let has_key = snap.keys.from(Service::Soniox) != From::Nowhere;
@@ -1763,17 +1783,7 @@ fn run_survey(
         .into_iter()
         .filter(|id| !busy_set.contains(id.as_str()) && tape::kept(&tapes.join(id)))
         .collect();
-    let filings = if include_filings && snap.ours.is_some() {
-        shelf
-            .kept::<Filing>(FILING)
-            .map_err(fail)?
-            .into_iter()
-            .filter(|(_, f)| f.state.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(Survey { unsealed, sweep: has_key, filings })
+    Ok(Survey { unsealed, sweep: has_key })
 }
 
 /// Applies a single user mutation to its Zu pack and returns the surgical delta category.

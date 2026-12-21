@@ -34,6 +34,15 @@ void require(bool ok) {
         throw EXIT_FAILURE;
 }
 
+void verifyDigest(const void *buffer, size_t size, const char *digest) {
+    uint8_t sha[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(buffer, static_cast<CC_LONG>(size), sha);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (size_t i = 0; i < sizeof(sha); ++i)
+        snprintf(hex + 2 * i, 3, "%02x", sha[i]);
+    require(strcmp(hex, digest) == 0);
+}
+
 void readVerified(NSString *directory, NSString *name, void *buffer, size_t size, const char *digest) {
     NSString *path = [directory stringByAppendingPathComponent:name];
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.fileSystemRepresentation, "rb"), fclose);
@@ -41,12 +50,41 @@ void readVerified(NSString *directory, NSString *name, void *buffer, size_t size
     require(file && fstat(fileno(file.get()), &info) == 0 && S_ISREG(info.st_mode) &&
             info.st_size == static_cast<off_t>(size));
     require(fread(buffer, 1, size, file.get()) == size);
-    uint8_t sha[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(buffer, static_cast<CC_LONG>(size), sha);
-    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    for (size_t i = 0; i < sizeof(sha); ++i)
-        snprintf(hex + 2 * i, 3, "%02x", sha[i]);
-    require(strcmp(hex, digest) == 0);
+    verifyDigest(buffer, size, digest);
+}
+
+constexpr size_t kTableWords = 256 + 2 * (kEnd - 256);
+constexpr size_t kPatternBytes = 110;
+constexpr size_t kTableBytes = kTableWords * sizeof(uint32_t) + kPatternBytes;
+constexpr auto kTableDigest = "893f89e8ed6726c62e373090e8b19f865cc516c0203d7d4d7cb8840e8d79a3cf";
+
+int packTokenizer(NSString *directory) {
+    auto data = [NSMutableData dataWithLength:11422654];
+    readVerified(directory, @"tokenizer.json", data.mutableBytes, data.length,
+                 "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4");
+    NSDictionary *spec = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+    NSString *pattern = spec[@"pre_tokenizer"][@"pretokenizers"][0][@"pattern"][@"Regex"];
+    NSDictionary *vocab = spec[@"model"][@"vocab"];
+    NSArray *rules = spec[@"model"][@"merges"];
+    require(vocab.count == kEnd && rules.count == kEnd - 256);
+    std::vector<uint32_t> table;
+    table.reserve(kTableWords);
+    unsigned next = 256;
+    for (unsigned i = 0; i < 256; ++i) {
+        unichar ch = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || i >= 174 ? i : next++;
+        NSString *symbol = [NSString stringWithCharacters:&ch length:1];
+        table.push_back([vocab[symbol] unsignedIntValue]);
+    }
+    for (NSArray *rule in rules) {
+        table.push_back([vocab[rule[0]] unsignedIntValue]);
+        table.push_back([vocab[rule[1]] unsignedIntValue]);
+    }
+    auto packed = [NSMutableData dataWithBytes:table.data() length:table.size() * sizeof(uint32_t)];
+    [packed appendData:[pattern dataUsingEncoding:NSUTF8StringEncoding]];
+    require(packed.length == kTableBytes);
+    verifyDigest(packed.bytes, packed.length, kTableDigest);
+    require(fwrite(packed.bytes, 1, packed.length, stdout) == packed.length);
+    return 0;
 }
 
 using Tokens = std::vector<uint32_t>;
@@ -90,31 +128,25 @@ class Tokenizer {
 public:
     explicit Tokenizer(NSString *directory) {
         @autoreleasepool {
-            auto data = [NSMutableData dataWithLength:11422654];
-            readVerified(directory, @"tokenizer.json", data.mutableBytes, data.length,
-                         "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4");
-            NSDictionary *spec = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
-            NSString *pattern = spec[@"pre_tokenizer"][@"pretokenizers"][0][@"pattern"][@"Regex"];
+            std::vector<uint32_t> table((kTableBytes + 3) / 4);
+            readVerified(directory, @"tokenizer.bin", table.data(), kTableBytes, kTableDigest);
+            NSString *pattern = [[NSString alloc] initWithBytes:table.data() + kTableWords
+                                                       length:kPatternBytes
+                                                     encoding:NSUTF8StringEncoding];
             splitter = [NSRegularExpression regularExpressionWithPattern:pattern options:0 error:nullptr];
             require(splitter != nil);
-            NSDictionary *vocab = spec[@"model"][@"vocab"];
-            NSArray *rules = spec[@"model"][@"merges"];
-            require(vocab.count == kEnd && rules.count == kEnd - bytes.size());
             decoded.resize(kEnd);
-            unsigned next = 256;
             for (unsigned i = 0; i < bytes.size(); ++i) {
-                unichar ch = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || i >= 174 ? i : next++;
-                NSString *symbol = [NSString stringWithCharacters:&ch length:1];
-                bytes[i] = [vocab[symbol] unsignedIntValue];
+                bytes[i] = table[i];
                 decoded[bytes[i]] = std::string(1, static_cast<char>(i));
             }
-            uint32_t token = bytes.size();
-            merges.reserve(rules.count);
-            for (NSArray *rule in rules) {
-                uint32_t a = [vocab[rule[0]] unsignedIntValue];
-                uint32_t b = [vocab[rule[1]] unsignedIntValue];
+            merges.reserve(kEnd - bytes.size());
+            size_t offset = bytes.size();
+            for (uint32_t token = bytes.size(); token < kEnd; ++token) {
+                uint32_t a = table[offset++];
+                uint32_t b = table[offset++];
                 merges.emplace(pair(a, b), token);
-                decoded[token++] = decoded[a] + decoded[b];
+                decoded[token] = decoded[a] + decoded[b];
             }
         }
     }
@@ -128,9 +160,9 @@ public:
         result.push_back(kStartMessage);
         NSString *user =
             zh ? @"user\n录音文字：\n%@"
-                 @"\n\n用一个简短的中文名词短语概括主要话题，限18字以内。不要人名、编号、金额。仅输出标题。"
-               : @"user\nTranscript:\n%@\n\nName the central subject and key issue in a single specific "
-                 @"English title (3 to 7 words). No names, IDs or numbers. Title only.";
+                 @"\n\n用原文中的关键词为录音取一个具体的中文短标题，突出讨论对象和问题，限16字以内。不编造事实，不含人名、编号、金额。仅输出标题。"
+               : @"user\nTranscript:\n%@\n\nUse the original wording to name the main subject and issue in one short "
+                 @"English noun phrase. Preserve uncertainty. No invented details, names or numbers. Title only.";
         encode([NSString stringWithFormat:user, text], result);
         result.push_back(kEndMessage);
         encode(@"\n", result);
@@ -412,10 +444,12 @@ int run(NSString *directory) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2)
-        return 1;
     @autoreleasepool {
         try {
+            if (argc == 3 && strcmp(argv[1], "--pack") == 0)
+                return packTokenizer([NSString stringWithUTF8String:argv[2]]);
+            if (argc != 2)
+                return 1;
             return run([NSString stringWithUTF8String:argv[1]]);
         } catch (...) {
             return 1;

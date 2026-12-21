@@ -1038,6 +1038,8 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
       />,
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Event' }));
+    fireEvent.click(screen.getByRole('option', { name: /Morning sync/ }));
     const holdBtn = screen.getByRole('button', { name: 'Hold to file' });
     fireEvent.pointerDown(holdBtn);
     act(() => {

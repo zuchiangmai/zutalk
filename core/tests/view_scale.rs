@@ -1246,11 +1246,21 @@ fn title_windows() {
               WHERE recording_id=?1 AND take=1", [id],
         ).unwrap();
         let mut bounded_rows = 0;
-        for (start, count, text) in [
-            (0, 40, "Planning bicycle safety beside the library"),
-            (lines / 2 - 10, 20, "Crosswalk safety at the bicycle crossing"),
-            (lines - 20, 20, "Reviewing bicycle safety after the trial"),
-        ] {
+        for (window, text) in [
+            "Planning bicycle safety beside the library",
+            "Traffic near the bicycle lane",
+            "Turning bicycle safety rules",
+            "Crosswalk safety at the bicycle crossing",
+            "Cycle visibility and bicycle safety",
+            "Safety training for bicycle commuters",
+            "Road markings for bicycle safety",
+            "Reviewing bicycle safety after the trial",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let start = window as u32 * (lines - 10) / 7;
+            let count = 10;
             bounded_rows += conn.execute(
                 "UPDATE take_lines SET t0=seq*5000, text=?4 WHERE recording_id=?1 AND take=1 AND seq>=?2 AND seq<?3",
                 params![id,start,start+count,text],
@@ -1259,6 +1269,7 @@ fn title_windows() {
         assert_eq!(bounded_rows, 80);
         let title = reader.title_excerpt(id, 1).unwrap();
         assert_eq!(title.language, "en");
+        assert_eq!(title.text.lines().count(), 8);
         assert!(title.text.contains("Planning"));
         assert!(title.text.contains("Crosswalk"));
         assert!(title.text.contains("Reviewing"));
@@ -1394,4 +1405,66 @@ fn title_windows_preserve_each_section_when_rows_are_sparse() {
     assert!(title.text.contains("entrance") && title.text.contains("exit"));
     conn.execute("DELETE FROM take_lines WHERE take=1", []).unwrap();
     assert!(idx.title_excerpt("sparse", 1).unwrap().text.is_empty());
+}
+
+#[test]
+fn title_windows_find_repeated_topics_despite_opening_and_closing_chatter() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "event", 0, 6_590_000, 659);
+    conn.execute(
+        "UPDATE take_lines SET language='zh', text=CASE
+            WHEN seq<40 OR seq BETWEEN 319 AND 338 OR seq>=639 THEN '会议室投影仪需要调整。'
+            WHEN seq%2=0 THEN '雨水收集用于花园灌溉。'
+            ELSE '花园灌溉用雨水，讨论蓄水池。' END",
+        [],
+    )
+    .unwrap();
+    let sample = idx.title_excerpt("event", 1).unwrap();
+    assert!(sample.text.contains("灌溉"));
+    assert!(sample.tags.iter().any(|t| t.label == "灌溉" && t.at_ms == 920_000));
+}
+
+#[test]
+fn title_windows_reject_an_isolated_topic_and_unrelated_output() {
+    use zutalk_core::knowledge::title_excerpt::TitleExcerpt;
+    let sample = TitleExcerpt {
+        text: [
+            "先检查屏幕连接。",
+            "字幕的翻译需要加快。",
+            "双语字幕有延迟。",
+            "订购投影仪。",
+            "网络阻塞会增加延迟。",
+            "讲师反映字幕滞后。",
+            "字幕校对需要时间。",
+            "下次再测一次延迟。",
+        ]
+        .join("\n"),
+        language: "zh".into(),
+        tags: vec![],
+    };
+    assert!(sample.validated_title("订购投影仪").is_none());
+    assert!(sample.validated_title("电池采购").is_none());
+    assert_eq!(sample.validated_title("字幕延迟优化").as_deref(), Some("字幕延迟优化"));
+    let short = TitleExcerpt {
+        text: "Talk about bicycle maintenance.".into(),
+        language: "en".into(),
+        tags: vec![],
+    };
+    assert_eq!(
+        short.validated_title("Bicycle Maintenance").as_deref(),
+        Some("Bicycle Maintenance")
+    );
+    assert!(short.validated_title("Library Hours").is_none());
+    assert!(short.validated_title("Bicycle #99412").is_none());
+    let guide = TitleExcerpt { text: "Training new guides".into(), ..short };
+    assert!(guide.validated_title("Rain forecast").is_none());
+    let edit = TitleExcerpt { text: "播客剪辑。保留片尾。".into(), ..sample };
+    assert_eq!(
+        edit.validated_title("播客剪辑方案：删试音段，保留片尾，下周执行").as_deref(),
+        Some("播客剪辑方案")
+    );
 }

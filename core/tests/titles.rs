@@ -232,7 +232,7 @@ async fn automatic_titles_require_an_explicit_opt_in() {
     let pack = dir.path().join("models/qwen3-0.6b-4bit-73e3e38d981303bc594367cd910ea6eb48349da8");
     std::fs::create_dir_all(&pack).unwrap();
     for (name, bytes) in
-        [("config.json", 937), ("tokenizer.json", 11_422_654), ("model.safetensors", 335_450_584)]
+        [("config.json", 937), ("tokenizer.bin", 1_212_230), ("model.safetensors", 335_450_584)]
     {
         std::fs::File::create(pack.join(name)).unwrap().set_len(bytes).unwrap();
     }
@@ -270,6 +270,9 @@ async fn native_title_install_generate_restart_and_remove() {
         provider.manage(ModelAction::Download, token.clone()).await,
         Ok(TitleModelStatus::Manual)
     );
+    let pack = data.path().join("models/qwen3-0.6b-4bit-73e3e38d981303bc594367cd910ea6eb48349da8");
+    assert!(!pack.join("tokenizer.json").exists());
+    assert_eq!(std::fs::metadata(pack.join("tokenizer.bin")).unwrap().len(), 1_212_230);
     let mut app = App::with(Config { title_model: Some(provider.clone()), ..config(data.path()) });
     app.wait_library(|rows| rows.len() == 1).await;
     app.until(|s| s.title_model == TitleModelStatus::Manual).await;

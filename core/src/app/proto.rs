@@ -623,8 +623,8 @@ where
 /// through here. `Update` installs the newer version that is ready and relaunches the app, never
 /// while recording or importing. `DestroyAudio` deletes a recording's audio for good and keeps its
 /// text; `Term` puts a term in the glossary, or (none) takes it out. `City` reads the calendar of
-/// the city at an address; `File` files a recording to one of its events, with its audio unless
-/// `audio` is false or none is left.
+/// the city at an address. `File` submits a transcript to a selected event. It includes
+/// available audio only if the user explicitly requested it for this submission.
 #[derive(Clone, PartialEq, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "do")]

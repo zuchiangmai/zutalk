@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Calendar } from '$proto/Calendar';
 import type { CityEvent } from '$proto/CityEvent';
 import type { HostEvent } from '$proto/HostEvent';
-import type { HostState } from '$proto/HostState';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import {
@@ -11,7 +10,6 @@ import {
   langName,
   langSource,
   openIdentitySheet,
-  pickNearestEvent,
   say,
   send,
   sessionSource,
@@ -86,38 +84,11 @@ export function HostView({
   onToggleCaptionsWindow,
 }: HostViewProps) {
   const { host, setup, devices, languages } = state;
-  const [selectedPath, setSelectedPath] = useState<string | null>(() => {
-    if (host.is === 'Armed' || host.is === 'Arming' || host.is === 'Live') {
-      return host.event?.event ?? null;
-    }
-    return null;
-  });
-  const [clearedEvent, setClearedEvent] = useState(false);
   const [langPicker, setLangPicker] = useState<'spoken' | 'shown' | null>(null);
   const [qrExpanded, setQrExpanded] = useState(false);
 
-  const events = calendar?.events ?? [];
-  const nearestEvent = useMemo(() => pickNearestEvent(events, nowMs), [events, nowMs]);
-
-  const activeCityEvent: CityEvent | null = useMemo(() => {
-    if (clearedEvent || events.length === 0) return null;
-    if (selectedPath) {
-      const found = events.find((e) => e.path === selectedPath);
-      if (found) return found;
-    }
-    return nearestEvent;
-  }, [clearedEvent, events, selectedPath, nearestEvent]);
-
-  const activeHostEvent: HostEvent | null = useMemo(() => {
-    if (clearedEvent) return null;
-    if (activeCityEvent && calendar) {
-      return toHostEvent(calendar.address, activeCityEvent);
-    }
-    if (host.is === 'Armed' || host.is === 'Arming' || host.is === 'Live') {
-      return host.event;
-    }
-    return null;
-  }, [clearedEvent, activeCityEvent, calendar, host]);
+  const activeHostEvent = 'event' in host ? host.event : null;
+  const selectedPath = activeHostEvent?.city === calendar?.address ? activeHostEvent?.event : null;
 
   const captionsOn =
     host.is === 'Arming'
@@ -177,15 +148,7 @@ export function HostView({
   }, [qrExpanded]);
 
   const handleSelectEvent = (ev: CityEvent | null) => {
-    if (ev && calendar) {
-      setClearedEvent(false);
-      setSelectedPath(ev.path);
-      onArm(toHostEvent(calendar.address, ev), captionsOn);
-    } else {
-      setClearedEvent(true);
-      setSelectedPath(null);
-      onArm(null, captionsOn);
-    }
+    onArm(ev && calendar ? toHostEvent(calendar.address, ev) : null, captionsOn);
   };
 
   const handleToggleCaptions = () => {
@@ -237,8 +200,8 @@ export function HostView({
             </span>
             <CityEventPicker
               calendar={calendar}
-              selectedPath={activeCityEvent?.path ?? null}
-              fallbackTitle={activeHostEvent?.title ?? null}
+              selectedPath={selectedPath ?? null}
+              fallbackTitle={!calendar ? activeHostEvent?.title : null}
               fallbackCity={activeHostEvent?.city ?? null}
               defaultCity={setup.city ?? null}
               cityLoad={cityLoad}
@@ -247,8 +210,7 @@ export function HostView({
               wide
               onSelect={handleSelectEvent}
               onLoadCity={(address) => {
-                setClearedEvent(false);
-                setSelectedPath(null);
+                if (activeHostEvent && address !== activeHostEvent.city) onArm(null, captionsOn);
                 onLoadCity(address);
               }}
             />
@@ -497,7 +459,6 @@ export function HostPage() {
   const calendarQuery = useQuery({ view: 'Calendar' });
   const armedOnEntryRef = useRef(false);
   const loadedCityRef = useRef<string | null>(null);
-  const autoAttachedCityRef = useRef<string | null>(null);
 
   const calendar = calendarQuery.data;
 
@@ -516,29 +477,9 @@ export function HostPage() {
     }
     if (!armedOnEntryRef.current && state.host.is === 'Idle') {
       armedOnEntryRef.current = true;
-      const nearest = calendar ? pickNearestEvent(calendar.events, Date.now()) : null;
-      const ev = nearest && calendar ? toHostEvent(calendar.address, nearest) : null;
-      if (calendar && ev) autoAttachedCityRef.current = calendar.address;
-      void send({ do: 'HostArm', event: ev, captions: true });
+      void send({ do: 'HostArm', event: null, captions: true });
     }
-  }, [state, calendar]);
-
-  useEffect(() => {
-    if (!state || !calendar || calendar.events.length === 0) return;
-    if (autoAttachedCityRef.current === calendar.address) return;
-    const host: HostState = state.host;
-    if (host.is === 'Armed' && host.event === null) {
-      const nearest = pickNearestEvent(calendar.events, Date.now());
-      if (nearest) {
-        autoAttachedCityRef.current = calendar.address;
-        void send({
-          do: 'HostArm',
-          event: toHostEvent(calendar.address, nearest),
-          captions: host.captions,
-        });
-      }
-    }
-  }, [state, calendar]);
+  }, [state]);
 
   if (!state) {
     return (
@@ -556,7 +497,6 @@ export function HostPage() {
       cityLoad={cityLoad}
       onLoadCity={(address) => {
         loadedCityRef.current = address;
-        autoAttachedCityRef.current = null;
         if (state.setup.city !== address) {
           void send({ do: 'Setup', setup: { ...state.setup, city: address } });
         }
@@ -567,7 +507,6 @@ export function HostPage() {
           openIdentitySheet('ask');
           return;
         }
-        if (calendar) autoAttachedCityRef.current = calendar.address;
         void send({ do: 'HostArm', event, captions });
       }}
       onStart={() => void send({ do: 'Start' })}

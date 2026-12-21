@@ -202,11 +202,10 @@ pub(crate) struct Refreshed {
     pub quota: Option<Quota>,
 }
 
-/// Unfinished background work surveyed on `desk` (`recover` + `resume`).
+/// Unsealed recordings and cleanup work found on the local shelf.
 pub(crate) struct Survey {
     pub unsealed: Vec<String>,
     pub sweep: bool,
-    pub filings: Vec<(String, Filing)>,
 }
 
 /// Complete result of switching the signing identity on `desk` (carries no keys).
@@ -2620,8 +2619,7 @@ impl Work {
                             guard.remove(&id);
                         }
                     }
-                    let sent =
-                        results.send(Msg::Wrote { id, epoch, ok: false, refile: None }).await;
+                    let sent = results.send(Msg::Wrote { id, epoch, ok: false }).await;
                     let _ = sent; // dropped: the hub has ended
                     continue;
                 }
@@ -2661,7 +2659,7 @@ impl Work {
         let Ok(shelf) = snap.shelf else {
             let results = self.results.clone();
             self.tree.spawn("job.write", async move {
-                let _ = results.send(Msg::Wrote { id, epoch, ok: false, refile: None }).await; // dropped: the hub has ended
+                let _ = results.send(Msg::Wrote { id, epoch, ok: false }).await; // dropped: the hub has ended
             });
             return;
         };

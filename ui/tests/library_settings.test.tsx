@@ -418,7 +418,7 @@ describe('SettingsPage', () => {
     expect(screen.queryByRole('group', { name: 'Automatic titles' })).toBeNull();
     model('Unsupported');
     expect(screen.queryByRole('button', { name: 'Download & Enable' })).toBeNull();
-    expect(screen.getByText('Unavailable on this device.')).toBeTruthy();
+    expect(screen.getByText('Requires a Mac with Apple silicon and macOS 14 or later.')).toBeTruthy();
   });
 
   it('keeps the ZIP available after the notice and warns when logs are missing', () => {

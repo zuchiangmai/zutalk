@@ -19,9 +19,8 @@ use crate::id::keys::{self, Chain, Ours, Secret, Service, Who};
 use crate::id::quota;
 use crate::knowledge::topic;
 use crate::live::frame::Frame;
-use crate::out::city::Filing;
 use crate::out::host::{self, HOST_ARM_POLL_MS, HOST_KEEPALIVE_MS, HOST_SLOT_MS, Write};
-use crate::record::shelf::{FILING, Shelf};
+use crate::record::shelf::Shelf;
 use crate::record::takes::{RefineEvent, RefineFailure, RefineStatus, refine_step};
 use crate::rt::queue::Tx;
 use crate::rt::signal::{Reading, Register};
@@ -171,11 +170,11 @@ impl RefineGate {
                 let id = job.ctx.id.clone();
                 let epoch = job.ctx.epoch;
                 let results = job.ctx.results.clone();
-                let (ok, refile) = match job.mode {
+                let ok = match job.mode {
                     RefineMode::Write => job.ctx.write_job(permit, job.queued_at).await,
-                    RefineMode::Recovered => (job.ctx.finish_recovered(permit).await, None),
+                    RefineMode::Recovered => job.ctx.finish_recovered(permit).await,
                 };
-                let sent = results.send(Msg::Wrote { id, epoch, ok, refile }).await;
+                let sent = results.send(Msg::Wrote { id, epoch, ok }).await;
                 let _ = sent; // dropped: the hub has ended
             });
         }
@@ -810,46 +809,16 @@ impl WriteCtx {
         self.refine_bg.notify_settled();
         let ok = !self.cancel.is_cancelled() && self.seal(recovered).await;
         self.clear_cancel_slot();
-        let sent = self
-            .results
-            .send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch, ok, refile: None })
-            .await;
+        let sent =
+            self.results.send(Msg::Wrote { id: self.id.clone(), epoch: self.epoch, ok }).await;
         let _ = sent; // dropped: the hub has ended
-    }
-
-    async fn prepare_refile(&self) -> Option<Filing> {
-        let shelf = self.shelf.clone();
-        let id = self.id.clone();
-        let prior =
-            self.work_tree
-                .blocking("filing.check", move || {
-                    shelf.kept::<Filing>(FILING).ok().and_then(|rows| {
-                        rows.into_iter().rev().find(|(k, _)| k == &id).map(|(_, f)| f)
-                    })
-                })
-                .await
-                .ok()??;
-        if prior.state != "city.filed" {
-            return None;
-        }
-        let updated = Filing {
-            state: String::new(),
-            audio: prior.audio && tape::kept(&self.tape()),
-            ..prior
-        };
-        let reset = self
-            .index_sync
-            .filing_updated(self.id.clone(), self.shelf.clone(), updated.clone())
-            .await;
-        let _ = reset; // dropped: best-effort filing reset before auto-refile
-        Some(updated)
     }
 
     pub(super) async fn write_job(
         &self,
         initial_permit: RefinePermit,
         queued_at: tokio::time::Instant,
-    ) -> (bool, Option<Filing>) {
+    ) -> bool {
         let _guard = RefineGuard {
             id: self.id.clone(),
             epoch: self.epoch,
@@ -858,7 +827,7 @@ impl WriteCtx {
             views: self.views.clone(),
         };
         if self.cancel.is_cancelled() {
-            return (false, None);
+            return false;
         }
         sync_refine_limit(&self.refine_bg, &self.keys);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -873,7 +842,7 @@ impl WriteCtx {
         let tape_dir = self.tape();
         let _owner = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return (false, None),
+            () = self.cancel.cancelled() => return false,
             owner = write::JournalUse::acquire(&tape_dir) => owner,
         };
         let mut retry_n: u32 = 0;
@@ -1073,7 +1042,7 @@ impl WriteCtx {
         if self.cancel.is_cancelled() {
             write::cleanup_cancelled(&self.http, &self.tape(), &self.config.soniox, &*self.keys)
                 .await;
-            return (false, None);
+            return false;
         }
         match written {
             Ok(()) if entered.load(Ordering::Acquire) => {
@@ -1094,10 +1063,9 @@ impl WriteCtx {
                     *cur = next;
                 }
                 self.spawn_auto_titles();
-                let refile = self.prepare_refile().await;
-                (true, refile)
+                true
             }
-            Ok(()) => (true, None),
+            Ok(()) => true,
             Err(end) => {
                 let raw = code(end);
                 let failed_at = now();
@@ -1133,7 +1101,7 @@ impl WriteCtx {
                     self.spawn_auto_titles();
                 }
                 self.said.say(mapped);
-                (false, None)
+                false
             }
         }
     }

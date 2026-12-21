@@ -3,6 +3,11 @@ set -euo pipefail
 exe=${1:?usage: smoke.sh executable model-directory}
 model=${2:?usage: smoke.sh executable model-directory}
 
+if [[ -f "$model/tokenizer.json" ]]; then
+    "$exe" --pack "$model" | cmp - "$model/tokenizer.bin"
+fi
+[[ $(wc -c <"$model/tokenizer.bin") -eq 1212230 ]]
+
 assert_rejected() {
     local response
     if response=$("$exe" "$1" <<<"$2"); then exit 1; fi

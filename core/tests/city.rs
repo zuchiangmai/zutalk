@@ -695,7 +695,7 @@ async fn each_refusal_is_said_and_kept_and_the_audio_alone_can_be_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_filing_a_restart_left_on_its_way_goes_on() {
+async fn interrupted_filing_requires_review_and_a_new_explicit_audio_choice() {
     let _store = STORE.lock().await;
     signed_in();
     let (city, server) = City::open().await;
@@ -706,7 +706,7 @@ async fn a_filing_a_restart_left_on_its_way_goes_on() {
     let owed = Filing {
         city: server.uri(),
         did: CITY.into(),
-        event,
+        event: event.clone(),
         title: "Open mic".into(),
         audio: true,
         key: key.clone(),
@@ -714,12 +714,32 @@ async fn a_filing_a_restart_left_on_its_way_goes_on() {
     };
     shelf(data.path()).put("", FILING, &[(id.clone(), Some(owed))], NOW).unwrap();
     let mut app = App::with(config(data.path()));
+
+    let rec = app.wait_recording(&id, |r| filed(r).is_some_and(|f| !f.state.is_empty())).await;
+    let interrupted = filed(rec.as_ref()).unwrap();
+    assert_eq!(interrupted.state, "city.interrupted");
+    assert!(!interrupted.audio);
+    assert_eq!(interrupted.key, key);
+    assert!(city.bodies(&key).is_empty());
+    assert!(city.0.lock().unwrap().files.is_empty());
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    app.send(Command::City { address: server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+    app.send(Command::File { id: id.clone(), event, audio: false });
     app.notice("city.filed").await;
     let bodies = city.bodies(&key);
-    assert_eq!(bodies.len(), 2, "{:?}", bodies.keys());
-    assert_eq!(city.0.lock().unwrap().files.len(), 4);
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[&("tape/take".into(), key)].get("parts").is_none());
+    assert_eq!(city.0.lock().unwrap().files.len(), 3);
     let rec = app.wait_recording(&id, |r| filed(r).is_some()).await;
     assert_eq!(filed(rec.as_ref()).unwrap().state, "city.filed");
+}
+
+#[test]
+fn a_filing_requires_an_explicit_audio_option() {
+    let missing = json!({ "do": "File", "id": "rec", "event": "ev" });
+    assert!(serde_json::from_value::<Command>(missing).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

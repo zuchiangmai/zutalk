@@ -46,7 +46,7 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "bundleVersion": "103",
+      "bundleVersion": "104",
       "files": { "Helpers/zutalk-title": "../target/title-helper/zutalk-title" },
       "entitlements": "Entitlements.plist",
       "minimumSystemVersion": "12.5",

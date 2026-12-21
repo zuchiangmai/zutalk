@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { Calendar } from '$proto/Calendar';
 import type { HostEvent } from '$proto/HostEvent';
 import type { RecordingView } from '$proto/RecordingView';
@@ -13,7 +13,6 @@ import {
   langName,
   langSource,
   openIdentitySheet,
-  pickNearestEvent,
   progressSource,
   send,
   stateSource,
@@ -25,7 +24,7 @@ import {
   type FilePhase,
 } from '../bus';
 import { Icon } from '../ds/icons';
-import { Button, Card, Pill, Tag } from '../ds/primitives';
+import { Button, Card, Pill, Seg, Tag } from '../ds/primitives';
 import { findWriting } from '../ds/stateView';
 import { CityEventPicker } from './CityEventPicker';
 
@@ -63,6 +62,7 @@ export type FileArchiveViewProps = {
   onLoadCity: (address: string) => void;
   onConfirmFile: (eventPath: string, audio: boolean) => Promise<boolean> | boolean | void;
   onRequireSignIn: () => void;
+  onReview?: () => void;
 };
 
 /** Pure props hold-to-file (1.4 s) + undoable grace (8 s) archive card (`HostFile.dc.html`). */
@@ -82,15 +82,16 @@ export function FileArchiveView({
   onLoadCity,
   onConfirmFile,
   onRequireSignIn,
+  onReview,
 }: FileArchiveViewProps) {
   const { row } = recording;
   const activeFile = findWriting(progressFiles, progressFile, row.id);
   const [phase, setPhase] = useState<FilePhase>(() =>
     deriveInitialPhase(recording, activeFile, defaultOpen),
   );
-  const [includeAudio, setIncludeAudio] = useState<boolean>(row.audio);
-  const [selectedEventPath, setSelectedEventPath] = useState<string | null>(
-    hostEvent?.event ?? recording.filed?.event ?? null,
+  const [includeAudio, setIncludeAudio] = useState(false);
+  const [target, setTarget] = useState<{ city: string; event: string; did?: string } | null>(
+    recording.filed ?? hostEvent,
   );
   const [graceRemainingSec, setGraceRemainingSec] = useState<number>(
     Math.ceil(FILE_GRACE_MS / 1_000),
@@ -106,45 +107,33 @@ export function FileArchiveView({
   const confirmRef = useRef(onConfirmFile);
   confirmRef.current = onConfirmFile;
 
-  const events = calendar?.events ?? [];
-  const nearestEvent = useMemo(() => pickNearestEvent(events, nowMs), [events, nowMs]);
-
-  const resolvedEvent: { path: string; title: string; city: string } | null = useMemo(() => {
-    if (selectedEventPath) {
-      const fromCal = events.find((e) => e.path === selectedEventPath);
-      if (fromCal && calendar) {
-        return { path: fromCal.path, title: fromCal.title, city: calendar.address };
-      }
-      if (hostEvent && hostEvent.event === selectedEventPath) {
-        return { path: hostEvent.event, title: hostEvent.title, city: hostEvent.city };
-      }
-      if (recording.filed && recording.filed.event === selectedEventPath) {
-        return {
-          path: recording.filed.event,
-          title: recording.filed.title,
-          city: recording.filed.city,
-        };
-      }
-    }
-    if (hostEvent) {
-      return { path: hostEvent.event, title: hostEvent.title, city: hostEvent.city };
-    }
-    if (nearestEvent && calendar) {
-      return { path: nearestEvent.path, title: nearestEvent.title, city: calendar.address };
-    }
-    return null;
-  }, [selectedEventPath, events, calendar, hostEvent, nearestEvent, recording.filed]);
-
-  const canSubmitEvent =
-    calendar !== null &&
-    resolvedEvent !== null &&
-    calendar.events.some((e) => e.path === resolvedEvent.path);
+  const resolvedEvent = calendar && target && calendar.address === target.city &&
+    (!target.did || target.did === calendar.did)
+    ? calendar.events.find(e => e.path === target.event)
+    : null;
   const busy = importing || refining;
-  const canHold = canSubmitEvent;
-
+  const canHold = !!resolvedEvent && !busy && (!cityLoad || cityLoad.status === 'idle');
   const effectiveAudio = row.audio && includeAudio;
-  const payloadRef = useRef({ path: resolvedEvent?.path ?? null, audio: effectiveAudio });
-  payloadRef.current = { path: resolvedEvent?.path ?? null, audio: effectiveAudio };
+  const consent = canHold && signedIn && resolvedEvent && calendar
+    ? JSON.stringify([row.id, recording.take, calendar.did, calendar.address,
+        resolvedEvent.path, resolvedEvent.title, resolvedEvent.start, effectiveAudio])
+    : null;
+  const approved = useRef<string | null>(null);
+  const current = useRef(consent);
+  current.current = consent;
+
+  useEffect(() => {
+    if (phase === 'review') onReview?.();
+  }, [phase, onReview]);
+
+  useEffect(() => {
+    if (phase !== 'holding' && phase !== 'grace') return;
+    if (!consent || approved.current !== consent) {
+      holdStartedAtRef.current = null;
+      setIncludeAudio(false);
+      setPhase('review');
+    }
+  }, [phase, consent]);
 
   useEffect(() => {
     if (prevRowIdRef.current === row.id) return;
@@ -152,8 +141,8 @@ export function FileArchiveView({
     holdStartedAtRef.current = null;
     setShowHoldHint(false);
     setPhase(deriveInitialPhase(recording, activeFile, defaultOpen));
-    setIncludeAudio(row.audio);
-    setSelectedEventPath(hostEvent?.event ?? recording.filed?.event ?? null);
+    setIncludeAudio(false);
+    setTarget(recording.filed ?? hostEvent);
     setGraceRemainingSec(Math.ceil(FILE_GRACE_MS / 1_000));
   }, [row.id, row.audio, recording, activeFile, defaultOpen, hostEvent]);
 
@@ -169,8 +158,8 @@ export function FileArchiveView({
   }, [recording.filed?.state, activeFile]);
 
   useEffect(() => {
-    if (!row.audio) setIncludeAudio(false);
-  }, [row.audio]);
+    if (!row.audio || busy || !signedIn || !resolvedEvent) setIncludeAudio(false);
+  }, [row.audio, busy, signedIn, resolvedEvent]);
 
   useEffect(() => {
     if (phase !== 'holding') return;
@@ -183,7 +172,8 @@ export function FileArchiveView({
   }, [phase, row.id]);
 
   useEffect(() => {
-    if (phase !== 'grace') return;
+    if (phase !== 'grace' || !resolvedEvent || !consent || approved.current !== consent) return;
+    const path = resolvedEvent.path;
     const targetRowId = row.id;
     const totalSec = Math.ceil(FILE_GRACE_MS / 1_000);
     setGraceRemainingSec(totalSec);
@@ -191,29 +181,29 @@ export function FileArchiveView({
       setGraceRemainingSec((prev) => Math.max(1, prev - 1));
     }, GRACE_COUNTDOWN_TICK_MS);
     const expireId = setTimeout(() => {
-      if (activeIdRef.current !== targetRowId) return;
-      const { path, audio } = payloadRef.current;
+      if (activeIdRef.current !== targetRowId || current.current !== consent) return;
       setPhase((p) => filePhaseStep(p, { is: 'GraceExpire' }));
-      if (path) {
-        void Promise.resolve(confirmRef.current(path, audio)).then(
-          (ok) => {
-            if (ok === false && activeIdRef.current === targetRowId) {
-              setPhase((p) => filePhaseStep(p, { is: 'SubmitRejected' }));
-            }
-          },
-          () => {
-            if (activeIdRef.current === targetRowId) {
-              setPhase((p) => filePhaseStep(p, { is: 'SubmitRejected' }));
-            }
-          },
-        );
-      }
+      setIncludeAudio(false);
+      const rejected = () => {
+        if (activeIdRef.current === targetRowId) {
+          setPhase((p) => filePhaseStep(p, { is: 'SubmitRejected' }));
+        }
+      };
+      void Promise.resolve(confirmRef.current(path, effectiveAudio)).then(ok => {
+        if (ok === false) rejected();
+      }, rejected);
     }, FILE_GRACE_MS);
     return () => {
       clearInterval(tickId);
       clearTimeout(expireId);
     };
-  }, [phase, row.id]);
+  }, [phase, row.id, consent]);
+
+  const reopen = () => {
+    setIncludeAudio(false);
+    setTarget(recording.filed ?? hostEvent);
+    setPhase(p => filePhaseStep(p, { is: 'Reopen' }));
+  };
 
   const startHold = () => {
     if (!canHold) return;
@@ -221,6 +211,7 @@ export function FileArchiveView({
       onRequireSignIn();
       return;
     }
+    approved.current = consent;
     holdStartedAtRef.current = Date.now();
     ignoreNextClickHintRef.current = true;
     setShowHoldHint(false);
@@ -295,16 +286,16 @@ export function FileArchiveView({
     ? t('file.summary_with_audio')
     : t('file.summary_text_only');
   const eventDisplay = resolvedEvent
-    ? [resolvedEvent.city, resolvedEvent.title].filter(Boolean).join(' · ')
+    ? [calendar?.address, resolvedEvent.title].filter(Boolean).join(' · ')
     : '';
 
   if (phase === 'kept') {
     return (
-      <button type="button" className="icon-btn" aria-label={t('file.reopen')}
-        title={t('file.reopen')} onClick={() => setPhase(p => filePhaseStep(p, { is: 'Reopen' }))}>
-        <Icon name="archive" />
+      <Pill className="reader-file" aria-label={t('file.reopen')} onClick={reopen}>
+        <Icon name="archive" size="s" />
+        {t('file.reopen')}
         <span className="record-sr">{t('file.kept')}</span>
-      </button>
+      </Pill>
     );
   }
 
@@ -322,11 +313,15 @@ export function FileArchiveView({
           <span style={{ fontSize: 15, fontWeight: 600, color: 'var(--ink)' }}>
             {t('file.grace_countdown', graceRemainingSec)}
           </span>
+          <span className="file-destination">{eventDisplay}</span>
           <Tag>{summaryText}</Tag>
           <span className="spacer" />
           <Button
             variant="ghost"
-            onClick={() => setPhase((p) => filePhaseStep(p, { is: 'GraceUndo' }))}
+            onClick={() => {
+              setIncludeAudio(false);
+              setPhase((p) => filePhaseStep(p, { is: 'GraceUndo' }));
+            }}
           >
             <Icon name="undo" size="s" />
             {t('undo')}
@@ -392,7 +387,7 @@ export function FileArchiveView({
             </span>
           )}
           <Tag>{filedSummary}</Tag>
-          <Pill quiet onClick={() => setPhase((p) => filePhaseStep(p, { is: 'Reopen' }))}>
+          <Pill quiet onClick={reopen}>
             {t('file.rearchive')}
           </Pill>
         </div>
@@ -408,7 +403,7 @@ export function FileArchiveView({
           <Tag tone="warn">{t('file.failed_badge')}</Tag>
           {errCode && <span className="k">{word('code', errCode)}</span>}
           <span className="spacer" />
-          <Pill onClick={() => setPhase((p) => filePhaseStep(p, { is: 'Reopen' }))}>
+          <Pill onClick={reopen}>
             {t('file.retry')}
           </Pill>
         </div>
@@ -417,7 +412,6 @@ export function FileArchiveView({
   }
 
   const holding = phase === 'holding';
-  const estMb = estimateAudioMb(row.length_ms);
 
   return (
     <Card className="file-card">
@@ -430,14 +424,16 @@ export function FileArchiveView({
         <CityEventPicker
           calendar={calendar}
           selectedPath={resolvedEvent?.path ?? null}
-          fallbackTitle={resolvedEvent?.title ?? null}
           fallbackCity={hostEvent?.city ?? recording.filed?.city ?? null}
           defaultCity={defaultCity}
           cityLoad={cityLoad}
           nowMs={nowMs}
-          onSelect={(ev) => setSelectedEventPath(ev?.path ?? null)}
+          onSelect={(ev) => {
+            setIncludeAudio(false);
+            setTarget(ev && calendar ? { city: calendar.address, did: calendar.did, event: ev.path } : null);
+          }}
           onLoadCity={(address) => {
-            setSelectedEventPath(null);
+            setTarget(null);
             onLoadCity(address);
           }}
         />
@@ -454,17 +450,20 @@ export function FileArchiveView({
           <>
             <span className="k">{t('file.full_audio')}</span>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
-              <Pill
-                active={includeAudio}
-                aria-pressed={includeAudio}
-                onClick={() => setIncludeAudio((prev) => !prev)}
-              >
-                <Icon name="waveform" size="s" />
-                {includeAudio ? t('file.audio_include') : t('file.audio_skip')}
-              </Pill>
-              <span className="k num">
-                {t('file.audio_estimate', clock(row.length_ms), estMb)}
-              </span>
+              <Seg
+                ariaLabel={t('file.full_audio')}
+                options={[
+                  { value: 'text', label: t('file.audio_skip') },
+                  { value: 'audio', label: t('file.audio_include') },
+                ]}
+                value={effectiveAudio ? 'audio' : 'text'}
+                onChange={value => setIncludeAudio(value === 'audio')}
+              />
+              {effectiveAudio && (
+                <span className="k num">
+                  {t('file.audio_estimate', clock(row.length_ms), estimateAudioMb(row.length_ms))}
+                </span>
+              )}
             </div>
           </>
         )}
@@ -472,7 +471,7 @@ export function FileArchiveView({
 
       <div className="banner">
         <Icon name="info" />
-        <span>{t('file.public_warning')}</span>
+        <span>{t('file.public_warning')}{effectiveAudio && <> {t('file.audio_warning')}</>}</span>
       </div>
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
@@ -495,7 +494,7 @@ export function FileArchiveView({
           {t('file.skip')}
         </Pill>
         {busy && <span className="k">{t('file.waiting_refine')}</span>}
-        {!busy && !canSubmitEvent && calendar === null && (
+        {!busy && calendar === null && (
           <span className="k">{word('code', 'city.none')}</span>
         )}
         {showHoldHint && (
@@ -526,6 +525,7 @@ export function FileArchiveCard({
   useSource(langSource);
   const calendarQuery = useQuery({ view: 'Calendar' });
   const loadedCityRef = useRef<string | null>(null);
+  const [opened, setOpened] = useState(false);
   const targetCity = (
     hostEvent?.city ??
     recording.filed?.city ??
@@ -534,10 +534,10 @@ export function FileArchiveCard({
   ).trim();
 
   useEffect(() => {
-    if (calendarQuery.data || !targetCity || loadedCityRef.current === targetCity) return;
+    if (!opened || calendarQuery.data || !targetCity || loadedCityRef.current === targetCity) return;
     loadedCityRef.current = targetCity;
     void send({ do: 'City', address: targetCity });
-  }, [calendarQuery.data, targetCity]);
+  }, [opened, calendarQuery.data, targetCity]);
 
   const activeFile = findWriting(progress.files, progress.file, recording.row.id);
   const importing = findWriting(progress.imports, null, recording.row.id) !== null;
@@ -547,6 +547,8 @@ export function FileArchiveCard({
 
   return (
     <FileArchiveView
+      key={state?.me ?? ''}
+      onReview={() => setOpened(true)}
       recording={recording}
       calendar={calendarQuery.data}
       progressFile={activeFile}
