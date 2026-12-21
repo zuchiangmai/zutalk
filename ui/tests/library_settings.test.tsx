@@ -380,29 +380,52 @@ describe('SettingsPage', () => {
         return () => {};
       },
     });
-    const model = (title_model: State['title_model']) => {
-      act(() => { take({ kind: 'State', is: { ...EMPTY, title_model } }); });
+    const model = (title_model: State['title_model'], bytes = 0) => {
+      act(() => { take({ kind: 'State', is: { ...EMPTY, title_model, title_download_bytes: bytes } }); });
     };
     const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
     render(<SettingsPage section="general" />);
-    expect(screen.getByText('Qwen3 0.6B · 347 MB')).toBeTruthy();
+    expect(screen.getByText('Qwen3-0.6B')).toBeTruthy();
+    expect(screen.getByText(/Hugging Face.*347 MB/)).toBeTruthy();
+    expect(screen.getByText('Titles use transcript excerpts on this Mac only.')).toBeTruthy();
+    expect(screen.getByText('Manual by default')).toBeTruthy();
     expect(sent).toEqual([]);
-    press('Download & Enable');
+    press('Download Model');
     expect(sent.pop()).toEqual({ do: 'DownloadTitleModel' });
     model('Downloading');
-    expect(screen.getByText('Downloading…')).toBeTruthy();
+    expect(screen.getByText('Connecting…')).toBeTruthy();
+    const bar = screen.getByRole('progressbar', { name: 'Downloading…' });
+    expect(bar.hasAttribute('value')).toBe(false);
+    model('Downloading', 173_437_088);
+    expect(bar.getAttribute('value')).toBe('173437088');
+    expect(bar.getAttribute('max')).toBe('346874175');
+    expect(screen.getByText(/50%/)).toBeTruthy();
+    model('Downloading', 346_874_174);
+    expect(screen.getByText(/99%/)).toBeTruthy();
+    model('Downloading', 346_874_175);
+    expect(screen.getByText('Preparing model…')).toBeTruthy();
+    expect(screen.queryByRole('group', { name: 'Automatic titles' })).toBeNull();
     press('Cancel');
     expect(sent.pop()).toEqual({ do: 'CancelTitleDownload' });
     model('Failed');
     expect(screen.getByText('Couldn’t download the model.')).toBeTruthy();
-    press('Remove Model');
+    expect(screen.queryByRole('button', { name: 'Remove Model' })).toBeNull();
+    press('Clear Files');
     expect(sent).toEqual([]);
     press('Confirm Removal');
     expect(sent.pop()).toEqual({ do: 'RemoveTitleModel' });
     press('Retry');
     expect(sent.pop()).toEqual({ do: 'DownloadTitleModel' });
-    model('Ready');
+    model('Downloading');
+    expect(screen.getByText('Connecting…')).toBeTruthy();
+    model('Manual');
+    expect(screen.getByText('Installed')).toBeTruthy();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.queryByText(/Hugging Face/)).toBeNull();
+    expect(sent).toEqual([]);
     const auto = within(screen.getByRole('group', { name: 'Automatic titles' }));
+    expect(auto.getByRole('button', { name: 'Off' }).getAttribute('aria-pressed')).toBe('true');
+    model('Ready');
     expect(auto.getByRole('button', { name: 'On' }).getAttribute('aria-pressed')).toBe('true');
     press('Off');
     expect(sent.pop()).toEqual({ do: 'SetAutoTitles', enabled: false });
@@ -417,7 +440,7 @@ describe('SettingsPage', () => {
     model('Missing');
     expect(screen.queryByRole('group', { name: 'Automatic titles' })).toBeNull();
     model('Unsupported');
-    expect(screen.queryByRole('button', { name: 'Download & Enable' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Download Model' })).toBeNull();
     expect(screen.getByText('Requires a Mac with Apple silicon and macOS 14 or later.')).toBeTruthy();
   });
 

@@ -467,7 +467,12 @@ export function ReaderView({
           onKeyDown={onTitleKeyDown}
         />
         {isTitling && <Tag>{t('step.titling')}</Tag>}
-        {canManage && (titleAction || (onPickTitle && recording.title_candidates.length > 0)) && (
+        {canManage && onOpenTitleSettings && recording.title_candidates.length === 0 ? (
+          <button type="button" className="pill title-setup" onClick={onOpenTitleSettings}>
+            <Icon name="sparkles" size="s" />
+            <span>{t('titles.settings')}</span>
+          </button>
+        ) : canManage && (titleAction || (onPickTitle && recording.title_candidates.length > 0)) && (
           <button
             type="button"
             className="icon-btn"

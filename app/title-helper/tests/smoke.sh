@@ -27,3 +27,6 @@ title=$("$exe" "$model" <<<'{"language":"zh","text":"先说上次课的同声传
 [[ "$title" == *延迟* ]] || exit 1
 title=$("$exe" "$model" <<<'{"language":"en","text":"We have not decided whether to move the podcast feed. We need to compare podcast hosting costs and migration options before we decide."}')
 [[ "$title" =~ [Pp]odcast ]] || exit 1
+
+title=$("$exe" "$model" <<<'{"language":"en","text":"Planning the new orchard.\nThe orchard needs more water in summer.\nWe are inspecting the irrigation pipes.\nReview the orchard irrigation plan.\nCompare two irrigation schedules.\nOrchard maintenance starts with repairing the pumps.\nRecurring words: orchard, irrigation, pumps"}')
+[[ "$title" =~ [Oo]rchard|[Ii]rrigation ]] || exit 1

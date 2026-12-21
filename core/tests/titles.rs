@@ -4,7 +4,7 @@ use crate::hub::{App, STORE, config, local_shelf, nobody};
 use futures_util::future::BoxFuture;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use wiremock::MockServer;
@@ -62,12 +62,17 @@ fn seed(data: &Path, id: &str) {
 
 #[derive(Default)]
 struct Controlled {
+    downloaded: AtomicU32,
     calls: AtomicUsize,
     started: Notify,
     release: Notify,
 }
 
 impl LocalTitles for Controlled {
+    fn downloaded_bytes(&self) -> u32 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
     fn manage(
         &self,
         action: ModelAction,
@@ -179,10 +184,8 @@ async fn model_controls_work_without_an_account_and_cancel_does_not_enable_downl
     let _store = STORE.lock().await;
     nobody();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::with(Config {
-        title_model: Some(Arc::new(Controlled::default())),
-        ..config(dir.path())
-    });
+    let model = Arc::new(Controlled::default());
+    let mut app = App::with(Config { title_model: Some(model.clone()), ..config(dir.path()) });
     app.wait_library(|rows| rows.is_empty()).await;
     app.until(|s| s.title_model == TitleModelStatus::Ready).await;
     app.send(Command::SetAutoTitles { enabled: false });
@@ -190,7 +193,20 @@ async fn model_controls_work_without_an_account_and_cancel_does_not_enable_downl
     app.send(Command::RemoveTitleModel);
     app.until(|s| s.title_model == TitleModelStatus::Missing).await;
     app.send(Command::DownloadTitleModel);
-    app.until(|s| s.title_model == TitleModelStatus::Downloading).await;
+    let starting = app.until(|s| s.title_model == TitleModelStatus::Downloading).await;
+    assert_eq!(starting.title_download_bytes, Some(0));
+    for bytes in [11_423_591, 346_874_175] {
+        model.downloaded.store(bytes, Ordering::Relaxed);
+        let progress = app.until(|s| s.title_download_bytes == Some(bytes)).await;
+        assert_eq!(progress.title_model, TitleModelStatus::Downloading);
+    }
+    app.send(Command::CancelTitleDownload);
+    let stopped = app.until(|s| s.title_model == TitleModelStatus::Missing).await;
+    assert!(serde_json::to_value(stopped).unwrap().get("title_download_bytes").is_none());
+    model.downloaded.store(0, Ordering::Relaxed);
+    app.send(Command::DownloadTitleModel);
+    let retry = app.until(|s| s.title_model == TitleModelStatus::Downloading).await;
+    assert_eq!(retry.title_download_bytes, Some(0));
     app.send(Command::CancelTitleDownload);
     app.until(|s| s.title_model == TitleModelStatus::Missing).await;
 }
@@ -270,6 +286,7 @@ async fn native_title_install_generate_restart_and_remove() {
         provider.manage(ModelAction::Download, token.clone()).await,
         Ok(TitleModelStatus::Manual)
     );
+    assert_eq!(provider.downloaded_bytes(), 346_874_175);
     let pack = data.path().join("models/qwen3-0.6b-4bit-73e3e38d981303bc594367cd910ea6eb48349da8");
     assert!(!pack.join("tokenizer.json").exists());
     assert_eq!(std::fs::metadata(pack.join("tokenizer.bin")).unwrap().len(), 1_212_230);

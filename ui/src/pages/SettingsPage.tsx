@@ -29,13 +29,36 @@ import {
 import { Icon } from '../ds/icons';
 import { DiagnosticButton, DiagnosticResult } from '../shell/DiagnosticExport';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
-import { keyFromView, titleModelInstalled } from '../ds/stateView';
+import { keyFromView, titleModelInstalled, TITLE_MODEL_BYTES } from '../ds/stateView';
 import { captionLanesFor, captionLimit, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
 
 /** All four audio retention policies exposed by Settings (null = forever, 30d, 7d, 0 = delete after refined). */
 export const KEEP_OPTIONS: readonly (number | null)[] = [null, 30, 7, 0];
 
 const QUALITY_OPTIONS: readonly Quality[] = ['Meeting', 'Podcast', 'Master'];
+
+const MB = 1_000_000;
+
+function TitleDownload({ bytes }: { bytes: number }) {
+  const preparing = bytes >= TITLE_MODEL_BYTES;
+  const label = preparing ? t('titles.preparing') : bytes ? t('titles.downloading') : t('titles.connecting');
+  const percent = Math.floor(bytes * 100 / TITLE_MODEL_BYTES);
+  return (
+    <div className="title-transfer">
+      <div>
+        <span role="status">{label}</span>
+        {bytes > 0 && !preparing && (
+          <span className="num">{Math.floor(bytes / MB)} / {Math.ceil(TITLE_MODEL_BYTES / MB)} MB · {percent}%</span>
+        )}
+      </div>
+      <progress
+        aria-label={t('titles.downloading')}
+        max={TITLE_MODEL_BYTES}
+        value={bytes && !preparing ? bytes : undefined}
+      />
+    </div>
+  );
+}
 
 function avatarInitial(handle: string | null, did: string): string {
   if (handle) {
@@ -401,48 +424,71 @@ export function SettingsView({
             </div>
           </section>
 
-          <section className="group">
-            <h2 className="h">{t('titles.local')}</h2>
+          <section className="group local-titles" aria-labelledby="local-titles-heading">
+            <h2 className="h" id="local-titles-heading">{t('titles.local')}</h2>
             {model === 'Unsupported' ? (
               <div className="line">{t('titles.unsupported')}</div>
             ) : (
-              <div className="line">
-                <span className="grow">{t('titles.model')}</span>
-                {(installed || model === 'Failed') && (
-                  <InlineConfirm
-                    label={t('titles.remove')}
-                    confirmLabel={t('titles.confirm_remove')}
-                    onConfirm={() => onTitleModel({ do: 'RemoveTitleModel' })}
-                  />
-                )}
-                {model === 'Downloading' ? (
-                  <>
-                    <span role="status">{t('titles.downloading')}</span>
+              <>
+                <div className="line">
+                  <div className="title-model-name">
+                    <span className="title-model-icon"><Icon name="sparkles" /></span>
+                    <div>
+                      <div className="title-model-label">
+                        <strong>{t('titles.model')}</strong>
+                        {installed && <Tag tone="ok"><Icon name="check" size="s" />{t('titles.installed')}</Tag>}
+                      </div>
+                      <div className="k">
+                        {installed ? t('titles.kept') : t('titles.source', Math.ceil(TITLE_MODEL_BYTES / MB))}
+                      </div>
+                    </div>
+                  </div>
+                  {installed && (
+                    <InlineConfirm
+                      label={t('titles.remove')}
+                      confirmLabel={t('titles.confirm_remove')}
+                      onConfirm={() => onTitleModel({ do: 'RemoveTitleModel' })}
+                    />
+                  )}
+                  {model === 'Downloading' ? (
                     <Pill onClick={() => onTitleModel({ do: 'CancelTitleDownload' })}>
                       {t('reader.cancel')}
                     </Pill>
-                  </>
-                ) : !installed && (
-                  <>
-                    {model === 'Failed' && <span role="status">{t('titles.download_failed')}</span>}
-                    <Pill onClick={() => onTitleModel({ do: 'DownloadTitleModel' })}>
+                  ) : !installed && (
+                    <Button size="sm" onClick={() => onTitleModel({ do: 'DownloadTitleModel' })}>
                       <Icon name="download" size="s" />
                       {model === 'Failed' ? t('city.retry') : t('titles.download')}
-                    </Pill>
-                  </>
+                    </Button>
+                  )}
+                </div>
+                {model === 'Downloading' && <TitleDownload bytes={state.title_download_bytes ?? 0} />}
+                {model === 'Failed' && (
+                  <div className="line title-model-error">
+                    <span role="status">{t('titles.download_failed')}</span>
+                    <InlineConfirm
+                      label={t('titles.clear_files')}
+                      confirmLabel={t('titles.confirm_remove')}
+                      onConfirm={() => onTitleModel({ do: 'RemoveTitleModel' })}
+                    />
+                  </div>
                 )}
-              </div>
-            )}
-            {installed && (
-              <div className="line">
-                <span className="grow">{t('titles.automatic')}</span>
-                <Seg
-                  options={onOffOptions}
-                  value={model === 'Ready' ? 'on' : 'off'}
-                  ariaLabel={t('titles.automatic')}
-                  onChange={(value) => onTitleModel({ do: 'SetAutoTitles', enabled: value === 'on' })}
-                />
-              </div>
+                <div className="title-model-privacy">
+                  <Icon name="lock" size="s" />
+                  <span>{t('titles.privacy')}</span>
+                  {!installed && <span>{t('titles.manual')}</span>}
+                </div>
+                {installed && (
+                  <div className="line title-model-auto">
+                    <span className="grow">{t('titles.automatic')}</span>
+                    <Seg
+                      options={onOffOptions}
+                      value={model === 'Ready' ? 'on' : 'off'}
+                      ariaLabel={t('titles.automatic')}
+                      onChange={(value) => onTitleModel({ do: 'SetAutoTitles', enabled: value === 'on' })}
+                    />
+                  </div>
+                )}
+              </>
             )}
           </section>
 

@@ -64,6 +64,9 @@ pub struct State {
     pub update: Option<String>, // a newer version of the app, downloaded and ready to install
     pub diagnostics: crate::app::diagnostics::Diagnostics,
     pub title_model: TitleModelStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title_download_bytes: Option<u32>,
     pub update_status: UpdateStatus, // explicit update check / download / ready state machine
     pub keys: Vec<(String, From)>,
     #[ts(type = "number | null")]

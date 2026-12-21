@@ -7567,7 +7567,7 @@ dependencies = [
 
 [[package]]
 name = "zu"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "aes-gcm",
  "curve25519-dalek",
@@ -7601,7 +7601,7 @@ dependencies = [
 
 [[package]]
 name = "zutalk"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -7622,7 +7622,7 @@ dependencies = [
 
 [[package]]
 name = "zutalk-core"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -7672,7 +7672,7 @@ dependencies = [
 
 [[package]]
 name = "zutalk-log"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7682,7 +7682,7 @@ dependencies = [
 
 [[package]]
 name = "zutalk-server"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "aes-gcm",
  "axum",

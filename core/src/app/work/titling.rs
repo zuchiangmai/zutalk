@@ -22,6 +22,8 @@ use zutalk_log::{Id, info, warn};
 
 /// Includes cold Metal startup on the first run on a supported device.
 const TITLE_TIMEOUT_MS: u64 = 12_000;
+/// Sample at most twice a second so network chunks never drive interface updates.
+const DOWNLOAD_PROGRESS_MS: u64 = 500;
 
 pub(super) struct TitleTask {
     pub id: String,
@@ -135,7 +137,21 @@ impl TitlePool {
         }
         let pool = self.clone();
         self.tree.spawn("titles.model", async move {
-            let result = provider.manage(action, cancel).await;
+            let mut operation = provider.manage(action, cancel);
+            let mut sent = 0;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut operation => break result,
+                    () = tokio::time::sleep(Duration::from_millis(DOWNLOAD_PROGRESS_MS)),
+                        if action == ModelAction::Download => {
+                        let bytes = provider.downloaded_bytes();
+                        if bytes > sent && pool.results.offer(Msg::TitleDownloadProgress(bytes)).is_ok() {
+                            sent = bytes;
+                        }
+                    }
+                }
+            };
             let status = match result {
                 Ok(status) => status,
                 Err("titles.cancelled") => Missing,

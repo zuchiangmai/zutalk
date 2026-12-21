@@ -7,6 +7,9 @@ import type { Writing } from '$proto/Writing';
 import type { Key } from '../bus/words';
 import { quotaLimit } from '../bus/quota';
 
+/** Total transfer size of the pinned config, tokenizer and 4-bit weights. */
+export const TITLE_MODEL_BYTES = 346_874_175;
+
 /** Manual requests work in both installed modes, independent of cloud credentials. */
 export function titleModelInstalled(model: State['title_model']): boolean {
   return model === 'Ready' || model === 'Manual';

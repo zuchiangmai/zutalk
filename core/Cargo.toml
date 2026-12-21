@@ -41,7 +41,7 @@ url = "2.5.8"
 zeroize = "1.9.1"
 time = "0.3.55"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
-zu = { version = "0.9.35", path = "../zu" }
+zu = { version = "0.9.36", path = "../zu" }
 zutalk-log = { path = "../log" }
 
 [dev-dependencies]

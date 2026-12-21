@@ -1468,3 +1468,209 @@ fn title_windows_reject_an_isolated_topic_and_unrelated_output() {
         Some("播客剪辑方案")
     );
 }
+
+#[test]
+fn title_long_rejects_a_repeated_asr_glitch_and_conversational_filler() {
+    use zutalk_core::knowledge::title_excerpt::TitleExcerpt;
+    let x = TitleExcerpt {
+        text: [
+            "灯泡需要更换。",
+            "灯泡需要更换。",
+            "其实是讨论字幕延迟。",
+            "其实录音同步也很重要。",
+            "字幕来不及显示。",
+            "测量字幕的延迟。",
+            "比较翻译字幕延迟。",
+            "讨论下一步。",
+        ]
+        .join("\n"),
+        language: "zh".into(),
+        tags: vec![],
+    };
+    assert!(x.validated_title("灯泡更换").is_none());
+    assert!(x.validated_title("其实很重要").is_none());
+    assert_eq!(x.validated_title("字幕延迟").as_deref(), Some("字幕延迟"));
+    let y = TitleExcerpt {
+        text: "People want to hear about composting.\nPeople asked for details.\nThe composting bin is full.\nNeighbors request a second bin.\nReviewing composting costs.\nChoose a location.".into(),
+        language: "en".into(), tags: vec![],
+    };
+    assert!(y.validated_title("People and Things").is_none());
+    assert_eq!(y.validated_title("Composting Costs").as_deref(), Some("Composting Costs"));
+}
+
+#[test]
+fn title_long_tags_require_independent_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "topics", 0, 600_000, 80);
+    conn.execute(
+        "UPDATE take_lines SET language='en', text=CASE
+         WHEN seq<10 THEN 'Projector setup ' || char(65+seq)
+         WHEN seq%2=0 THEN 'Composting bins and soil quality'
+         ELSE 'Composting equipment for gardeners' END",
+        [],
+    )
+    .unwrap();
+    let x = idx.title_excerpt("topics", 1).unwrap();
+    assert!(x.tags.iter().all(|t| !t.label.eq_ignore_ascii_case("projector")));
+    assert!(x.tags.iter().any(|t| t.label.eq_ignore_ascii_case("composting")));
+}
+
+#[test]
+fn title_focus_hints_stay_separate_from_source_evidence() {
+    use zutalk_core::knowledge::title_excerpt::TitleExcerpt;
+    use zutalk_core::record::shelf::ContentTag;
+    let mut x = TitleExcerpt {
+        text: "Bicycle lanes\nTraffic signals\nCrossing delays\nSafer junctions\nPriority lanes\nBus planning".into(),
+        language: "en".into(),
+        tags: vec![ContentTag { label: "Composting".into(), at_ms: 0 }],
+    };
+    assert!(x.model_text().contains("Composting"));
+    assert!(x.validated_title("Composting").is_none());
+    assert!(x.validated_title("Recurring words").is_none());
+    x.text="Composting bins\nComposting soil\nComposting classes\nComposting sites\nGarden covers\nWeather".into();
+    assert_eq!(x.model_text(), x.text);
+    x.text = "Gardeners keep notes about weather and plant growth.\n".repeat(9);
+    assert!(x.model_text().chars().count() <= 512);
+}
+
+#[test]
+fn title_focus_never_echoes_instructions() {
+    use zutalk_core::knowledge::title_excerpt::TitleExcerpt;
+    for (language, text, echo) in [
+        ("en", "Composting bins\nComposting soil", "Recurring words: Composting"),
+        ("zh", "花园浇水\n花园灌溉", "原文反复出现的词：花园、灌溉"),
+    ] {
+        let sample = TitleExcerpt { language: language.into(), text: text.into(), tags: vec![] };
+        assert!(sample.validated_title(echo).is_none());
+    }
+}
+
+#[test]
+fn title_focus_retains_a_subject_near_the_end_of_each_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "tail", 0, 600_000, 8);
+    for filler in ["", "we have to see if "] {
+        conn.execute(
+            "UPDATE take_lines SET language='en', text=char(65+seq) || ' We will have to see if ' || ?1 || 'we can go see the new garden'",
+            [filler],
+        ).unwrap();
+        let x = idx.title_excerpt("tail", 1).unwrap();
+        assert!(x.text.lines().all(|line| line.contains("garden")));
+        assert!(x.validated_title("Garden").is_some());
+        assert!(x.model_text().chars().count() <= 512);
+    }
+}
+
+#[test]
+fn title_windows_favor_a_distributed_subject_over_a_dense_detour() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "detour", 0, 4_800_000, 80);
+    conn.execute(
+        "UPDATE take_lines SET language='en', text=CASE
+         WHEN seq BETWEEN 20 AND 49 THEN 'Projector setup and spare cables ' || char(65+seq%26)
+         WHEN seq%10=0 THEN 'Orchard irrigation plans for plot ' || char(65+seq/10)
+         ELSE 'Okay' END",
+        [],
+    )
+    .unwrap();
+    let x = idx.title_excerpt("detour", 1).unwrap();
+    let main = x.text.lines().filter(|l| l.contains("Orchard")).count();
+    let aside = x.text.lines().filter(|l| l.contains("Projector")).count();
+    assert!(main > aside, "main {main}, aside {aside}");
+    assert!(x.model_text().chars().count() <= 512);
+    assert!(x.validated_title("Orchard irrigation").is_some());
+}
+
+#[test]
+fn title_windows_keep_both_topics_when_neither_dominates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "equal", 0, 4_800_000, 80);
+    conn.execute(
+        "UPDATE take_lines SET language='zh', text=CASE
+         WHEN seq<40 THEN '棚内蔬菜的灌溉方案' || char(65+seq%24)
+         ELSE '果树病虫害防治方案' || char(65+seq%24) END",
+        [],
+    )
+    .unwrap();
+    let x = idx.title_excerpt("equal", 1).unwrap();
+    assert!(x.text.contains("灌溉") && x.text.contains("病虫害"));
+    assert!(x.validated_title("蔬菜灌溉和果树病虫害防治").is_some());
+
+    conn.execute(
+        "UPDATE take_lines SET language='en', text=CASE
+         WHEN seq%10=0 AND seq<40 THEN 'Irrigation ' || char(65+seq/10)
+         WHEN seq%10=0 THEN 'Orchard ' || char(65+seq/10)
+         WHEN seq<30 AND seq%10<=3 THEN 'Curtain ' || char(65+seq%26)
+         ELSE 'Okay' END",
+        [],
+    )
+    .unwrap();
+    let x = idx.title_excerpt("equal", 1).unwrap();
+    assert!(x.model_text().contains("Recurring words: Irrigation, Orchard"));
+    assert!(!x.model_text().contains("Curtain"));
+    assert!(x.validated_title("Curtain").is_none());
+}
+
+#[test]
+fn title_windows_ignore_brief_bookends_even_when_every_line_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "bookends", 0, 4_800_000, 80);
+    for start in [0, 50] {
+        conn.execute(
+            "UPDATE take_lines SET language='en', text=CASE
+             WHEN seq BETWEEN ?1 AND ?1+29 AND seq%10<3 THEN 'Curtain ' || char(65+seq%26)
+             WHEN seq%10=0 THEN 'Irrigation ' || char(65+seq/10)
+             ELSE 'Okay' END",
+            [start],
+        )
+        .unwrap();
+        let x = idx.title_excerpt("bookends", 1).unwrap();
+        assert_eq!(x.text.lines().filter(|l| l.contains("Irrigation")).count(), 5);
+        assert!(!x.model_text().contains("Curtain"));
+        assert!(x.validated_title("Curtain").is_none());
+    }
+}
+
+#[test]
+fn title_windows_keep_context_when_different_pairs_cross_just_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.sqlite3");
+    let shelf = shelf_for(&dir.path().join("records"), ME, 3);
+    let idx = Index::open(&db, &shelf, &dir.path().join("tapes"), &Stats::new()).unwrap();
+    let mut conn = Connection::open(&db).unwrap();
+    seed_two_take_recording(&mut conn, "crossings", 0, 4_800_000, 80);
+    conn.execute(
+        "UPDATE take_lines SET language='en', text=CASE
+         WHEN seq IN (10, 30, 40) THEN 'Orchard'
+         WHEN seq IN (0, 31, 50) THEN 'Harvest'
+         WHEN seq IN (1, 20, 60) THEN 'Irrigation'
+         ELSE 'Okay' END || ' is what we will be going to say to you about this today ' || char(65+seq%26)",
+        [],
+    )
+    .unwrap();
+    let x = idx.title_excerpt("crossings", 1).unwrap();
+    assert_eq!(x.text.lines().count(), 8);
+    assert!(
+        x.text.contains("Orchard") && x.text.contains("Harvest") && x.text.contains("Irrigation")
+    );
+}

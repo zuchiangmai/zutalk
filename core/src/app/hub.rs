@@ -141,6 +141,7 @@ pub(crate) enum Msg {
     HostViewers { host_gen: u64, viewers: u32 },
     HostGone { host_gen: u64, code: &'static str },
     HostStopped { host_gen: u64 },
+    TitleDownloadProgress(u32),
     TitleModelChanged(TitleModelStatus),
     UpdateReported(UpdateReport),
     City(Result<Calendar, End>),
@@ -188,6 +189,7 @@ impl Msg {
             Msg::HostViewers { .. } => "HostViewers",
             Msg::HostGone { .. } => "HostGone",
             Msg::HostStopped { .. } => "HostStopped",
+            Msg::TitleDownloadProgress(_) => "TitleDownloadProgress",
             Msg::TitleModelChanged(_) => "TitleModelChanged",
             Msg::UpdateReported(_) => "UpdateReported",
             Msg::City(_) => "City",
@@ -765,7 +767,15 @@ impl Hub {
                     self.set_host(HostStepEvent::Stopped, "stopped");
                 }
             }
-            Msg::TitleModelChanged(status) => self.state.title_model = status,
+            Msg::TitleDownloadProgress(bytes) => {
+                if self.state.title_model == TitleModelStatus::Downloading {
+                    self.state.title_download_bytes = Some(bytes);
+                }
+            }
+            Msg::TitleModelChanged(status) => {
+                self.state.title_model = status;
+                self.state.title_download_bytes = None;
+            }
             Msg::UpdateReported(report) => match report {
                 UpdateReport::Checking => {
                     if self.state.update.is_none() {
@@ -1178,6 +1188,7 @@ impl Hub {
             Command::DownloadTitleModel => {
                 self.work.manage_titles(ModelAction::Download)?;
                 self.state.title_model = TitleModelStatus::Downloading;
+                self.state.title_download_bytes = Some(0);
             }
             Command::CancelTitleDownload => self.work.cancel_title_download(),
             Command::RemoveTitleModel => self.work.manage_titles(ModelAction::Remove)?,

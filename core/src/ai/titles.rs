@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,6 +45,11 @@ pub struct GeneratedMeta {
 
 /// A local inference port. It receives no account, audio handle or network client.
 pub trait LocalTitles: Send + Sync {
+    /// Bytes written across all assets in this download. Installation is a separate result.
+    fn downloaded_bytes(&self) -> u32 {
+        0
+    }
+
     fn manage(
         &self,
         action: ModelAction,
@@ -97,6 +103,7 @@ pub struct Qwen {
     root: PathBuf,
     helper: PathBuf,
     available: fn() -> bool,
+    downloaded: AtomicU32,
 }
 
 impl Qwen {
@@ -106,6 +113,7 @@ impl Qwen {
             root: data.join("models").join(format!("qwen3-0.6b-4bit-{REVISION}")),
             helper,
             available,
+            downloaded: AtomicU32::new(0),
         }
     }
 
@@ -160,6 +168,7 @@ impl Qwen {
                 }
                 digest.update(&chunk);
                 file.write_all(&chunk).await.map_err(|_| FAILED)?;
+                self.downloaded.fetch_add(chunk.len() as u32, Ordering::Relaxed);
             }
             let actual: String =
                 digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
@@ -198,9 +207,10 @@ impl Qwen {
         if !matches!(self.inspect().await?, TitleModelStatus::Ready | TitleModelStatus::Manual) {
             return Err(UNAVAILABLE);
         }
-        let input =
-            serde_json::to_vec(&serde_json::json!({"text":sample.text,"language":sample.language}))
-                .map_err(|_| FAILED)?;
+        let input = serde_json::to_vec(
+            &serde_json::json!({"text":sample.model_text(),"language":sample.language}),
+        )
+        .map_err(|_| FAILED)?;
         let mut child = Command::new(&self.helper)
             .arg(&self.root)
             .env_clear()
@@ -255,6 +265,10 @@ async fn remove_pack(path: &Path) -> Result<(), &'static str> {
 }
 
 impl LocalTitles for Qwen {
+    fn downloaded_bytes(&self) -> u32 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
     fn manage(
         &self,
         action: ModelAction,
@@ -267,6 +281,7 @@ impl LocalTitles for Qwen {
                     remove_pack(&stage).await?;
                 }
                 ModelAction::Download => {
+                    self.downloaded.store(0, Ordering::Relaxed);
                     remove_pack(&stage).await?;
                     let result = tokio::select! {
                         biased;

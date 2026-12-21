@@ -428,6 +428,16 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(harness.sent).toEqual([]);
   });
 
+  it('opens on-device title setup directly without downloading or changing an untitled recording', async () => {
+    const recording = makeRecording({ title_candidates: [] });
+    const harness = createTestBus({ recording, totalLines: 8 });
+    stopBus = startBus(harness.bus);
+    render(<ReaderPage id={recording.row.id} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Local Titles…' }));
+    expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'general' });
+    expect(harness.sent).toEqual([]);
+  });
+
   it('retains saved candidates and only offers local generation when the model is installed', async () => {
     const recording = makeRecording({ title_candidates: [{ by: 'Ai', text: 'Saved suggestion' }] });
     const harness = createTestBus({ recording, totalLines: 8 });
@@ -437,7 +447,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     fireEvent.click(menu);
     expect(screen.getByText('Saved suggestion')).toBeTruthy();
     expect(screen.queryByRole('menuitem', { name: 'Generate Locally' })).toBeNull();
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Title Settings…' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Local Titles…' }));
     expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'general' });
     expect(harness.sent).toEqual([]);
     for (const title_model of ['Manual', 'Ready'] as const) {
@@ -454,7 +464,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     fireEvent.click(menu);
     expect(screen.getByText('Saved suggestion')).toBeTruthy();
     expect(screen.queryByRole('menuitem', { name: 'Generate Locally' })).toBeNull();
-    expect(screen.queryByRole('menuitem', { name: 'Title Settings…' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: 'Local Titles…' })).toBeNull();
   });
 
   it('still waits for duration when the same recording is reopened from the sidebar after Stop', async () => {

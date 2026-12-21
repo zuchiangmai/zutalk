@@ -1,4 +1,6 @@
 // A scripted core covering all 10 L3 queries and all commands for browser dev and tests.
+import pkg from '../package.json';
+import { TITLE_MODEL_BYTES } from '../src/ds/stateView';
 import type { Calendar } from '$proto/Calendar';
 import type { Column } from '$proto/Column';
 import type { Command } from '$proto/Command';
@@ -280,6 +282,7 @@ export function mockBus(recording = false, preview = false): Bus {
   });
 
   if (preview) {
+    s.version = pkg.version;
     s.handle = 'recorder.zuchiangmai.com';
     s.update = null;
     s.update_status = { is: 'Idle' };
@@ -743,6 +746,7 @@ export function mockBus(recording = false, preview = false): Bus {
     if (n < 4) setTimeout(() => stepFile(job, n + 1), 700);
   };
 
+  let titleDownload = 0;
   const handlers: { [D in Command['do']]: (c: Extract<Command, { do: D }>) => void } = {
     Start: () => {
       if (session || s.venue.phase !== 'Off') {
@@ -1164,13 +1168,25 @@ export function mockBus(recording = false, preview = false): Bus {
       on({ kind: 'Notice', is: 'topic.remembered' });
     },
     DownloadTitleModel: () => {
+      const request = ++titleDownload;
       s.title_model = 'Downloading';
-      later(1_500, () => {
-        if (s.title_model === 'Downloading') s.title_model = 'Manual';
+      s.title_download_bytes = 0;
+      for (const [i, percent] of [16, 43, 67, 91, 100].entries()) {
+        later((i + 1) * 550, () => {
+          if (request === titleDownload) s.title_download_bytes = Math.ceil(TITLE_MODEL_BYTES * percent / 100);
+        });
+      }
+      later(3_300, () => {
+        if (request !== titleDownload) return;
+        s.title_model = 'Manual';
+        delete s.title_download_bytes;
       });
     },
     CancelTitleDownload: () => {
-      if (s.title_model === 'Downloading') s.title_model = 'Missing';
+      if (s.title_model !== 'Downloading') return;
+      titleDownload++;
+      delete s.title_download_bytes;
+      s.title_model = 'Missing';
     },
     RemoveTitleModel: () => {
       s.title_model = 'Missing';

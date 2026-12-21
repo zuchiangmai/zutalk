@@ -10,7 +10,6 @@
 #include <future>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 #include <sys/stat.h>
 
@@ -89,12 +88,38 @@ int packTokenizer(NSString *directory) {
 
 using Tokens = std::vector<uint32_t>;
 class Tokenizer {
-    std::array<uint32_t, 256> bytes;
-    std::vector<std::string> decoded;
-    std::unordered_map<uint64_t, uint32_t> merges;
+    static constexpr size_t kAlphabet = 256;
+    static constexpr size_t kIndexBits = 18;
+    static constexpr size_t kSlots = 1 << kIndexBits;
+    static_assert(kSlots > kEnd);
+    std::array<char, kAlphabet> symbols;
+    std::vector<uint32_t> table;
+    std::vector<uint32_t> index;
     NSRegularExpression *splitter;
 
-    static uint64_t pair(uint32_t a, uint32_t b) { return (uint64_t(a) << 32) | b; }
+    size_t children(uint32_t token) const { return kAlphabet + 2 * (token - kAlphabet); }
+
+    size_t slot(uint32_t a, uint32_t b) const {
+        uint64_t key = (uint64_t(a) << 32) | b;
+        size_t i = (key * 0x9e3779b97f4a7c15ULL) >> (64 - kIndexBits);
+        while (index[i] != kEnd) {
+            size_t offset = children(index[i]);
+            if (table[offset] == a && table[offset + 1] == b)
+                break;
+            i = (i + 1) & (kSlots - 1);
+        }
+        return i;
+    }
+
+    void append(uint32_t token, std::string &value) const {
+        if (token < kAlphabet) {
+            value += symbols[token];
+            return;
+        }
+        size_t offset = children(token);
+        append(table[offset], value);
+        append(table[offset + 1], value);
+    }
 
     void encode(NSString *string, Tokens &out) const {
         NSString *nfc = string.precomposedStringWithCanonicalMapping;
@@ -105,15 +130,15 @@ class Tokenizer {
             const auto *p = static_cast<const uint8_t *>(utf8.bytes);
             Tokens ids;
             for (size_t i = 0; i < utf8.length; ++i)
-                ids.push_back(bytes[p[i]]);
+                ids.push_back(table[p[i]]);
             while (ids.size() > 1) {
                 size_t pos = 0;
                 uint32_t token = kEnd;
                 for (size_t i = 1; i < ids.size(); ++i) {
-                    auto it = merges.find(pair(ids[i - 1], ids[i]));
-                    if (it != merges.end() && it->second < token) {
+                    auto merged = index[slot(ids[i - 1], ids[i])];
+                    if (merged < token) {
                         pos = i;
-                        token = it->second;
+                        token = merged;
                     }
                 }
                 if (!pos)
@@ -128,25 +153,21 @@ class Tokenizer {
 public:
     explicit Tokenizer(NSString *directory) {
         @autoreleasepool {
-            std::vector<uint32_t> table((kTableBytes + 3) / 4);
+            table.resize((kTableBytes + 3) / 4);
             readVerified(directory, @"tokenizer.bin", table.data(), kTableBytes, kTableDigest);
             NSString *pattern = [[NSString alloc] initWithBytes:table.data() + kTableWords
                                                        length:kPatternBytes
                                                      encoding:NSUTF8StringEncoding];
             splitter = [NSRegularExpression regularExpressionWithPattern:pattern options:0 error:nullptr];
             require(splitter != nil);
-            decoded.resize(kEnd);
-            for (unsigned i = 0; i < bytes.size(); ++i) {
-                bytes[i] = table[i];
-                decoded[bytes[i]] = std::string(1, static_cast<char>(i));
-            }
-            merges.reserve(kEnd - bytes.size());
-            size_t offset = bytes.size();
-            for (uint32_t token = bytes.size(); token < kEnd; ++token) {
-                uint32_t a = table[offset++];
-                uint32_t b = table[offset++];
-                merges.emplace(pair(a, b), token);
-                decoded[token] = decoded[a] + decoded[b];
+            for (unsigned i = 0; i < kAlphabet; ++i)
+                symbols[table[i]] = static_cast<char>(i);
+            index.assign(kSlots, kEnd);
+            for (uint32_t token = kAlphabet; token < kEnd; ++token) {
+                size_t offset = children(token);
+                size_t i = slot(table[offset], table[offset + 1]);
+                if (index[i] == kEnd)
+                    index[i] = token;
             }
         }
     }
@@ -163,6 +184,9 @@ public:
                  @"\n\n用原文中的关键词为录音取一个具体的中文短标题，突出讨论对象和问题，限16字以内。不编造事实，不含人名、编号、金额。仅输出标题。"
                : @"user\nTranscript:\n%@\n\nUse the original wording to name the main subject and issue in one short "
                  @"English noun phrase. Preserve uncertainty. No invented details, names or numbers. Title only.";
+        if (!zh && [text componentsSeparatedByString:@"\n"].count >= 6)
+            user = @"user\nTranscript excerpts:\n%@\n\nWrite one 3-6 word English title. Use specific recurring "
+                    @"keywords from the transcript. No sentences, names or numbers. Return the title only.";
         encode([NSString stringWithFormat:user, text], result);
         result.push_back(kEndMessage);
         encode(@"\n", result);
@@ -179,7 +203,7 @@ public:
     NSString *decode(const Tokens &tokens) const {
         std::string value;
         for (auto t : tokens)
-            value += decoded.at(t);
+            append(t, value);
         return [[NSString alloc] initWithBytes:value.data()
                                         length:value.size()
                                       encoding:NSUTF8StringEncoding];
@@ -377,13 +401,13 @@ public:
         constexpr size_t batchBytes = kBatch * kHidden * sizeof(float);
         hidden = allocate(batchBytes);
         tmp = allocate(batchBytes);
-        post = allocate(batchBytes);
-        q = allocate(batchBytes * 2);
         k = allocate(batchBytes);
         v = allocate(batchBytes);
-        attended = allocate(batchBytes * 2);
         gate = allocate(batchBytes * 3);
         up = allocate(batchBytes * 3);
+        post = tmp;
+        q = gate;
+        attended = up;
         kv = allocate(capacity * kLayers * 2 * kHidden * sizeof(uint16_t));
         logits = allocate(kVocabulary * sizeof(float));
         tokens = allocate(kBatch * sizeof(uint32_t));
