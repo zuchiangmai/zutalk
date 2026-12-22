@@ -3,7 +3,7 @@ resolver = "3"
 members = ["zu", "log", "core", "server", "app"]
 
 [workspace.package]
-version = "0.9.36"
+version = "0.9.37"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
@@ -20,3 +20,6 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
+
+[profile.release.build-override]
+strip = "none"

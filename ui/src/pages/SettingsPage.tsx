@@ -30,7 +30,7 @@ import { Icon } from '../ds/icons';
 import { DiagnosticButton, DiagnosticResult } from '../shell/DiagnosticExport';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { keyFromView, titleModelInstalled, TITLE_MODEL_BYTES } from '../ds/stateView';
-import { captionLanesFor, captionLimit, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
+import { captionLanesFor, captionLimit, hasGrantedQuota, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
 
 /** All four audio retention policies exposed by Settings (null = forever, 30d, 7d, 0 = delete after refined). */
 export const KEEP_OPTIONS: readonly (number | null)[] = [null, 30, 7, 0];
@@ -330,7 +330,8 @@ export function SettingsView({
             </summary>
             <div className="k">{t('settings.own_keys_precedence')}</div>
             {state.keys.map(([service, from]) => {
-              const badge = keyFromView(from);
+              const effectiveFrom = from === 'Granted' && !hasGrantedQuota(state, service, nowMs) ? 'Nowhere' : from;
+              const badge = keyFromView(effectiveFrom);
               const inputVal = keyInputs[service] ?? '';
               const label =
                 service === 'soniox'

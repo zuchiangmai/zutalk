@@ -19,6 +19,15 @@ export function usesCaptionQuota(state: State | null) {
   return !!state?.me && state.keys.some(([name, from]) => name === 'soniox' && from === 'Granted');
 }
 
+/** Whether a service currently has confirmed community quota available. */
+export function hasGrantedQuota(state: State, service: string, nowMs?: number): boolean {
+  if (!state.me || state.left === null || state.left <= 0) return false;
+  if (nowMs != null && state.quota !== null && nowMs < state.quota.resets_at) {
+    return !state.quota.services.some((s) => s.service === service && s.limit > 0 && s.remaining === 0);
+  }
+  return true;
+}
+
 /** Daily caps on new sessions expire at the instant supplied by the community. */
 export function captionLimit(state: State, nowMs?: number) {
   if (!usesCaptionQuota(state)) return null;
