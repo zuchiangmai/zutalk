@@ -690,6 +690,63 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByText('Your own keys'));
     expect(keys?.open).toBe(true);
     expect(screen.getByLabelText('Soniox key')).toBeTruthy();
+    expect(screen.queryByText('Granted')).toBeNull();
+    expect(screen.getAllByText('Not set')).toHaveLength(2);
+  });
+
+  it('hides Granted own-key badges when balance is unloaded or a service hits its daily cap', () => {
+    const resetsAt = Date.UTC(2026, 10, 27, 0, 0, 0);
+    const nowMs = resetsAt - 3_600_000;
+    const baseState: State = {
+      ...EMPTY,
+      me: 'did:zu:7kq2mxw4abcdef1234f9a',
+      handle: 'demo.zuzalu.ink',
+      left: null,
+      quota: null,
+      keys: [
+        ['soniox', 'Granted'],
+        ['openrouter', 'Granted'],
+      ],
+    };
+    stopBus = startBus({
+      async send() {},
+      listen(on) {
+        on({ kind: 'State', is: baseState });
+        return () => {};
+      },
+    });
+
+    render(<SettingsPage section="quota" nowMs={nowMs} />);
+    fireEvent.click(screen.getByText('Your own keys'));
+
+    const sonioxRow = screen.getByLabelText('Soniox key').closest('form')!;
+    const openRouterRow = screen.getByLabelText('OpenRouter key').closest('form')!;
+    expect(screen.queryByText('Granted')).toBeNull();
+    expect(within(sonioxRow).getByText('Not set')).toBeTruthy();
+    expect(within(openRouterRow).getByText('Not set')).toBeTruthy();
+    expect(screen.getAllByText('Not set')).toHaveLength(2);
+
+    act(() => {
+      take({
+        kind: 'State',
+        is: {
+          ...baseState,
+          left: 3_600_000,
+          quota: {
+            resets_at: resetsAt,
+            services: [
+              { service: 'soniox', used: 40, limit: 40, remaining: 0 },
+              { service: 'openrouter', used: 2, limit: 30, remaining: 28 },
+            ],
+          },
+        },
+      });
+    });
+
+    expect(within(sonioxRow).getByText('Not set')).toBeTruthy();
+    expect(within(sonioxRow).queryByText('Granted')).toBeNull();
+    expect(within(openRouterRow).getByText('Granted')).toBeTruthy();
+    expect(within(openRouterRow).queryByText('Not set')).toBeNull();
   });
 
   it('settings_highlights_low_community_quota_under_30_minutes_as_warn_tag', () => {
