@@ -1033,7 +1033,7 @@ export function mockBus(recording = false, preview = false): Bus {
     },
     RecoverIdentity: (c) => {
       s.auth = { is: 'Idle' };
-      s.me = c.did;
+      s.me = c.did.trim() || 'did:zu:z6Mkq3demo8Fh2';
       s.handle = 'demo.zuzalu.ink';
       s.rotation_unsaved = false;
       s.left = 12_400_000;

@@ -244,43 +244,166 @@ fn named(genesis: &Cid) -> String {
     format!("did:zu:{}", &Base::Base32Lower.encode(&genesis.as_bytes()[4..])[..24])
 }
 
-/// did-zu.md § How it works: a rotation key, which signs the operations of a `did:zu`. P-256,
-/// which the method allows and WebCrypto has too. Its secret is made and kept by the caller;
-/// here it is never printed, and it is wiped from memory when dropped.
-pub struct Rotation(SigningKey);
+/// Internal ECDSA signing key for a `did:zu` rotation key (P-256 or secp256k1).
+enum RotationKey {
+    P256(SigningKey),
+    K256(k256::ecdsa::SigningKey),
+}
+
+/// did-zu.md § How it works: a rotation key, which signs the operations of a `did:zu` (P-256 or
+/// secp256k1). Its secret is made and kept by the caller; here it is never printed, and it is
+/// wiped from memory when dropped.
+pub struct Rotation(RotationKey);
 const _: fn(SigningKey) -> Box<dyn zeroize::ZeroizeOnDrop> = |key| Box::new(key);
+const _: fn(k256::ecdsa::SigningKey) -> Box<dyn zeroize::ZeroizeOnDrop> = |key| Box::new(key);
 
 impl Rotation {
     /// From 32 random bytes: a scalar of P-256, which all but about one in 2^32 of them are.
     pub fn from_bytes(secret: &[u8; 32]) -> Result<Rotation, Error> {
-        SigningKey::from_slice(secret).map(Rotation).map_err(|_| Error::Key)
+        SigningKey::from_slice(secret)
+            .map(|k| Rotation(RotationKey::P256(k)))
+            .map_err(|_| Error::Key)
     }
 
-    /// Its `did:key`: the multicodec of a P-256 public key, then the compressed point.
+    /// From 32 secret bytes: a scalar of secp256k1 (`k256`).
+    pub fn from_k256_bytes(secret: &[u8; 32]) -> Result<Rotation, Error> {
+        k256::ecdsa::SigningKey::from_slice(secret)
+            .map(|k| Rotation(RotationKey::K256(k)))
+            .map_err(|_| Error::Key)
+    }
+
+    /// Its `did:key`: the multicodec of a P-256 or secp256k1 public key, then the compressed point.
     pub fn did_key(&self) -> String {
-        let point = self.0.verifying_key().to_sec1_point(true);
-        format!("did:key:z{}", Base::Base58Btc.encode([&[0x80, 0x24], point.as_bytes()].concat()))
+        match &self.0 {
+            RotationKey::P256(key) => {
+                let point = key.verifying_key().to_sec1_point(true);
+                format!(
+                    "did:key:z{}",
+                    Base::Base58Btc.encode([&[0x80, 0x24], point.as_bytes()].concat())
+                )
+            }
+            RotationKey::K256(key) => {
+                let point = key.verifying_key().to_sec1_point(true);
+                format!(
+                    "did:key:z{}",
+                    Base::Base58Btc.encode([&[0xe7, 0x01], point.as_bytes()].concat())
+                )
+            }
+        }
     }
 
-    /// The private key, for the person to save: the multicodec of a P-256 private key, then
-    /// the scalar, in base58btc. The form PLC tools take a rotation key in.
+    /// The private key as a `z`-prefixed base58btc multikey (`[0x86, 0x26]` for P-256 or
+    /// `[0x81, 0x26]` for secp256k1), the form PLC tools take a rotation key in.
     pub fn multikey(&self) -> zeroize::Zeroizing<String> {
-        let bytes = zeroize::Zeroizing::new([&[0x86, 0x26][..], &self.0.to_bytes()].concat());
+        let bytes = match &self.0 {
+            RotationKey::P256(key) => {
+                let scalar = zeroize::Zeroizing::new(key.to_bytes());
+                zeroize::Zeroizing::new([&[0x86, 0x26][..], &scalar[..]].concat())
+            }
+            RotationKey::K256(key) => {
+                let scalar = zeroize::Zeroizing::new(key.to_bytes());
+                zeroize::Zeroizing::new([&[0x81, 0x26][..], &scalar[..]].concat())
+            }
+        };
         zeroize::Zeroizing::new(format!("z{}", Base::Base58Btc.encode(&*bytes)))
     }
 
-    /// Exact inverse of [`Rotation::multikey`]: parses a `z`-prefixed base58btc P-256 private
-    /// multikey (`[0x86, 0x26]` + 32-byte scalar) while zeroizing intermediate buffers.
+    /// Formats the recovery key in Pol's standard `<curve>:<43-char base64url>` form
+    /// (`p256:...` or `k256:...`).
+    pub fn to_recovery_text(&self) -> zeroize::Zeroizing<String> {
+        match &self.0 {
+            RotationKey::P256(key) => {
+                let scalar = zeroize::Zeroizing::new(key.to_bytes());
+                let body = zeroize::Zeroizing::new(Base::Base64Url.encode(&scalar[..]));
+                zeroize::Zeroizing::new(format!("p256:{}", &*body))
+            }
+            RotationKey::K256(key) => {
+                let scalar = zeroize::Zeroizing::new(key.to_bytes());
+                let body = zeroize::Zeroizing::new(Base::Base64Url.encode(&scalar[..]));
+                zeroize::Zeroizing::new(format!("k256:{}", &*body))
+            }
+        }
+    }
+
+    /// Inverse of [`Rotation::multikey`]: parses a `z`-prefixed base58btc P-256 (`[0x86, 0x26]`)
+    /// or secp256k1 (`[0x81, 0x26]`) private multikey with whitespace stripped, zeroizing
+    /// intermediate buffers.
     pub fn from_multikey(text: &str) -> Result<Rotation, Error> {
-        let body = text.strip_prefix('z').ok_or(Error::Key)?;
+        let compact: zeroize::Zeroizing<String> =
+            zeroize::Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect());
+        let body = compact.strip_prefix('z').ok_or(Error::Key)?;
         let decoded =
             zeroize::Zeroizing::new(Base::Base58Btc.decode(body).map_err(|_| Error::Key)?);
-        if decoded.len() != 34 || decoded[0] != 0x86 || decoded[1] != 0x26 {
+        if decoded.len() != 34 {
             return Err(Error::Key);
         }
         let mut secret = zeroize::Zeroizing::new([0u8; 32]);
         secret.copy_from_slice(&decoded[2..34]);
-        Self::from_bytes(&secret)
+        match (decoded[0], decoded[1]) {
+            (0x86, 0x26) => Self::from_bytes(&secret),
+            (0x81, 0x26) => Self::from_k256_bytes(&secret),
+            _ => Err(Error::Key),
+        }
+    }
+
+    /// Parses a recovery key in Pol `<curve>:<43-char base64url>` (`p256:...` / `k256:...`,
+    /// including 4-char whitespace-grouped recovery cards) or legacy `z...` private multikey form.
+    pub fn parse_recovery_key(text: &str) -> Result<Rotation, Error> {
+        let compact: zeroize::Zeroizing<String> =
+            zeroize::Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect());
+        if let Some((curve, body)) = compact.split_once(':') {
+            let valid_chars = body.len() == 43
+                && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !valid_chars {
+                return Err(Error::Key);
+            }
+            let decoded =
+                zeroize::Zeroizing::new(Base::Base64Url.decode(body).map_err(|_| Error::Key)?);
+            let canonical = zeroize::Zeroizing::new(Base::Base64Url.encode(&*decoded));
+            if decoded.len() != 32 || canonical.as_str() != body {
+                return Err(Error::Key);
+            }
+            let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+            secret.copy_from_slice(&decoded);
+            return match curve {
+                "p256" => Self::from_bytes(&secret),
+                "k256" => Self::from_k256_bytes(&secret),
+                _ => Err(Error::Key),
+            };
+        }
+        Self::from_multikey(&compact)
+    }
+
+    /// Parses a recovery input: either a Pol recovery-sheet QR payload
+    /// (`zu-recovery:<did>#<key>`), returning the parsed [`Rotation`] and embedded DID, or a bare
+    /// recovery key (`p256:...`, `k256:...`, or legacy `z...` multikey).
+    pub fn from_recovery_input(text: &str) -> Result<(Rotation, Option<String>), Error> {
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix("zu-recovery:") {
+            let (did_part, key_part) = rest.split_once('#').ok_or(Error::Key)?;
+            if !did_part.starts_with("did:")
+                || did_part.len() <= 4
+                || did_part.chars().any(char::is_whitespace)
+            {
+                return Err(Error::Key);
+            }
+            let rotation = Self::parse_recovery_key(key_part)?;
+            return Ok((rotation, Some(did_part.to_owned())));
+        }
+        Ok((Self::parse_recovery_key(trimmed)?, None))
+    }
+
+    fn sign_low_s(&self, message: &[u8]) -> String {
+        match &self.0 {
+            RotationKey::P256(key) => {
+                let sig: Signature = key.sign(message);
+                Base::Base64Url.encode(sig.normalize_s().to_bytes())
+            }
+            RotationKey::K256(key) => {
+                let sig: k256::ecdsa::Signature = key.sign(message);
+                Base::Base64Url.encode(sig.normalize_s().to_bytes())
+            }
+        }
     }
 }
 
@@ -309,29 +432,30 @@ pub fn create_with_aka(
         ("services".into(), Value::Map(Map::new())),
         ("prev".into(), Value::Null),
     ]);
-    // § Operation Serialization: over the operation without `sig`; `r` and `s`, in low-S form.
-    let sig: Signature = rotation.0.sign(&Value::Map(op.clone()).encode());
-    op.insert("sig".into(), Value::Str(Base::Base64Url.encode(sig.normalize_s().to_bytes())));
+    let sig = rotation.sign_low_s(&Value::Map(op.clone()).encode());
+    op.insert("sig".into(), Value::Str(sig));
     let op = Value::Map(op);
     Ok((named(&Cid::of(Codec::Drisl, &op.encode())), op.to_json()?))
 }
 
-/// did-zu.md § Key Rotation: append a new Ed25519 Zu signing key to an existing `did:zu`,
-/// preserving its rotation keys, handles, services, and prior verification methods.
-/// Returns the signed `plc_operation` JSON and the handles currently claimed by the DID.
-pub fn add_signing_key(
+/// did-zu.md § Key Rotation: verifies `rotation` against the latest standing operation's
+/// `rotationKeys`, and plans idempotent addition of `new_key` to `verificationMethods`.
+/// If `new_key` is already active under a valid Zu signing slot, returns `Ok((None, handles))` so
+/// the caller skips submitting a redundant operation; otherwise signs and returns `Some(op_json)`.
+pub fn plan_signing_key(
     did: &str,
     audit_log: &[u8],
     rotation: &Rotation,
     new_key: &PublicKey,
-) -> Result<(String, Vec<String>), Error> {
+) -> Result<(Option<String>, Vec<String>), Error> {
     match parts(did).ok_or(Error::Path)? {
-        ("zu", _) => {}
+        ("zu", id) if base32(id, 24) => {}
+        ("zu", _) => return Err(Error::Path),
         _ => return Err(Error::Method),
     }
     let json: Json = serde_json::from_slice(audit_log).map_err(|_| Error::Json)?;
     let log = json.as_array().ok_or(Error::Json)?;
-    let _ = audit(did, log)?;
+    audit(did, log)?;
     let head = log
         .iter()
         .rev()
@@ -355,15 +479,26 @@ pub fn add_signing_key(
             let recovery = take!(prev_map, "recoveryKey", Value::Str(k) => k);
             (vec![recovery, signing], Map::new(), Vec::new(), Map::new())
         }
-        _ => return Err(Error::Signer),
+        _ => return Err(Error::Field("type")),
     };
     let rot_did = rotation.did_key();
     rule(rotation_keys.iter().any(|k| k == &rot_did), Error::Signer)?;
 
-    let name = format!("zu-{}", &Base::Base32Lower.encode(Sha256::digest(new_key.as_bytes()))[..8]);
-    methods.insert(name, Value::Str(format!("did:key:{new_key}")));
     let handles: Vec<String> =
         also_known_as.iter().filter_map(|uri| handle(uri.strip_prefix("zu://")?)).collect();
+    let target_did_key = format!("did:key:{new_key}");
+    let already_present = methods.iter().any(|(slot, val)| {
+        names_key(slot) && matches!(val, Value::Str(existing) if existing == &target_did_key)
+    });
+    if already_present {
+        return Ok((None, handles));
+    }
+
+    let name = format!("zu-{}", &Base::Base32Lower.encode(Sha256::digest(new_key.as_bytes()))[..8]);
+    if methods.contains_key(&name) {
+        return Err(Error::Field("verificationMethods"));
+    }
+    methods.insert(name, Value::Str(target_did_key));
     let mut op = Map::from([
         ("type".into(), Value::Str("plc_operation".into())),
         ("rotationKeys".into(), Value::List(rotation_keys.into_iter().map(Value::Str).collect())),
@@ -372,9 +507,23 @@ pub fn add_signing_key(
         ("services".into(), Value::Map(services)),
         ("prev".into(), Value::Str(prev_cid.to_owned())),
     ]);
-    let sig: Signature = rotation.0.sign(&Value::Map(op.clone()).encode());
-    op.insert("sig".into(), Value::Str(Base::Base64Url.encode(sig.normalize_s().to_bytes())));
-    Ok((Value::Map(op).to_json()?, handles))
+    let sig = rotation.sign_low_s(&Value::Map(op.clone()).encode());
+    op.insert("sig".into(), Value::Str(sig));
+    Ok((Some(Value::Map(op).to_json()?), handles))
+}
+
+/// did-zu.md § Key Rotation: append a new Ed25519 Zu signing key to an existing `did:zu`,
+/// preserving its rotation keys, handles, services, and prior verification methods.
+/// Returns the signed `plc_operation` JSON and the handles currently claimed by the DID.
+pub fn add_signing_key(
+    did: &str,
+    audit_log: &[u8],
+    rotation: &Rotation,
+    new_key: &PublicKey,
+) -> Result<(String, Vec<String>), Error> {
+    let (planned, handles) = plan_signing_key(did, audit_log, rotation, new_key)?;
+    let op = planned.ok_or(Error::Field("verificationMethods"))?;
+    Ok((op, handles))
 }
 
 /// did-zu.md § Operation Serialization: the operation in one entry of an audit log, the bytes

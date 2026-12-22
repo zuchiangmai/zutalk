@@ -991,7 +991,7 @@ async fn the_recovery_key_goes_to_the_clipboard_and_through_nothing_else() {
     let _store = STORE.lock().await;
     store(true);
     keys::set("rotation.unsaved", Some(&[7; 32])).expect("a recovery key is kept");
-    let written = zu::did::Rotation::from_bytes(&[7; 32]).expect("a P-256 key").multikey();
+    let written = zu::did::Rotation::from_bytes(&[7; 32]).expect("a P-256 key").to_recovery_text();
     let clipped = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let theirs = clipped.clone();
     let clip: Clip = Arc::new(move |text| {
@@ -1035,13 +1035,11 @@ async fn the_recovery_key_goes_to_the_clipboard_and_through_nothing_else() {
     let mut checked = seen.lock().expect("one at a time").clone();
     checked.push(serde_json::to_string(&saved).expect("state is JSON"));
     checked.push(serde_json::to_string(&*app.outlet.said.now().1).expect("notices are JSON"));
-    assert!(checked.iter().all(|json| !json.contains(&written[1..])), "the key reached the page");
-    // Observability privacy check (P1-20 #5): neither the recovery key nor the signed-in DID
-    // or handle appears in any captured log event.
-    let multikey_tail = &written[1..];
+    let secret_tail = &written["p256:".len()..];
+    assert!(checked.iter().all(|json| !json.contains(secret_tail)), "the key reached the page");
     for line in app.seen.all() {
         let rendered = format!("{line:?}");
-        assert!(!rendered.contains(multikey_tail), "recovery key leaked into log: {line:?}");
+        assert!(!rendered.contains(secret_tail), "recovery key leaked into log: {line:?}");
         assert!(!rendered.contains(ME), "signed-in DID leaked into log: {line:?}");
         assert!(!rendered.contains("did:zu:"), "DID leaked into log: {line:?}");
     }

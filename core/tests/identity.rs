@@ -18,8 +18,8 @@ use zutalk_core::app::proto::{
     AuthFlow, Change, Command, NoteOp, Query, QueryValue, RecordingView, Session, State,
 };
 use zutalk_core::id::identity::{
-    self, AuthEvent, DEFAULT_HANDLE_DOMAIN, auth_step, did_doc_url, normalize_handle,
-    read_cached_handle, write_cached_handle,
+    self, AuthEvent, DEFAULT_HANDLE_DOMAIN, RecoveryTarget, auth_step, classify_recovery_account,
+    did_doc_url, normalize_handle, read_cached_handle, write_cached_handle,
 };
 use zutalk_core::id::keys::{self, Keys, Ours, Service};
 use zutalk_core::id::quota::{self, Quota, ServiceQuota, is_exhausted, remaining_for};
@@ -125,6 +125,62 @@ fn handle_normalization_table() {
 }
 
 #[test]
+fn classify_recovery_account_table() {
+    let valid_did = "did:zu:ewvi7nxzyoun6zhxrhs64oiz";
+    let other_did = "did:zu:7kq2mxw4abcdef234567f9aa";
+
+    assert_eq!(classify_recovery_account("", None), Ok(RecoveryTarget::ByRotationKey));
+    assert_eq!(classify_recovery_account("   \n\t ", None), Ok(RecoveryTarget::ByRotationKey));
+    assert_eq!(
+        classify_recovery_account("", Some(valid_did)),
+        Ok(RecoveryTarget::Did(valid_did.into()))
+    );
+    assert_eq!(
+        classify_recovery_account(valid_did, None),
+        Ok(RecoveryTarget::Did(valid_did.into()))
+    );
+    assert_eq!(
+        classify_recovery_account(&format!("River · {valid_did}"), None),
+        Ok(RecoveryTarget::Did(valid_did.into()))
+    );
+    assert_eq!(
+        classify_recovery_account(&format!("@river · {valid_did}"), Some(valid_did)),
+        Ok(RecoveryTarget::Did(valid_did.into()))
+    );
+    assert_eq!(
+        classify_recovery_account(&format!("@river · {valid_did}"), Some(other_did)),
+        Err(End::Fatal("id.did"))
+    );
+    assert_eq!(classify_recovery_account("", Some("did:zu:short")), Err(End::Fatal("id.did")));
+    assert_eq!(
+        classify_recovery_account("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", None),
+        Err(End::Fatal("id.did"))
+    );
+    assert_eq!(classify_recovery_account("did:zu:short", None), Err(End::Fatal("id.did")));
+    assert_eq!(
+        classify_recovery_account("@River", None),
+        Ok(RecoveryTarget::ShortHandle("river".into()))
+    );
+    assert_eq!(
+        classify_recovery_account("ZU://River.ZuChiangMai.com/", None),
+        Ok(RecoveryTarget::DomainHandle("river.zuchiangmai.com".into()))
+    );
+    assert_eq!(
+        classify_recovery_account("@river.zuzalu.ink", None),
+        Ok(RecoveryTarget::DomainHandle("river.zuzalu.ink".into()))
+    );
+    for bad in
+        ["@", "zu://", "../river", "river/path", "river?x=1", "river#frag", "bad handle", "-river"]
+    {
+        assert_eq!(
+            classify_recovery_account(bad, None),
+            Err(End::Fatal("id.did")),
+            "expected id.did for {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn quota_parsing_and_midnight_reset_rules() {
     let raw = json!({
         "left": 500_000,
@@ -224,32 +280,66 @@ async fn create_and_recover_hub_guards_without_network() {
     app.notice("id.signed_in").await;
 }
 
-/// Stand-in directory storing posted PLC operations per DID and serving their audit logs.
+/// Stand-in directory storing posted PLC operations per DID and serving their audit logs and `/export`.
 #[derive(Default)]
 struct MemoryPlc {
     logs: Mutex<BTreeMap<String, Vec<Json>>>,
+    exported: Mutex<Vec<(u64, Json)>>,
+    posts: std::sync::atomic::AtomicUsize,
+    exports: std::sync::atomic::AtomicUsize,
 }
 
 impl MemoryPlc {
     fn push_op(&self, did_str: &str, op: Json) -> Vec<u8> {
         let mut logs = self.logs.lock().unwrap();
+        let mut exported = self.exported.lock().unwrap();
         let entries = logs.entry(did_str.to_owned()).or_default();
         let idx = entries.len();
         let cid = Cid::of(Codec::Drisl, &Value::from_json(&op.to_string()).unwrap().encode());
         let created_at = format!("2026-11-16T00:{idx:02}:00.000Z");
-        entries.push(json!({
+        let entry = json!({
             "did": did_str,
             "operation": op,
             "cid": cid.to_string(),
             "nullified": false,
             "createdAt": created_at,
-        }));
+        });
+        entries.push(entry);
+        let seq = (exported.len() + 1) as u64;
+        let export_entry = json!({
+            "seq": seq,
+            "did": did_str,
+            "operation": op,
+            "cid": cid.to_string(),
+            "nullified": false,
+            "createdAt": created_at,
+        });
+        exported.push((seq, export_entry));
         serde_json::to_vec(entries).unwrap()
     }
 
     fn audit_bytes(&self, did_str: &str) -> Option<Vec<u8>> {
         let logs = self.logs.lock().unwrap();
         logs.get(did_str).map(|entries| serde_json::to_vec(entries).unwrap())
+    }
+
+    fn export_ndjson(&self, after: u64, count: usize) -> String {
+        let exported = self.exported.lock().unwrap();
+        exported
+            .iter()
+            .filter(|(seq, _)| *seq > after)
+            .take(count)
+            .map(|(_, row)| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn post_count(&self) -> usize {
+        self.posts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn export_count(&self) -> usize {
+        self.exports.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -269,12 +359,33 @@ impl Respond for PlcResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let p = request.url.path();
         if request.method == "POST" {
+            self.0.posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let did_str = p.trim_start_matches('/');
             let Ok(op) = serde_json::from_slice::<Json>(&request.body) else {
                 return ResponseTemplate::new(400);
             };
             self.0.push_op(did_str, op);
             return ResponseTemplate::new(200);
+        }
+        if p == "/export" {
+            self.0.exports.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut after = 0u64;
+            let mut count = 1_000usize;
+            for (k, v) in request.url.query_pairs() {
+                if k == "after"
+                    && let Ok(parsed) = v.parse::<u64>()
+                {
+                    after = parsed;
+                } else if k == "count"
+                    && let Ok(parsed) = v.parse::<usize>()
+                {
+                    count = parsed.min(1_000);
+                }
+            }
+            let body = self.0.export_ndjson(after, count);
+            return ResponseTemplate::new(200)
+                .insert_header("content-type", "application/jsonlines")
+                .set_body_string(body);
         }
         if let Some(did_str) = p.strip_prefix('/').and_then(|rest| rest.strip_suffix("/log/audit"))
         {
@@ -483,8 +594,8 @@ async fn create_identity_with_handle_holds_unsaved_rotation_key() {
     app.send(Command::CopyRotation);
     app.notice("copied").await;
     let rot_key = copied.lock().unwrap().clone();
-    assert!(rot_key.starts_with('z'));
-    assert!(did::Rotation::from_multikey(&rot_key).is_ok());
+    assert!(rot_key.starts_with("p256:"));
+    assert!(did::Rotation::parse_recovery_key(&rot_key).is_ok());
 
     let state_json = serde_json::to_string(&state).unwrap();
     assert!(!state_json.contains(&rot_key), "rotation key must never appear in State");
@@ -852,8 +963,8 @@ async fn identity_secrets_dids_and_handles_never_reach_logs_or_diagnose() {
     app.send(&scope, Command::CopyRotation);
     app.notice("copied").await;
     let rot_key = copied.lock().unwrap().clone();
-    assert!(rot_key.starts_with('z'));
-    assert!(did::Rotation::from_multikey(&rot_key).is_ok());
+    assert!(rot_key.starts_with("p256:"));
+    assert!(did::Rotation::parse_recovery_key(&rot_key).is_ok());
 
     app.send(&scope, Command::RotationSaved);
     app.until(|s| !s.rotation_unsaved).await;
@@ -1132,7 +1243,7 @@ async fn unsaved_rotation_key_is_scoped_to_creating_did_and_never_leaks_across_a
     app.send(Command::CopyRotation);
     app.notice("copied").await;
     let rot_a = copied.lock().unwrap().clone();
-    assert!(rot_a.starts_with('z'));
+    assert!(rot_a.starts_with("p256:"));
 
     // 2. Sign out without saving -> signed-out state must show rotation_unsaved == false and
     //    CopyRotation must refuse with rotation.none.
@@ -1298,4 +1409,251 @@ async fn zero_quota_granted_key_starts_audio_only_without_dialing_soniox() {
     app.send(Command::Stop);
     app.core.wait_exit_idle(5_000).await;
     assert!(!app.core.is_recording_or_hosting());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_identity_pol_standards_optional_account_and_idempotent_device_key() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use wiremock::matchers::path;
+
+    let _store = STORE.lock().await;
+    store(false);
+    let plc = Arc::new(MemoryPlc::default());
+    let directory = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(PlcResponder(plc.clone())).mount(&directory).await;
+    Mock::given(method("GET")).respond_with(PlcResponder(plc.clone())).mount(&directory).await;
+
+    let city_server = MockServer::start().await;
+    let domain_server = MockServer::start().await;
+
+    let seed_b = SecretKey::from_seed(&[61u8; 32]);
+    let rot_b = did::Rotation::from_bytes(&[62u8; 32]).unwrap();
+    let wrong_rot = did::Rotation::from_bytes(&[63u8; 32]).unwrap();
+    let (did_b, op_b) =
+        did::create_with_aka(&rot_b, &seed_b.public(), &["zu://river.zuzalu.ink".into()]).unwrap();
+    plc.push_op(&did_b, serde_json::from_str(&op_b).unwrap());
+
+    Mock::given(method("GET"))
+        .and(path("/.well-known/pol-garden/name/river"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(" {did_b}\n")))
+        .mount(&city_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/zu-did"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!("{did_b}\n")))
+        .mount(&domain_server)
+        .await;
+
+    let copied = Arc::new(Mutex::new(String::new()));
+    let copied_cb = copied.clone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg =
+        Config { directory: directory.uri(), ..config_on(dir.path(), &city_server.uri()) };
+    cfg.clip = Arc::new(move |text| {
+        *copied_cb.lock().unwrap() = text.to_owned();
+        true
+    });
+
+    let mut app = App::with(cfg);
+    app.until(|_| true).await;
+
+    app.send(Command::CreateIdentity { handle: Some("lotus".into()) });
+    let created = app.until(|s| s.me.is_some()).await;
+    let did_a = created.me.clone().expect("created did_a");
+    app.send(Command::CopyRotation);
+    app.notice("copied").await;
+    let exported_p256 = copied.lock().unwrap().clone();
+    assert!(
+        exported_p256.starts_with("p256:") && exported_p256.len() == 48,
+        "CopyRotation must export Pol p256:<43-char base64url>, got len {}",
+        exported_p256.len()
+    );
+
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none()).await;
+
+    let posts_before_a = plc.post_count();
+    let exports_before_a = plc.export_count();
+    app.send(Command::RecoverIdentity { did: String::new(), key: exported_p256.clone() });
+    let recovered_a = app.until(|s| s.me.as_deref() == Some(did_a.as_str())).await;
+    assert_eq!(recovered_a.handle.as_deref(), Some("lotus.zuzalu.ink"));
+    assert_eq!(plc.post_count(), posts_before_a + 1);
+    assert!(plc.export_count() > exports_before_a);
+
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none()).await;
+
+    let body = &exported_p256["p256:".len()..];
+    let grouped_p256 = format!(
+        "p256:{}",
+        body.as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let posts_before_re_a = plc.post_count();
+    app.send(Command::RecoverIdentity { did: "   ".into(), key: grouped_p256 });
+    app.until(|s| s.me.as_deref() == Some(did_a.as_str())).await;
+    assert_eq!(
+        plc.post_count(),
+        posts_before_re_a,
+        "idempotent re-recovery on the same device must send 0 POSTs"
+    );
+
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none()).await;
+
+    let wrong_body = URL_SAFE_NO_PAD.encode([63u8; 32]);
+    let wrong_p256 = format!("p256:{wrong_body}");
+    let _ = wrong_rot; // dropped: scalar [63; 32] validated via Rotation::from_bytes above
+    app.send(Command::RecoverIdentity { did: did_a.clone(), key: wrong_p256 });
+    app.notice("id.recovery_key").await;
+    app.until(|s| s.auth == AuthFlow::Idle).await;
+    assert!(keys::kept().unwrap().is_none());
+
+    let sheet_payload = format!("zu-recovery:{did_a}#{exported_p256}");
+    let exports_before_sheet = plc.export_count();
+    app.send(Command::RecoverIdentity { did: String::new(), key: sheet_payload });
+    app.until(|s| s.me.as_deref() == Some(did_a.as_str())).await;
+    assert_eq!(plc.export_count(), exports_before_sheet, "zu-recovery QR must skip /export");
+
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none()).await;
+
+    let key_b_p256 = format!("p256:{}", URL_SAFE_NO_PAD.encode([62u8; 32]));
+    let exports_before_pm = plc.export_count();
+    app.send(Command::RecoverIdentity {
+        did: format!("River · {did_b}"), key: key_b_p256.clone()
+    });
+    let pm_signed = app.until(|s| s.me.as_deref() == Some(did_b.as_str())).await;
+    assert_eq!(pm_signed.handle.as_deref(), Some("river.zuzalu.ink"));
+    assert_eq!(plc.export_count(), exports_before_pm);
+
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none()).await;
+
+    let exports_before_garden = plc.export_count();
+    app.send(Command::RecoverIdentity { did: "@river".into(), key: key_b_p256.clone() });
+    app.until(|s| s.me.as_deref() == Some(did_b.as_str())).await;
+    assert_eq!(plc.export_count(), exports_before_garden);
+
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none()).await;
+
+    app.send(Command::RecoverIdentity { did: "@lotus".into(), key: exported_p256.clone() });
+    app.until(|s| s.me.as_deref() == Some(did_a.as_str())).await;
+
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none()).await;
+
+    app.send(Command::RecoverIdentity { did: "@stranger".into(), key: exported_p256.clone() });
+    app.notice("id.did").await;
+    app.until(|s| s.auth == AuthFlow::Idle).await;
+
+    let domain_host = domain_server.uri().trim_start_matches("http://").to_owned();
+    let exports_before_domain = plc.export_count();
+    app.send(Command::RecoverIdentity { did: domain_host, key: key_b_p256.clone() });
+    app.until(|s| s.me.as_deref() == Some(did_b.as_str())).await;
+    assert_eq!(plc.export_count(), exports_before_domain);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_pagination_across_pages_drops_rotated_out_keys_and_resolves_dotted_fallback() {
+    let _store = STORE.lock().await;
+    store(false);
+    let plc = Arc::new(MemoryPlc::default());
+    let directory = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(PlcResponder(plc.clone())).mount(&directory).await;
+    Mock::given(method("GET")).respond_with(PlcResponder(plc.clone())).mount(&directory).await;
+
+    let filler_key = SecretKey::from_seed(&[71u8; 32]).public();
+    let filler_rot = did::Rotation::from_bytes(&[72u8; 32]).unwrap();
+    let (filler_did, filler_op_str) = did::create(&filler_rot, &filler_key).unwrap();
+    let filler_op: Json = serde_json::from_str(&filler_op_str).unwrap();
+    {
+        let mut exported = plc.exported.lock().unwrap();
+        for i in 1..=1_005u64 {
+            let row = json!({
+                "seq": i,
+                "did": filler_did,
+                "operation": filler_op,
+                "cid": "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "nullified": false,
+                "createdAt": "2026-11-16T00:00:00.000Z",
+            });
+            exported.push((i, row));
+        }
+    }
+
+    let target_seed = SecretKey::from_seed(&[73u8; 32]);
+    let target_rot = did::Rotation::from_k256_bytes(&[74u8; 32]).unwrap();
+    let (target_did, target_gen_str) =
+        did::create_with_aka(&target_rot, &target_seed.public(), &["zu://lotus.localhost".into()])
+            .unwrap();
+    plc.push_op(&target_did, serde_json::from_str(&target_gen_str).unwrap());
+
+    let rotated_out_rot = did::Rotation::from_bytes(&[75u8; 32]).unwrap();
+    let new_rot = did::Rotation::from_bytes(&[76u8; 32]).unwrap();
+    let (rotated_did, rotated_gen_str) =
+        did::create(&rotated_out_rot, &SecretKey::from_seed(&[77u8; 32]).public()).unwrap();
+    let rotated_gen: Json = serde_json::from_str(&rotated_gen_str).unwrap();
+    plc.push_op(&rotated_did, rotated_gen.clone());
+    {
+        let mut exported = plc.exported.lock().unwrap();
+        let next_seq = (exported.len() + 1) as u64;
+        let replacement = json!({
+            "seq": next_seq,
+            "did": rotated_did,
+            "operation": {
+                "type": "plc_operation",
+                "rotationKeys": [new_rot.did_key()],
+                "verificationMethods": rotated_gen["verificationMethods"],
+                "alsoKnownAs": [],
+                "services": {},
+                "prev": "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "sig": rotated_gen["sig"],
+            },
+            "cid": "bafyreibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "nullified": false,
+            "createdAt": "2026-11-16T00:02:00.000Z",
+        });
+        exported.push((next_seq, replacement));
+    }
+
+    let http = zutalk_core::rt::http::client().expect("http client");
+
+    let stale_res = identity::recover_identity(
+        &http,
+        &directory.uri(),
+        NOWHERE,
+        "",
+        rotated_out_rot.to_recovery_text(),
+    )
+    .await;
+    assert_eq!(stale_res.err(), Some(End::Fatal("id.recovery_key")));
+
+    let exports_before = plc.export_count();
+    let (me, handle) = identity::recover_identity(
+        &http,
+        &directory.uri(),
+        NOWHERE,
+        "zu://Lotus.Localhost/",
+        target_rot.to_recovery_text(),
+    )
+    .await
+    .expect("k256 recovery across paginated /export with dotted fallback");
+    assert_eq!(me.did, target_did);
+    assert_eq!(handle.as_deref(), Some("lotus.localhost"));
+    assert!(plc.export_count() >= exports_before + 2, "must paginate across >1000 /export lines");
+
+    let mismatch_res = identity::recover_identity(
+        &http,
+        &directory.uri(),
+        NOWHERE,
+        "other.localhost",
+        target_rot.to_recovery_text(),
+    )
+    .await;
+    assert_eq!(mismatch_res.err(), Some(End::Fatal("id.did")));
 }

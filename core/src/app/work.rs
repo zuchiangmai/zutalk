@@ -1719,6 +1719,7 @@ impl Work {
         clear_pending(&self.pending_signin);
         let http = self.http.clone();
         let directory = self.config.directory.clone();
+        let server = self.config.server.clone();
         let desk = self.desk.clone();
         let keep_hint = self.keep_hint.clone();
         let results = self.results.clone();
@@ -1730,7 +1731,7 @@ impl Work {
             let started = std::time::Instant::now();
             let outcome = tokio::select! {
                 () = cancel.cancelled() => None,
-                res = identity::recover_identity(&http, &directory, &did, key) => Some(res),
+                res = identity::recover_identity(&http, &directory, &server, &did, key) => Some(res),
             };
             let ms = started.elapsed().as_millis() as u64;
             match outcome {

@@ -87,6 +87,7 @@ describe('words', () => {
       'file.hold_hint',
       'identity.recover.show',
       'identity.recover.hide',
+      'identity.recover.did_placeholder',
     ];
     for (const lang of Object.keys(dicts)) {
       for (const k of required) {
@@ -95,6 +96,7 @@ describe('words', () => {
     }
     const zh = dicts['zh-Hans'] as Record<string, string>;
     expect(zh['identity.create.handle']).toBe('用户名');
+    expect(zh['identity.recover.did']).toBe('账号（选填）');
     expect(zh['code.id.handle']).toBe('用户名格式不正确');
     expect(zh['code.captions.no_key']).toBe('暂时无法使用实时字幕');
     expect(zh['live.quota']).toBe('字幕因额度限制暂停');

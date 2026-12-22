@@ -471,8 +471,9 @@ fn rotation_matches(did: &str) -> Result<bool, End> {
     Ok(owner == did)
 }
 
-/// The rotation key of the identity made here, written to be saved, whether or not the person
-/// said they saved it already. `None`: this device made no identity.
+/// The rotation key of the identity made here, formatted in Pol's `p256:<base64url>` recovery
+/// standard, whether or not the person said they saved it already. `None`: this device made no
+/// identity.
 pub fn rotation() -> Result<Option<Zeroizing<String>>, End> {
     let Some(secret) = (match get(UNSAVED)? {
         None => get("rotation")?,
@@ -482,7 +483,7 @@ pub fn rotation() -> Result<Option<Zeroizing<String>>, End> {
     };
     let secret: &[u8; 32] = secret.as_slice().try_into().map_err(|_| End::Fatal("keys.store"))?;
     let rotation = did::Rotation::from_bytes(secret).map_err(|_| End::Fatal("keys.store"))?;
-    Ok(Some(rotation.multikey()))
+    Ok(Some(rotation.to_recovery_text()))
 }
 
 /// The rotation key of `did` if this device created it; `None` if owned by another DID or absent.

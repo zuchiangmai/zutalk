@@ -1204,3 +1204,111 @@ fn add_signing_key_appends_new_device_key_and_rejects_wrong_rotation_key() {
     assert!(doc.key_now(&key(2)), "new device key is active");
     assert_eq!(doc.handles, vec!["lin.zuzalu.ink".to_owned()]);
 }
+
+#[test]
+fn rotation_recovery_text_and_sheet_roundtrip_p256_k256_grouped_and_multikey() {
+    let p256_rot = zu::did::Rotation::from_bytes(&[17; 32]).unwrap();
+    let p256_text = p256_rot.to_recovery_text();
+    assert!(p256_text.starts_with("p256:"));
+    assert_eq!(p256_text.len(), 48);
+
+    let parsed_p256 = zu::did::Rotation::parse_recovery_key(&p256_text).unwrap();
+    assert_eq!(parsed_p256.did_key(), p256_rot.did_key());
+    assert_eq!(parsed_p256.to_recovery_text().as_str(), p256_text.as_str());
+
+    let p256_body = &p256_text["p256:".len()..];
+    let grouped = format!(
+        "  p256:{} \n",
+        p256_body
+            .as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let parsed_grouped = zu::did::Rotation::parse_recovery_key(&grouped).unwrap();
+    assert_eq!(parsed_grouped.did_key(), p256_rot.did_key());
+
+    let spaced_multikey = format!("  {}  ", p256_rot.multikey().as_str());
+    let parsed_legacy = zu::did::Rotation::parse_recovery_key(&spaced_multikey).unwrap();
+    assert_eq!(parsed_legacy.did_key(), p256_rot.did_key());
+
+    let k256_rot = zu::did::Rotation::from_k256_bytes(&[19; 32]).unwrap();
+    let k256_text = k256_rot.to_recovery_text();
+    assert!(k256_text.starts_with("k256:"));
+    assert_eq!(k256_text.len(), 48);
+    assert!(k256_rot.did_key().starts_with("did:key:zQ3s"));
+    let parsed_k256 = zu::did::Rotation::parse_recovery_key(&k256_text).unwrap();
+    assert_eq!(parsed_k256.did_key(), k256_rot.did_key());
+    let parsed_k256_mk = zu::did::Rotation::from_multikey(&k256_rot.multikey()).unwrap();
+    assert_eq!(parsed_k256_mk.did_key(), k256_rot.did_key());
+
+    let (k256_did, k256_gen_json) = zu::did::create(&k256_rot, &key(1)).unwrap();
+    let k256_gen_op: Json = serde_json::from_str(&k256_gen_json).unwrap();
+    let k256_doc = resolve(&k256_did, &log(&k256_did, &[(&k256_gen_op, AT, false)])).unwrap();
+    assert!(k256_doc.key_now(&key(1)));
+
+    let sheet = format!("zu-recovery:{k256_did}#{}", k256_text.as_str());
+    let (sheet_rot, sheet_did) = zu::did::Rotation::from_recovery_input(&sheet).unwrap();
+    assert_eq!(sheet_rot.did_key(), k256_rot.did_key());
+    assert_eq!(sheet_did.as_deref(), Some(k256_did.as_str()));
+
+    for bad in [
+        "ed25519:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+        "p256:short",
+        "p256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "zu-recovery:did:zu:ewvi7nxzyoun6zhxrhs64oiz",
+        "zu-recovery:#p256:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+        "zu-recovery:notadid#p256:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+    ] {
+        assert_eq!(zu::did::Rotation::from_recovery_input(bad).err(), Some(Error::Key), "{bad}");
+    }
+}
+
+#[test]
+fn plan_signing_key_is_idempotent_verifies_rotation_first_and_rejects_slot_collision() {
+    use sha2::{Digest, Sha256};
+
+    let rot = zu::did::Rotation::from_bytes(&[21; 32]).unwrap();
+    let wrong_rot = zu::did::Rotation::from_bytes(&[22; 32]).unwrap();
+    let aka = vec!["zu://lotus.zuzalu.ink".to_owned()];
+    let (did, gen_json) = zu::did::create_with_aka(&rot, &key(1), &aka).unwrap();
+    let gen_op: Json = serde_json::from_str(&gen_json).unwrap();
+    let audit1 = log(&did, &[(&gen_op, AT, false)]);
+
+    assert_eq!(
+        zu::did::plan_signing_key(&did, &audit1, &wrong_rot, &key(1)),
+        Err(Error::Signer),
+        "wrong rotation key must be rejected even when signing key is already active"
+    );
+
+    let (already, handles) = zu::did::plan_signing_key(&did, &audit1, &rot, &key(1)).unwrap();
+    assert_eq!(already, None);
+    assert_eq!(handles, vec!["lotus.zuzalu.ink".to_owned()]);
+
+    let (planned, handles2) = zu::did::plan_signing_key(&did, &audit1, &rot, &key(2)).unwrap();
+    assert_eq!(handles2, vec!["lotus.zuzalu.ink".to_owned()]);
+    let add_json = planned.expect("new signing key must produce an operation");
+    let add_op: Json = serde_json::from_str(&add_json).unwrap();
+    let audit2 = log(&did, &[(&gen_op, AT, false), (&add_op, AT + HOUR, false)]);
+
+    let (second_try, _) = zu::did::plan_signing_key(&did, &audit2, &rot, &key(2)).unwrap();
+    assert_eq!(second_try, None, "re-planning same device key must produce None");
+    assert_eq!(zu::did::plan_signing_key(&did, &audit2, &wrong_rot, &key(2)), Err(Error::Signer));
+
+    let slot_for_key3 = format!(
+        "zu-{}",
+        &multibase::Base::Base32Lower.encode(Sha256::digest(key(3).as_bytes()))[..8]
+    );
+    let colliding_op = sign(
+        operation(&[&rotation(2)], &[(&slot_for_key3, key(4))], &["zu://lotus.zuzalu.ink"], None),
+        &rotation(2),
+    );
+    let colliding_did = oplog::did(&colliding_op);
+    let colliding_audit = log(&colliding_did, &[(&colliding_op, AT, false)]);
+    let rot2 = zu::did::Rotation::from_bytes(&[2; 32]).unwrap();
+    assert_eq!(
+        zu::did::plan_signing_key(&colliding_did, &colliding_audit, &rot2, &key(3)),
+        Err(Error::Field("verificationMethods"))
+    );
+}

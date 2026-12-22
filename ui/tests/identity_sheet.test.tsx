@@ -323,9 +323,9 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('recover_identity_clears_secret_input_immediately_on_submit', () => {
+  it('recover_identity_supports_empty_account_p256_placeholder_and_preserves_key_on_error', () => {
     const baseState: State = { ...EMPTY, me: null, auth: { is: 'Idle' } };
-    const { bus, sent } = makeTestBus(baseState);
+    const { bus, sent, emit } = makeTestBus(baseState);
     stopBus = startBus(bus);
 
     render(<Shell />);
@@ -334,11 +334,20 @@ describe('IdentitySheet bus state machine and UI flows', () => {
       openIdentitySheet('recover');
     });
 
-    const didInput = screen.getByLabelText('Zu DID') as HTMLInputElement;
+    const didInput = screen.getByLabelText('Account (optional)') as HTMLInputElement;
     const keyInput = screen.getByLabelText('Recovery key') as HTMLInputElement;
+    const submitBtn = screen.getByRole('button', { name: 'Recover identity' }) as HTMLButtonElement;
+
+    expect(didInput.placeholder).toBe('@handle / did:zu:…');
+    expect(didInput.getAttribute('spellcheck')).toBe('false');
+    expect(didInput.getAttribute('autocapitalize')).toBe('off');
 
     expect(keyInput.type).toBe('password');
     expect(keyInput.autocomplete).toBe('off');
+    expect(keyInput.placeholder).toBe('p256:…');
+    expect(keyInput.getAttribute('spellcheck')).toBe('false');
+    expect(keyInput.getAttribute('autocapitalize')).toBe('off');
+    expect(submitBtn.disabled).toBe(true);
 
     const toggleBtn = screen.getByRole('button', { name: 'Show' });
     fireEvent.click(toggleBtn);
@@ -346,19 +355,45 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
     expect(keyInput.type).toBe('password');
 
-    fireEvent.change(didInput, { target: { value: 'did:zu:7kq2mxw4abcdef1234f9a' } });
-    fireEvent.change(keyInput, { target: { value: 'zTestRecoveryKey123' } });
-    expect(keyInput.value).toBe('zTestRecoveryKey123');
+    const sampleP256 = 'p256:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc';
+    fireEvent.change(keyInput, { target: { value: sampleP256 } });
+    expect(didInput.value).toBe('');
+    expect(submitBtn.disabled).toBe(false);
 
     fireEvent.submit(keyInput.closest('form')!);
 
     expect(sent).toContainEqual({
       do: 'RecoverIdentity',
-      did: 'did:zu:7kq2mxw4abcdef1234f9a',
-      key: 'zTestRecoveryKey123',
+      did: '',
+      key: sampleP256,
     });
-    // Secret key input must be cleared synchronously on submit.
-    expect(keyInput.value).toBe('');
+    expect(keyInput.value).toBe(sampleP256);
+
+    act(() => {
+      emit({ kind: 'Notice', is: 'id.recovery_key' });
+      emit({ kind: 'State', is: { ...baseState, me: null, auth: { is: 'Idle' } } });
+    });
+    expect(keyInput.value).toBe(sampleP256);
+
+    act(() => {
+      emit({
+        kind: 'State',
+        is: {
+          ...baseState,
+          me: 'did:zu:7kq2mxw4abcdef1234f9a',
+          handle: 'lin.zuzalu.ink',
+          auth: { is: 'Idle' },
+        },
+      });
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    act(() => {
+      emit({ kind: 'State', is: { ...baseState, me: null, auth: { is: 'Idle' } } });
+      openIdentitySheet('recover');
+    });
+    const reopenedKeyInput = screen.getByLabelText('Recovery key') as HTMLInputElement;
+    expect(reopenedKeyInput.value).toBe('');
   });
 
   it('sign_in_first_notice_opens_ask_sheet_on_demand', () => {

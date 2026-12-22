@@ -106,11 +106,11 @@ export function IdentitySheetView({
   const [showRecoverKey, setShowRecoverKey] = useState(false);
 
   useEffect(() => {
-    if (step !== 'recover') {
+    if (step !== 'recover' || state.me !== null) {
       setRecoverKey('');
       setShowRecoverKey(false);
     }
-  }, [step]);
+  }, [step, state.me]);
 
   const dismiss = () => {
     if (state.auth.is === 'Confirming') return;
@@ -432,9 +432,7 @@ export function IdentitySheetView({
               e.preventDefault();
               const trimmedDid = recoverDid.trim();
               const trimmedKey = recoverKey.trim();
-              if (!trimmedDid || !trimmedKey || recovering) return;
-              setRecoverKey('');
-              setShowRecoverKey(false);
+              if (!trimmedKey || recovering) return;
               onRecover(trimmedDid, trimmedKey);
             }}
           >
@@ -451,7 +449,9 @@ export function IdentitySheetView({
               className="field"
               type="text"
               autoComplete="off"
-              placeholder="did:zu:…"
+              spellCheck={false}
+              autoCapitalize="off"
+              placeholder={t('identity.recover.did_placeholder')}
               value={recoverDid}
               onChange={(e) => setRecoverDid(e.target.value)}
               style={{ width: '100%' }}
@@ -466,7 +466,9 @@ export function IdentitySheetView({
                 className="field"
                 type={showRecoverKey ? 'text' : 'password'}
                 autoComplete="off"
-                placeholder="z…"
+                spellCheck={false}
+                autoCapitalize="off"
+                placeholder="p256:…"
                 value={recoverKey}
                 onChange={(e) => setRecoverKey(e.target.value)}
                 style={{ flex: 1, minWidth: 0 }}
@@ -488,7 +490,7 @@ export function IdentitySheetView({
               </Button>
               <Button
                 type="submit"
-                disabled={recovering || !recoverDid.trim() || !recoverKey.trim()}
+                disabled={recovering || !recoverKey.trim()}
               >
                 {recovering ? t('identity.recover.recovering') : t('identity.recover.submit')}
               </Button>

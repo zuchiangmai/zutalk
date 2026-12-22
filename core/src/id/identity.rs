@@ -28,6 +28,10 @@ pub const HANDLE_MIN_BYTES: usize = 2;
 pub const HANDLE_MAX_BYTES: usize = 32;
 /// Timeout for fetching a DID audit log or document from its directory.
 pub const DIRECTORY_WAIT_MS: u64 = 15_000;
+/// Maximum NDJSON lines plc.zuzalu.ink serves per `/export` page (`did-method-zu` `count` cap).
+pub const DIRECTORY_EXPORT_PAGE_LINES: usize = 1_000;
+/// Upper bound on `/export` page fetches during rotation-key lookup (1,000,000 operations).
+pub const DIRECTORY_EXPORT_MAX_TIMES: usize = 1_000;
 
 /// Explicit state machine for an in-flight identity flow (`P4.md` §3.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
@@ -283,22 +287,244 @@ pub async fn create_identity(
     Ok((me, normalized))
 }
 
-/// Recovers an existing `did:zu` using its P-256 rotation multikey by appending a fresh device
-/// signing key to the directory log. Persists the new signing key only after the directory
-/// accepts the update.
-pub async fn recover_identity(
+/// Pure classification of the optional account input during recovery sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryTarget {
+    Did(String),
+    ByRotationKey,
+    ShortHandle(String),
+    DomainHandle(String),
+}
+
+/// Checks whether `did_str` is a syntactically valid `did:zu:[a-z2-7]{24}` identifier.
+pub fn is_zu_did(did_str: &str) -> bool {
+    did_str.strip_prefix("did:zu:").is_some_and(|id| {
+        id.len() == 24 && id.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    })
+}
+
+fn is_loopback_host_port(host: &str) -> bool {
+    host.strip_prefix("127.0.0.1:")
+        .or_else(|| host.strip_prefix("localhost:"))
+        .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
+}
+
+fn extract_embedded_dids(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary && &bytes[i..i + 4] == b"did:" {
+            let method_start = i + 4;
+            let mut m = method_start;
+            while m < bytes.len() && (bytes[m].is_ascii_lowercase() || bytes[m].is_ascii_digit()) {
+                m += 1;
+            }
+            if m > method_start && m < bytes.len() && bytes[m] == b':' {
+                let id_start = m + 1;
+                let mut end = id_start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'.' | b'_' | b':' | b'%' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > id_start {
+                    let token = text[i..end].trim_end_matches(['.', ':', '%']);
+                    out.push(token);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Pure classifier for optional recovery account input (`Rules do no IO`), aligned with Pol
+/// `accountOf` plus blank-account rotation-key discovery and `zu-recovery:` QR DID binding.
+pub fn classify_recovery_account(
+    raw_account: &str,
+    sheet_did: Option<&str>,
+) -> Result<RecoveryTarget, End> {
+    if let Some(s) = sheet_did
+        && !is_zu_did(s)
+    {
+        return Err(End::Fatal("id.did"));
+    }
+
+    let embedded = extract_embedded_dids(raw_account);
+    if !embedded.is_empty() {
+        let first = embedded[0];
+        if !is_zu_did(first) || embedded.iter().any(|d| *d != first) {
+            return Err(End::Fatal("id.did"));
+        }
+        if let Some(s) = sheet_did
+            && s != first
+        {
+            return Err(End::Fatal("id.did"));
+        }
+        return Ok(RecoveryTarget::Did(first.to_owned()));
+    }
+    if raw_account.to_ascii_lowercase().contains("did:") {
+        return Err(End::Fatal("id.did"));
+    }
+
+    let trimmed = raw_account.trim();
+    if trimmed.is_empty() {
+        return match sheet_did {
+            Some(s) => Ok(RecoveryTarget::Did(s.to_owned())),
+            None => Ok(RecoveryTarget::ByRotationKey),
+        };
+    }
+
+    let without_scheme = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("zu://") {
+        &trimmed[5..]
+    } else {
+        trimmed
+    };
+    let without_at = without_scheme.strip_prefix('@').unwrap_or(without_scheme);
+    let cleaned = without_at.trim_end_matches('/').to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return Err(End::Fatal("id.did"));
+    }
+    if is_loopback_host_port(&cleaned) {
+        return Ok(RecoveryTarget::DomainHandle(cleaned));
+    }
+    if cleaned.contains('.') {
+        let domain = did::handle(&cleaned).ok_or(End::Fatal("id.did"))?;
+        return Ok(RecoveryTarget::DomainHandle(domain));
+    }
+    let valid_short = (1..=63).contains(&cleaned.len())
+        && cleaned.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !cleaned.starts_with('-')
+        && !cleaned.ends_with('-');
+    if !valid_short {
+        return Err(End::Fatal("id.did"));
+    }
+    Ok(RecoveryTarget::ShortHandle(cleaned))
+}
+
+#[derive(Deserialize)]
+struct ExportLine {
+    seq: Option<u64>,
+    did: String,
+    nullified: Option<bool>,
+    operation: ExportOperation,
+}
+
+#[derive(Deserialize)]
+struct ExportOperation {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(rename = "rotationKeys")]
+    rotation_keys: Option<Vec<String>>,
+    #[serde(rename = "recoveryKey")]
+    recovery_key: Option<String>,
+    #[serde(rename = "signingKey")]
+    signing_key: Option<String>,
+}
+
+fn apply_export_page(
+    ndjson: &str,
+    rotation_did_key: &str,
+    candidates: &mut Vec<String>,
+) -> Result<(usize, Option<u64>), End> {
+    let mut lines_count = 0usize;
+    let mut last_seq = None;
+    for raw_line in ndjson.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        lines_count += 1;
+        let row: ExportLine = serde_json::from_str(line).map_err(|_| End::Fatal("id.directory"))?;
+        if let Some(seq) = row.seq {
+            last_seq = Some(seq);
+        }
+        if row.nullified == Some(true) || !is_zu_did(&row.did) {
+            continue;
+        }
+        let matches_key = match row.operation.kind.as_deref() {
+            Some("plc_operation") => row
+                .operation
+                .rotation_keys
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|k| k == rotation_did_key),
+            Some("create") => {
+                row.operation.recovery_key.as_deref() == Some(rotation_did_key)
+                    || row.operation.signing_key.as_deref() == Some(rotation_did_key)
+            }
+            _ => false,
+        };
+        candidates.retain(|d| d != &row.did);
+        if matches_key {
+            candidates.push(row.did);
+        }
+    }
+    Ok((lines_count, last_seq))
+}
+
+async fn find_dids_by_rotation_key(
+    http: &Client,
+    directory: &str,
+    rotation_did_key: &str,
+) -> Result<Vec<String>, End> {
+    let base = directory.trim_end_matches('/');
+    let mut after_seq = 0u64;
+    let mut candidates = Vec::new();
+    for _ in 0..DIRECTORY_EXPORT_MAX_TIMES {
+        let url = format!("{base}/export?count={DIRECTORY_EXPORT_PAGE_LINES}&after={after_seq}");
+        let reply = http
+            .get(url)
+            .timeout(Duration::from_millis(DIRECTORY_WAIT_MS))
+            .send()
+            .await
+            .map_err(|_| End::Retry("offline"))?;
+        match reply.status() {
+            status if status.is_success() => {}
+            status if status.is_server_error() => return Err(End::Retry("server")),
+            _ => return Err(End::Fatal("id.directory")),
+        }
+        let body = reply.text().await.map_err(|_| End::Retry("offline"))?;
+        let (lines_count, last_seq) = apply_export_page(&body, rotation_did_key, &mut candidates)?;
+        if lines_count < DIRECTORY_EXPORT_PAGE_LINES {
+            break;
+        }
+        let Some(next_seq) = last_seq.filter(|&seq| seq > after_seq) else {
+            break;
+        };
+        after_seq = next_seq;
+    }
+    candidates.reverse();
+    if candidates.is_empty() {
+        return Err(End::Fatal("id.recovery_key"));
+    }
+    Ok(candidates)
+}
+
+/// Resolves the single most recent active `did:zu` currently governed by `rotation_did_key`
+/// from `{directory}/export`.
+pub async fn find_did_by_rotation_key(
+    http: &Client,
+    directory: &str,
+    rotation_did_key: &str,
+) -> Result<String, End> {
+    let mut candidates = find_dids_by_rotation_key(http, directory, rotation_did_key).await?;
+    Ok(candidates.swap_remove(0))
+}
+
+async fn fetch_and_plan_recovery(
     http: &Client,
     directory: &str,
     did_str: &str,
-    key: Zeroizing<String>,
-) -> Result<(Me, Option<String>), End> {
-    let did_trimmed = did_str.trim();
-    if !did_trimmed.starts_with("did:zu:") {
-        return Err(End::Fatal("id.did"));
-    }
-    let url = did_doc_url(did_trimmed, directory)?;
-    let rotation =
-        did::Rotation::from_multikey(key.trim()).map_err(|_| End::Fatal("id.recovery_key"))?;
+    rotation: &did::Rotation,
+) -> Result<(Zeroizing<[u8; 32]>, Option<String>, Vec<String>), End> {
+    let url = did_doc_url(did_str, directory)?;
     let reply = http
         .get(url)
         .timeout(Duration::from_millis(DIRECTORY_WAIT_MS))
@@ -311,27 +537,179 @@ pub async fn recover_identity(
         _ => return Err(End::Fatal("id.did")),
     }
     let audit_bytes = reply.bytes().await.map_err(|_| End::Retry("offline"))?;
-    let seed = Zeroizing::new(keys::random::<32>()?);
+    let seed = Zeroizing::new(keys::derive("device", did_str)?);
     let new_pub = SecretKey::from_seed(&seed).public();
-    let (op, handles) = did::add_signing_key(did_trimmed, &audit_bytes, &rotation, &new_pub)
+    let (planned_op, handles) = did::plan_signing_key(did_str, &audit_bytes, rotation, &new_pub)
         .map_err(|err| match err {
             zu::Error::Signer => End::Fatal("id.recovery_key"),
             _ => End::Fatal("id.did"),
         })?;
-    let base = directory.trim_end_matches('/');
-    let sent = http
-        .post(format!("{base}/{did_trimmed}"))
-        .header(CONTENT_TYPE, "application/json")
-        .body(op)
-        .timeout(Duration::from_millis(CREATE_WAIT_MS))
-        .send()
-        .await;
-    match sent.map_err(|_| End::Retry("offline"))?.status() {
-        status if status.is_success() => {}
-        status if status.is_server_error() => return Err(End::Retry("server")),
-        _ => return Err(End::Fatal("id.directory")),
+    Ok((seed, planned_op, handles))
+}
+
+async fn probe_did_endpoint(http: &Client, url: String) -> Option<String> {
+    let reply =
+        http.get(url).timeout(Duration::from_millis(DIRECTORY_WAIT_MS)).send().await.ok()?;
+    if reply.status() != StatusCode::OK {
+        return None;
     }
-    let me = keys::keep_me(&seed, did_trimmed.to_owned())?;
+    let text = reply.text().await.ok()?;
+    let trimmed = text.trim();
+    is_zu_did(trimmed).then(|| trimmed.to_owned())
+}
+
+fn short_handle_matches(handles: &[String], short: &str) -> bool {
+    handles.iter().any(|h| {
+        h.eq_ignore_ascii_case(short)
+            || h.to_ascii_lowercase().strip_prefix(short).is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+async fn select_verified_candidate<F>(
+    http: &Client,
+    directory: &str,
+    candidates: Vec<String>,
+    sheet_did: Option<&str>,
+    rotation: &did::Rotation,
+    accept_handles: F,
+    mismatch_err: End,
+) -> Result<(String, Zeroizing<[u8; 32]>, Option<String>, Vec<String>), End>
+where
+    F: Fn(&[String]) -> bool,
+{
+    let mut last_err = mismatch_err;
+    for candidate in candidates {
+        if sheet_did.is_some_and(|s| s != candidate) {
+            continue;
+        }
+        match fetch_and_plan_recovery(http, directory, &candidate, rotation).await {
+            Ok((seed, planned_op, handles)) => {
+                if accept_handles(&handles) {
+                    return Ok((candidate, seed, planned_op, handles));
+                }
+                last_err = mismatch_err;
+            }
+            Err(End::Retry(code)) => return Err(End::Retry(code)),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Recovers an existing `did:zu` using a Pol `p256:`/`k256:` recovery key, `zu-recovery:` QR
+/// payload, or legacy `z...` multikey, with optional account input (blank account resolved via
+/// directory `/export`, password-manager `"Name · did:zu:..."`, short city handle, or dotted
+/// domain handle). Uses a deterministic per-device signing seed (`keys::derive("device", did)`)
+/// and skips posting to the directory when this device's key is already active.
+pub async fn recover_identity(
+    http: &Client,
+    directory: &str,
+    server: &str,
+    account: &str,
+    key: Zeroizing<String>,
+) -> Result<(Me, Option<String>), End> {
+    let (rotation, sheet_did) =
+        did::Rotation::from_recovery_input(&key).map_err(|_| End::Fatal("id.recovery_key"))?;
+    let target = classify_recovery_account(account, sheet_did.as_deref())?;
+
+    let (resolved_did, seed, planned_op, handles) = match target {
+        RecoveryTarget::Did(did_str) => {
+            let (seed, planned_op, handles) =
+                fetch_and_plan_recovery(http, directory, &did_str, &rotation).await?;
+            (did_str, seed, planned_op, handles)
+        }
+        RecoveryTarget::ByRotationKey => {
+            let candidates =
+                find_dids_by_rotation_key(http, directory, &rotation.did_key()).await?;
+            select_verified_candidate(
+                http,
+                directory,
+                candidates,
+                sheet_did.as_deref(),
+                &rotation,
+                |_| true,
+                End::Fatal("id.recovery_key"),
+            )
+            .await?
+        }
+        RecoveryTarget::ShortHandle(name) => {
+            let server_base = server.trim().trim_end_matches('/');
+            let garden_did = if server_base.is_empty() {
+                None
+            } else {
+                let url = format!("{server_base}/.well-known/pol-garden/name/{name}");
+                probe_did_endpoint(http, url).await
+            };
+            if let Some(did_str) = garden_did {
+                if sheet_did.as_deref().is_some_and(|s| s != did_str) {
+                    return Err(End::Fatal("id.did"));
+                }
+                let (seed, planned_op, handles) =
+                    fetch_and_plan_recovery(http, directory, &did_str, &rotation).await?;
+                (did_str, seed, planned_op, handles)
+            } else {
+                let candidates =
+                    find_dids_by_rotation_key(http, directory, &rotation.did_key()).await?;
+                select_verified_candidate(
+                    http,
+                    directory,
+                    candidates,
+                    sheet_did.as_deref(),
+                    &rotation,
+                    |h| short_handle_matches(h, &name),
+                    End::Fatal("id.did"),
+                )
+                .await?
+            }
+        }
+        RecoveryTarget::DomainHandle(domain) => {
+            let scheme = if is_loopback_host_port(&domain) || domain.ends_with(".localhost") {
+                "http"
+            } else {
+                "https"
+            };
+            let well_known = format!("{scheme}://{domain}/.well-known/zu-did");
+            if let Some(did_str) = probe_did_endpoint(http, well_known).await {
+                if sheet_did.as_deref().is_some_and(|s| s != did_str) {
+                    return Err(End::Fatal("id.did"));
+                }
+                let (seed, planned_op, handles) =
+                    fetch_and_plan_recovery(http, directory, &did_str, &rotation).await?;
+                (did_str, seed, planned_op, handles)
+            } else {
+                let candidates =
+                    find_dids_by_rotation_key(http, directory, &rotation.did_key()).await?;
+                select_verified_candidate(
+                    http,
+                    directory,
+                    candidates,
+                    sheet_did.as_deref(),
+                    &rotation,
+                    |h| h.iter().any(|claimed| claimed.eq_ignore_ascii_case(&domain)),
+                    End::Fatal("id.did"),
+                )
+                .await?
+            }
+        }
+    };
+
+    if let Some(op) = planned_op {
+        let base = directory.trim_end_matches('/');
+        let sent = http
+            .post(format!("{base}/{resolved_did}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(op)
+            .timeout(Duration::from_millis(CREATE_WAIT_MS))
+            .send()
+            .await;
+        match sent.map_err(|_| End::Retry("offline"))?.status() {
+            status if status.is_success() => {}
+            status if status.is_server_error() => return Err(End::Retry("server")),
+            _ => return Err(End::Fatal("id.directory")),
+        }
+    }
+
+    let me = keys::keep_me(&seed, resolved_did)?;
     Ok((me, handles.into_iter().next()))
 }
 
