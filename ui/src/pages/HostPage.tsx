@@ -5,7 +5,6 @@ import type { HostEvent } from '$proto/HostEvent';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import {
-  cityLoadSource,
   go,
   langName,
   langSource,
@@ -15,7 +14,9 @@ import {
   sessionSource,
   stateSource,
   t,
-  useQuery,
+  useCalendarEvents,
+  useCityCalendar,
+  useHostCalendarOnFocus,
   useSource,
   type CityLoadState,
 } from '../bus';
@@ -73,7 +74,7 @@ export function HostView({
   calendar,
   recording,
   cityLoad,
-  nowMs = Date.now(),
+  nowMs,
   onLoadCity,
   onArm,
   onStart,
@@ -87,8 +88,10 @@ export function HostView({
   const [langPicker, setLangPicker] = useState<'spoken' | 'shown' | null>(null);
   const [qrExpanded, setQrExpanded] = useState(false);
 
-  const activeHostEvent = 'event' in host ? host.event : null;
-  const selectedPath = activeHostEvent?.city === calendar?.address ? activeHostEvent?.event : null;
+  const selected = 'event' in host ? host.event : null;
+  const eventFor = useCalendarEvents(calendar);
+  const current = eventFor(selected);
+  const activeHostEvent = selected && current ? toHostEvent(selected.city, current) : selected;
 
   const captionsOn =
     host.is === 'Arming'
@@ -200,9 +203,9 @@ export function HostView({
             </span>
             <CityEventPicker
               calendar={calendar}
-              selectedPath={selectedPath ?? null}
+              selectedPath={current?.path ?? null}
               fallbackTitle={!calendar ? activeHostEvent?.title : null}
-              fallbackCity={activeHostEvent?.city ?? null}
+              fallbackCity={cityLoad?.address ?? activeHostEvent?.city ?? null}
               defaultCity={setup.city ?? null}
               cityLoad={cityLoad}
               nowMs={nowMs}
@@ -454,20 +457,11 @@ export function HostView({
 export function HostPage() {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
-  const cityLoad = useSource(cityLoadSource);
   useSource(langSource);
-  const calendarQuery = useQuery({ view: 'Calendar' });
+  const selected = state && 'event' in state.host ? state.host.event : null;
+  const { city, calendar, cityLoad, refresh } = useCityCalendar(selected?.city ?? state?.setup.city);
+  useHostCalendarOnFocus(city);
   const armedOnEntryRef = useRef(false);
-  const loadedCityRef = useRef<string | null>(null);
-
-  const calendar = calendarQuery.data;
-
-  useEffect(() => {
-    const remembered = state?.setup.city?.trim();
-    if (!remembered || calendar || loadedCityRef.current === remembered) return;
-    loadedCityRef.current = remembered;
-    void send({ do: 'City', address: remembered });
-  }, [state?.setup.city, calendar]);
 
   useEffect(() => {
     if (!state) return;
@@ -496,11 +490,10 @@ export function HostPage() {
       recording={session !== null}
       cityLoad={cityLoad}
       onLoadCity={(address) => {
-        loadedCityRef.current = address;
         if (state.setup.city !== address) {
           void send({ do: 'Setup', setup: { ...state.setup, city: address } });
         }
-        void send({ do: 'City', address });
+        refresh(address);
       }}
       onArm={(event, captions) => {
         if (!state.me) {

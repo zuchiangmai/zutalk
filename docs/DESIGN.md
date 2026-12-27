@@ -194,7 +194,11 @@ ZuTalk 通过 Zu 记录向城的档案馆提交转写稿、已有译文和说话
 
 **做法。** 城就是一台 Zu 主机，按规范交：
 
-- **选城、选活动**都在录音的阅读页。人填城的地址（域名；本机试城可以是 `http://127.0.0.1:<端口>`），`city::calendar` 取域名确认的 DID（map.md 的 HTTPS 方法），再查 `type=ev/event&to=<城>` 得到活动；没有正文或没有 `title` 的活动选不了，不列。在「交到活动」核对目标城和活动。未绑定的录音需要用户选定活动。同一次归档中，改选活动会保留用户对音频的选择。用户核对公开内容后按住提交，倒计时结束前可以撤销。
+- **活动更名与改期。** `city::calendar` 先从域名确认城的 DID，再按类型分页读取城接收的记录。`ev/event` 的原始路径始终标识同一场活动。`out/city/events.rs` 按 `<创建者 DID>~<活动键>` 匹配 `ev/edit`，采用晚于原记录、且签署时有权管理活动的最新修改。主办人随 `ev/hosts` 变化，导入活动的主办人通过有效的 `sola/account` 关联。协调员的任期由 `zu::city` 根据治理链推算。按公开日历的可见范围，排除没有正文或标题、已取消、已移除的活动和系列分组。保留仍可见且曾经生效的公开旧名，供搜索同一条活动。
+- **日历刷新。** 进入主持页、打开归档核对或手动刷新时，重新读取目标城的日历。从其他应用切回主持窗口或已绑定活动的直播窗口时也刷新。若有多个请求，仅采用最新请求的结果。城和活动路径相同才更新选中项、主持页、二维码旁的标题及直播状态，保留原房间与链接。已归档和对外记录在匹配到当前城的活动时显示新名称，无法匹配时保留原归档标题。浏览其他城的历史记录不会自动访问该城。刷新不修改个人录音标题，也不改写或重交已签名的归档。
+- **日程。** 主持和归档共用 `CityEventPicker`。打开时优先定位到已选活动。没有选择时，主持看此刻，归档看开录时刻，导入文件从最近结束的场次找起。定位只移动视口，用户自己选定场次。日历刷新时保留搜索和浏览位置。
+- **显示与查找。** `bus/agenda.ts` 按活动时区计算当地日期，无可用时区时用设备时区。`CityAgenda` 连续显示过去和将来的场次，按日分组，时间不详的放在最后。按需渲染可见行，同时开场的活动分别列出起止时间、名称和场地。一个搜索框查完整日程，支持名称、曾用名、日期、时间和场地。只有通过旧名匹配时才附上曾用名。
+- **选城、选活动**都在录音的阅读页。人填城的地址（域名，本机试城可以是 `http://127.0.0.1:<端口>`），在「交到活动」核对目标城和活动。未绑定的录音需要用户选定活动。同一次归档中，改选活动会保留用户对音频的选择。等日历加载完成后，用户核对公开内容并按住提交，倒计时结束前可以撤销。长按或倒计时期间若活动信息变化，回到核对步骤。
 - **交什么**：照城的软件 pol 读录音的格式（pol `kinds/tape.ts`；`DECISIONS.md` #6），本人签名，`to` 写城的 DID，键用一个随机的 `f`（path.md 要键随机，记录头是公开的），两条记录：
   - `tape/take`（键 `f`）：`event` 是活动的引用 `<主办人 DID>~<活动键>`；`title` 是活动的标题（没有就用录音的标题），按 UTF-16 长度截到 80；`start`、`end` 是墙钟毫秒；交音频时 `mime` 是第一段的类型（会议与第一代带子 `audio/wav`，播客 `audio/ogg`，母带 `audio/flac`）、`parts` 每段 `{n, file, size, t0, dur, mime, lv, blob}`（不交音频时两者都不写，之前交过的音频就不再被点名）；`speakers` 是 `{sp, name}`；`text` 点名文字稿文件，`translations` 每种译文点名一个文件（`{lang, file, size, blob}`）。
   - `arc/item`（键 `tape-f`）：`kind: "note"`、`title: "录音 · <同一标题>"`、`text: "时长 mm:ss"`、同一 `event`、`tags: ["录制"]`。pol 的档案馆靠这条笔记把录音放到活动页上。
@@ -314,7 +318,7 @@ P5 零新增外部依赖，把「离开设备」彻底收拢为无盘只留槽�
   - 开始投屏前须选定屏幕。字幕带允许穿透，舞台全屏保持不透明。个人窗避开投屏屏幕，单屏时暂时收起。目标屏断开即停止投屏，重新连接后需手动开启。字幕开启时，菜单栏显示可用操作。若快捷键注册成功，`⌃⌥⌘C` 找回字幕，单屏投屏时用于停止投屏。
   - 其他桌面平台沿用 `app/src/windows.rs` 的 `CaptionWindowTracker::diff` 和 `CaptionsWindow`。两条路径都经 `Command::CaptionGeometry` 回写窗口位置和尺寸。`RunEvent::ExitRequested` 异步等待 `gone`，上限由 `HOST_EXIT_WAIT_MS` 限制。
 - **界面主持流、按住交城、字幕窗场合与手机观众页（`ui/src/`）**：
-  - `HostPage`（开场前色带/白纸切换、记忆城日历、最近活动、纯 JSX SVG 二维码与放大弹窗、离页自动 `HostCancel`）、`LivePage` 色带与一键 `StopOutbound`、`FileArchiveCard`（`filePhaseStep` 1.4 s 按住 + 8 s 可撤销倒数环后再发 `Command::File`）、`OutboundPage`（现场对外状态 + `Query::Outbound` 列表）；
+  - `HostPage`（开场前色带/白纸切换、记忆城日历、连续日程、纯 JSX SVG 二维码与放大弹窗、离页自动 `HostCancel`）、`LivePage` 色带与一键 `StopOutbound`、`FileArchiveCard`（`filePhaseStep` 1.4 s 按住 + 8 s 可撤销倒数环后再发 `Command::File`）、`OutboundPage`（现场对外状态 + `Query::Outbound` 列表）；
   - `CaptionScenesPanel` 提供桌面预览和样式设置。macOS 的 `CaptionOutputs` 管理个人与观众的显示语言、目标屏幕和投屏开关。手机 `ViewerPage` 保留单语聚焦渐隐与收到 `gone` 即刻清屏的行为。界面支持 8 种语言。
 
 测试包括 `server/tests/rooms.rs`、`core/tests/host.rs`（含双保险崩溃恢复 `host_crash_recovery_double_insurance_leaves_nothing_outside` 与全链路落盘隐私字节审计 `host_city_and_caption_secrets_never_reach_logs_diagnose_lock_or_settings`）、`core/tests/city.rs`、`app/tests/windows.rs`、`app/tests/native_panels.rs`、`ui/tests/host_outbound.test.tsx`、`ui/tests/captions_viewer.test.tsx`、`ui/tests/room.test.ts`。

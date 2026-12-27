@@ -1,44 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Calendar } from '$proto/Calendar';
 import type { CityEvent } from '$proto/CityEvent';
-import { pickNearestEvent, t, when, word, type CityLoadState } from '../bus';
+import { t, ui, word, type CityLoadState } from '../bus';
+import { agenda } from '../bus/agenda';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
-
-/** Events within the last 6 hours or in the future appear first as upcoming/recent. */
-export const RECENT_EVENT_WINDOW_MS = 6 * 3_600_000;
+import { CityAgenda } from './CityAgenda';
 
 const IDLE_CITY_LOAD: CityLoadState = { status: 'idle', address: null, error: null };
-
-export type PartitionedEvents = {
-  upcoming: CityEvent[];
-  past: CityEvent[];
-};
-
-/** Splits calendar events into upcoming/recent (ascending) and earlier past events (most-recent first). */
-export function partitionCityEvents(
-  events: readonly CityEvent[],
-  nowMs: number,
-): PartitionedEvents {
-  const cutoff = nowMs - RECENT_EVENT_WINDOW_MS;
-  const upcoming: CityEvent[] = [];
-  const past: CityEvent[] = [];
-  for (const ev of events) {
-    if (ev.start === null || ev.start >= cutoff) {
-      upcoming.push(ev);
-    } else {
-      past.push(ev);
-    }
-  }
-  upcoming.sort((a, b) => {
-    if (a.start === null && b.start === null) return a.title.localeCompare(b.title);
-    if (a.start === null) return 1;
-    if (b.start === null) return -1;
-    return a.start - b.start;
-  });
-  past.sort((a, b) => (b.start ?? 0) - (a.start ?? 0));
-  return { upcoming, past };
-}
 
 export type CityEventPickerProps = {
   calendar: Calendar | null;
@@ -48,6 +17,7 @@ export type CityEventPickerProps = {
   defaultCity?: string | null;
   cityLoad?: CityLoadState;
   nowMs?: number;
+  recordedAt?: number | null;
   allowClear?: boolean;
   wide?: boolean;
   onSelect: (event: CityEvent | null) => void;
@@ -62,7 +32,8 @@ export function CityEventPicker({
   fallbackCity = null,
   defaultCity = null,
   cityLoad = IDLE_CITY_LOAD,
-  nowMs = Date.now(),
+  nowMs,
+  recordedAt,
   allowClear = false,
   wide = false,
   onSelect,
@@ -73,69 +44,19 @@ export function CityEventPicker({
   );
   const [editingCity, setEditingCity] = useState(false);
   const [open, setOpen] = useState(false);
-  const [filter, setFilter] = useState('');
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const searchRef = useRef<HTMLInputElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
-  // Sync displayed city input when remembered or loaded city updates while not editing.
   useEffect(() => {
     if (editingCity) return;
     const next = (calendar?.address ?? fallbackCity ?? defaultCity ?? '').trim();
     if (next) setCityInput(next);
   }, [calendar?.address, fallbackCity, defaultCity, editingCity]);
 
-  // Close popover on outside pointerdown or Escape.
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
-
-  // Focus search input when opening the dropdown popover.
-  useEffect(() => {
-    if (open) {
-      setFilter('');
-      searchRef.current?.focus();
-    }
-  }, [open]);
-
-  const events = calendar?.events ?? [];
-  const nearestEvent = useMemo(() => pickNearestEvent(events, nowMs), [events, nowMs]);
-  const selectedEvent = useMemo(
-    () => (selectedPath ? events.find((e) => e.path === selectedPath) ?? null : null),
-    [events, selectedPath],
-  );
-
-  const query = filter.trim().toLowerCase();
-  const filteredEvents = useMemo(() => {
-    if (!query) return events;
-    return events.filter((ev) => {
-      if (ev.title.toLowerCase().includes(query)) return true;
-      if (ev.start !== null && when(ev.start).toLowerCase().includes(query)) return true;
-      return false;
-    });
-  }, [events, query]);
-
-  const partitioned = useMemo(
-    () => partitionCityEvents(filteredEvents, nowMs),
-    [filteredEvents, nowMs],
-  );
-
+  const lang = ui.lang;
+  const selected = useMemo(() => {
+    const event = selectedPath ? calendar?.events.find(e => e.path === selectedPath) : undefined;
+    return event ? agenda([event], lang)[0] : null;
+  }, [calendar, selectedPath, lang]);
   const loading = cityLoad.status === 'loading';
   const loadError = cityLoad.status === 'error' ? cityLoad.error : null;
 
@@ -157,45 +78,22 @@ export function CityEventPicker({
   const handleChoose = (ev: CityEvent | null) => {
     onSelect(ev);
     setOpen(false);
-  };
-
-  const renderOption = (ev: CityEvent) => {
-    const active = selectedPath === ev.path;
-    const isNearest = nearestEvent?.path === ev.path;
-    return (
-      <button
-        key={ev.path}
-        type="button"
-        role="option"
-        aria-selected={active}
-        className={`event-opt${active ? ' on' : ''}`}
-        onClick={() => handleChoose(ev)}
-      >
-        <span className="event-opt-main">
-          <span className="event-opt-title">{ev.title}</span>
-          <span className="event-opt-meta">
-            {ev.start !== null ? <span className="num">{when(ev.start)}</span> : null}
-            {isNearest && <Tag tone="ok">{t('city.event_nearest')}</Tag>}
-          </span>
-        </span>
-        {active && <Icon name="check" size="s" className="event-opt-check" />}
-      </button>
-    );
+    triggerRef.current?.focus({ preventScroll: true });
   };
 
   const triggerTitle =
-    selectedEvent?.title ?? fallbackTitle ?? (allowClear ? t('host.event_none') : t('city.event_select'));
-  const triggerSub = selectedEvent
-    ? [calendar?.address, selectedEvent.start !== null ? when(selectedEvent.start) : null]
-        .filter(Boolean)
-        .join(' · ')
-    : [calendar?.address ?? fallbackCity].filter(Boolean).join('');
+    selected?.event.title ?? fallbackTitle ?? (allowClear ? t('host.event_none') : t('city.event_select'));
+  const triggerSub = [
+    calendar?.address ?? fallbackCity,
+    selected?.date,
+    selected && [selected.start, selected.end].filter(Boolean).join('–'),
+    selected?.event.place,
+  ].filter(Boolean).join(' · ');
 
   const showCityForm = editingCity || calendar === null;
-  const showBothGroups = partitioned.upcoming.length > 0 && partitioned.past.length > 0;
 
   return (
-    <div className="city-picker" ref={wrapRef}>
+    <div className="city-picker">
       {showCityForm ? (
         <form className="host-city-bar" onSubmit={handleCitySubmit}>
           <input
@@ -216,7 +114,7 @@ export function CityEventPicker({
             </Pill>
           )}
         </form>
-      ) : events.length === 0 ? (
+      ) : calendar.events.length === 0 ? (
         <div className="host-city-bar">
           <Tag>{calendar.address}</Tag>
           <span className="k">{t('city.empty')}</span>
@@ -234,7 +132,8 @@ export function CityEventPicker({
             type="button"
             className={`pill${wide ? ' wide' : ''} city-event-trigger`}
             aria-label={t('city.event')}
-            aria-haspopup="listbox"
+            ref={triggerRef}
+            aria-haspopup="dialog"
             aria-expanded={open}
             onClick={() => setOpen((prev) => !prev)}
           >
@@ -264,75 +163,18 @@ export function CityEventPicker({
             {t('city.switch')}
           </Pill>
 
-          {open && (
-            <div className="pop event-pop" role="dialog" aria-label={t('city.event')}>
-              <div className="event-pop-head">
-                <span className="event-pop-city">{calendar.address}</span>
-                <Tag>{t('city.events_count', events.length)}</Tag>
-                <span className="spacer" />
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label={t('city.refresh')}
-                  title={t('city.refresh')}
-                  disabled={loading}
-                  onClick={handleRefresh}
-                >
-                  <Icon name="refresh" size="s" />
-                </button>
-              </div>
-
-              <div className="event-pop-search">
-                <Icon name="search" size="s" />
-                <input
-                  ref={searchRef}
-                  className="field"
-                  type="search"
-                  aria-label={t('city.event_search')}
-                  placeholder={t('city.event_search')}
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                />
-              </div>
-
-              <div className="event-pop-list" role="listbox" aria-label={t('city.event')}>
-                {allowClear && !query && (
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={selectedPath === null}
-                    className={`event-opt event-opt-none${selectedPath === null ? ' on' : ''}`}
-                    onClick={() => handleChoose(null)}
-                  >
-                    <span className="event-opt-title">{t('host.event_none')}</span>
-                    {selectedPath === null && <Icon name="check" size="s" className="event-opt-check" />}
-                  </button>
-                )}
-
-                {filteredEvents.length === 0 ? (
-                  <div className="event-pop-empty k">{t('city.event_nomatch')}</div>
-                ) : (
-                  <>
-                    {partitioned.upcoming.length > 0 && (
-                      <>
-                        {showBothGroups && (
-                          <div className="event-pop-group">{t('city.event_upcoming')}</div>
-                        )}
-                        {partitioned.upcoming.map(renderOption)}
-                      </>
-                    )}
-                    {partitioned.past.length > 0 && (
-                      <>
-                        {showBothGroups && (
-                          <div className="event-pop-group">{t('city.event_past')}</div>
-                        )}
-                        {partitioned.past.map(renderOption)}
-                      </>
-                    )}
-                  </>
-                )}
-              </div>
-            </div>
+          {open && triggerRef.current && (
+            <CityAgenda
+              key={calendar.did}
+              trigger={triggerRef.current}
+              events={calendar.events}
+              selectedPath={selectedPath}
+              nowMs={nowMs}
+              recordedAt={recordedAt}
+              allowClear={allowClear}
+              onChoose={handleChoose}
+              onClose={() => setOpen(false)}
+            />
           )}
         </div>
       )}

@@ -6,7 +6,6 @@ import type { Writing } from '$proto/Writing';
 import {
   FILE_GRACE_MS,
   HOLD_TO_FILE_MS,
-  cityLoadSource,
   clock,
   estimateAudioMb,
   filePhaseStep,
@@ -17,7 +16,8 @@ import {
   send,
   stateSource,
   t,
-  useQuery,
+  useCalendarEvents,
+  useCityCalendar,
   useSource,
   word,
   type CityLoadState,
@@ -78,7 +78,7 @@ export function FileArchiveView({
   signedIn,
   defaultCity = null,
   cityLoad,
-  nowMs = Date.now(),
+  nowMs,
   onLoadCity,
   onConfirmFile,
   onRequireSignIn,
@@ -107,24 +107,19 @@ export function FileArchiveView({
   const confirmRef = useRef(onConfirmFile);
   confirmRef.current = onConfirmFile;
 
-  const resolvedEvent = calendar && target && calendar.address === target.city &&
-    (!target.did || target.did === calendar.did)
-    ? calendar.events.find(e => e.path === target.event)
-    : null;
+  const eventFor = useCalendarEvents(calendar);
+  const resolvedEvent = eventFor(target);
   const busy = importing || refining;
   const canHold = !!resolvedEvent && !busy && (!cityLoad || cityLoad.status === 'idle');
   const effectiveAudio = row.audio && !textOnly;
   const consent = canHold && signedIn && resolvedEvent && calendar
     ? JSON.stringify([row.id, recording.take, calendar.did, calendar.address,
-        resolvedEvent.path, resolvedEvent.title, resolvedEvent.start, effectiveAudio])
+        resolvedEvent.path, resolvedEvent.title, resolvedEvent.start, resolvedEvent.end,
+        resolvedEvent.place, resolvedEvent.tz, effectiveAudio])
     : null;
   const approved = useRef<string | null>(null);
   const current = useRef(consent);
   current.current = consent;
-
-  useEffect(() => {
-    if (phase === 'review') onReview?.();
-  }, [phase, onReview]);
 
   useEffect(() => {
     if (phase !== 'holding' && phase !== 'grace') return;
@@ -196,6 +191,7 @@ export function FileArchiveView({
   const reopen = () => {
     if (phase !== 'failed') setTextOnly(false);
     setTarget(recording.filed ?? hostEvent);
+    onReview?.();
     setPhase(p => filePhaseStep(p, { is: 'Reopen' }));
   };
 
@@ -355,7 +351,7 @@ export function FileArchiveView({
   if (phase === 'filed') {
     const filedInfo = recording.filed;
     const label = filedInfo
-      ? [filedInfo.city, filedInfo.title].filter(Boolean).join(' · ')
+      ? [filedInfo.city, eventFor(filedInfo)?.title ?? filedInfo.title].filter(Boolean).join(' · ')
       : eventDisplay;
     const filedSummary = filedInfo
       ? filedInfo.audio
@@ -412,15 +408,16 @@ export function FileArchiveView({
         <CityEventPicker
           calendar={calendar}
           selectedPath={resolvedEvent?.path ?? null}
-          fallbackCity={hostEvent?.city ?? recording.filed?.city ?? null}
+          fallbackCity={cityLoad?.address ?? target?.city ?? null}
           defaultCity={defaultCity}
           cityLoad={cityLoad}
           nowMs={nowMs}
+          recordedAt={recording.source === 'file' ? null : row.started}
           onSelect={(ev) => {
             setTarget(ev && calendar ? { city: calendar.address, did: calendar.did, event: ev.path } : null);
           }}
           onLoadCity={(address) => {
-            setTarget(null);
+            if (target?.city !== address) setTarget(null);
             onLoadCity(address);
           }}
         />
@@ -508,23 +505,13 @@ export function FileArchiveCard({
 }: FileArchiveCardProps) {
   const state = useSource(stateSource);
   const progress = useSource(progressSource);
-  const cityLoad = useSource(cityLoadSource);
   useSource(langSource);
-  const calendarQuery = useQuery({ view: 'Calendar' });
-  const loadedCityRef = useRef<string | null>(null);
-  const [opened, setOpened] = useState(false);
-  const targetCity = (
-    hostEvent?.city ??
-    recording.filed?.city ??
-    state?.setup.city ??
-    ''
-  ).trim();
-
-  useEffect(() => {
-    if (!opened || calendarQuery.data || !targetCity || loadedCityRef.current === targetCity) return;
-    loadedCityRef.current = targetCity;
-    void send({ do: 'City', address: targetCity });
-  }, [opened, calendarQuery.data, targetCity]);
+  const city = state?.setup.city?.trim();
+  const targetCity = recording.filed?.city ?? hostEvent?.city ?? city;
+  const autoRefresh = recording.filed
+    ? recording.filed.state === 'city.filed' && (targetCity === city || targetCity === hostEvent?.city)
+    : defaultOpen;
+  const { calendar, cityLoad, refresh } = useCityCalendar(autoRefresh ? targetCity : null);
 
   const activeFile = findWriting(progress.files, progress.file, recording.row.id);
   const importing = findWriting(progress.imports, null, recording.row.id) !== null;
@@ -535,9 +522,9 @@ export function FileArchiveCard({
   return (
     <FileArchiveView
       key={state?.me ?? ''}
-      onReview={() => setOpened(true)}
+      onReview={() => { if (targetCity) refresh(targetCity); }}
       recording={recording}
-      calendar={calendarQuery.data}
+      calendar={calendar}
       progressFile={activeFile}
       progressFiles={progress.files}
       hostEvent={hostEvent}
@@ -548,11 +535,10 @@ export function FileArchiveCard({
       defaultCity={state?.setup.city ?? null}
       cityLoad={cityLoad}
       onLoadCity={(address) => {
-        loadedCityRef.current = address;
         if (state && state.setup.city !== address) {
           void send({ do: 'Setup', setup: { ...state.setup, city: address } });
         }
-        void send({ do: 'City', address });
+        refresh(address);
       }}
       onConfirmFile={(event, audio) => send({ do: 'File', id: recording.row.id, event, audio })}
       onRequireSignIn={() => openIdentitySheet('ask')}

@@ -653,6 +653,7 @@ async fn quota_async_refusal_still_titles_draft_locally() {
                     && matches!(r.refine, RefineStatus::Failed { ref code, .. } if code == "keys.async_refused")
                     && r.row.title_by == TitleBy::Ai
                     && !r.row.tags.is_empty()
+                    && app.seen.of("titles.done").iter().any(|l| l.text("rec") == Some(rec_id))
             })
         })
         .await

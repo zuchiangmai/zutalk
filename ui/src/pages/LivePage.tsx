@@ -23,6 +23,7 @@ import {
   sessionSource,
   stateSource,
   t,
+  useHostCalendarOnFocus,
   useQueries,
   useQuery,
   useSource,
@@ -803,6 +804,7 @@ export function LiveView({
 /** Bus-connected LivePage container. */
 export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefreshed?: boolean }) {
   const state = useSource(stateSource);
+  useHostCalendarOnFocus(state?.host.is === 'Live' ? state.host.event?.city : null);
   const session = useSource(sessionSource);
   const frame = useSource(frameSource);
   const reading = useSource(meterSource);

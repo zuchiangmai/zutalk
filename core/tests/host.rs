@@ -277,7 +277,10 @@ async fn host_arm_live_stop_outbound_keeps_local_recording_and_ends_room() {
     app.send(Command::Setup { setup });
 
     // 1. HostArm opens an ephemeral room, writes room-id-only host.lock, and exposes link.
-    app.send(Command::HostArm { event: Some(sample_event("Town hall")), captions: true });
+    let city = MockServer::start().await;
+    Mock::given(any()).respond_with(AuditCity::with_event("e1", "Panel")).mount(&city).await;
+    let event = calendar_event(&city, "Town hall");
+    app.send(Command::HostArm { event: Some(event), captions: true });
     let state = app
         .until(|s| matches!(s.host, HostState::Armed { captions: true, link: Some(_), .. }))
         .await;
@@ -303,6 +306,21 @@ async fn host_arm_live_stop_outbound_keeps_local_recording_and_ends_room() {
         .await
         .expect("live hosted session");
     assert_eq!(session.event_title.as_deref(), Some("Town hall"));
+
+    app.send(Command::City { address: city.uri() });
+    app.wait_calendar(|c| c.is_some_and(|c| c.events.len() == 1)).await;
+    let refreshed = app
+        .session(|s| s.is_some_and(|s| s.event_title.as_deref() == Some("Panel")))
+        .await
+        .unwrap();
+    assert_eq!(refreshed.id, session.id);
+    assert!(refreshed.outbound);
+    assert_eq!(refreshed.viewers, 1);
+    let updated = app.until(|s| s.host.event().is_some_and(|e| e.title == "Panel")).await;
+    assert_eq!(updated.host.event().unwrap().start, Some(1_800_000_000_000));
+    assert!(
+        matches!(updated.host, HostState::Live { link: Some(link), viewers: 1, .. } if link == live_link)
+    );
 
     // Emit one caption word from fake Soniox and verify viewer decrypts it.
     let (stream, _) = soniox.accept().await.expect("a connection");
@@ -637,6 +655,97 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 const CITY_DID: &str = "did:zu:cityaudit4seas";
 const ORG_DID: &str = "did:zu:orgaudit4seas";
+
+fn calendar_event(city: &MockServer, title: &str) -> HostEvent {
+    HostEvent {
+        city: city.uri(),
+        event: zu::Path::new(ORG_DID, "ev/event", "e1").unwrap().to_string(),
+        title: title.to_owned(),
+        start: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_calendar_refresh_ignores_superseded_results_and_errors() {
+    let _store = STORE.lock().await;
+    store(true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    app.until(|_| true).await;
+    let mut delayed = Vec::new();
+    for fail in [false, true] {
+        let city = MockServer::start().await;
+        let stale = AuditCity::with_event("e1", "Old");
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let wait = Mutex::new(wait);
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                if request.url.path() == "/.well-known/zu-did" {
+                    wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                    if fail {
+                        return ResponseTemplate::new(404);
+                    }
+                }
+                stale.respond(request)
+            })
+            .mount(&city)
+            .await;
+        app.send(Command::City { address: city.uri() });
+        delayed.push((city, release));
+    }
+    let city = MockServer::start().await;
+    Mock::given(any()).respond_with(AuditCity::with_event("e1", "New")).mount(&city).await;
+    app.send(Command::City { address: city.uri() });
+    app.wait_calendar(|c| c.is_some_and(|c| c.address == city.uri())).await;
+    for (_, release) in &delayed {
+        release.send(()).unwrap();
+    }
+    timeout(Duration::from_secs(10), async {
+        while app.seen.of("job.done").iter().filter(|l| l.text("kind") == Some("calendar")).count()
+            < 3
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    app.send(Command::HostArm { event: Some(sample_event("Armed")), captions: false });
+    app.until(|s| matches!(s.host, HostState::Armed { .. })).await;
+    assert_eq!(app.calendar().await.unwrap().address, city.uri());
+    assert!(!app.outlet.said.now().1.codes.iter().any(|code| code == "city.unknown"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_calendar_refresh_matches_both_city_and_event_before_recording() {
+    let _store = STORE.lock().await;
+    store(true);
+    let city = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(any()).respond_with(AuditCity::with_event("e1", "Wrong city")).mount(&other).await;
+    Mock::given(any()).respond_with(AuditCity::with_event("e2", "Wrong event")).mount(&city).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    app.until(|_| true).await;
+    let event = calendar_event(&city, "Workshop");
+    app.send(Command::HostArm { event: Some(event.clone()), captions: false });
+    app.until(|s| s.host.event() == Some(&event)).await;
+    for address in [other.uri(), city.uri()] {
+        app.send(Command::City { address: address.clone() });
+        app.wait_calendar(|c| c.is_some_and(|c| c.address == address)).await;
+        assert_eq!(app.outlet.state.now().1.host.event(), Some(&event));
+    }
+    city.reset().await;
+    Mock::given(any()).respond_with(AuditCity::with_event("e1", "Roundtable")).mount(&city).await;
+    app.send(Command::City { address: city.uri() });
+    app.wait_calendar(|c| c.is_some_and(|c| c.events.iter().any(|e| e.title == "Roundtable")))
+        .await;
+    app.send(Command::Start);
+    let session = app.session(|s| s.is_some()).await.unwrap();
+    assert_eq!(session.event_title.as_deref(), Some("Roundtable"));
+    assert_eq!(app.outlet.state.now().1.host.event().unwrap().start, Some(1_800_000_000_000));
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+}
 
 /// Minimal in-memory Zu city host accepting `/.well-known/zu-did`, `/.well-known/zu-recs` and
 /// the files its records name (`/.well-known/zu-blob/<cid>`).
@@ -1435,10 +1544,15 @@ async fn start_recording_while_arming_cancels_in_flight_room_without_leak() {
 
     // 1. Arm hosting while pausing the in-flight `make` request so Hub stays in `Arming`.
     gate.arm();
-    app.send(Command::HostArm { event: Some(sample_event("ArmRace")), captions: true });
+    let city = MockServer::start().await;
+    Mock::given(any()).respond_with(AuditCity::with_event("e1", "ArmRace")).mount(&city).await;
+    app.send(Command::HostArm { event: Some(calendar_event(&city, "Pending")), captions: true });
     timeout(Duration::from_secs(10), gate.arrived.notified()).await.expect("make reached gate");
     app.until(|s| matches!(s.host, HostState::Arming { captions: true, .. })).await;
     let room_id = read_lock(dir.path()).expect("host.lock written before make");
+    app.send(Command::City { address: city.uri() });
+    app.until(|s| s.host.event().is_some_and(|e| e.title == "ArmRace")).await;
+    assert_eq!(read_lock(dir.path()), Some(room_id.clone()));
 
     // 2. Start recording while still Arming -> local-only Live session, in-flight make cancelled.
     app.send(Command::Start);

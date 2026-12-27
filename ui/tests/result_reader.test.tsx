@@ -1028,7 +1028,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(container.querySelector('textarea.editing')).toBeTruthy();
   });
 
-  it('shows inline hold hint when FileArchiveView is released before 1.4s', () => {
+  it('shows inline hold hint when FileArchiveView is released before 1.4s', async () => {
     vi.useFakeTimers();
     render(
       <FileArchiveView
@@ -1048,7 +1048,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Event' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Event' })); });
     fireEvent.click(screen.getByRole('option', { name: /Morning sync/ }));
     const holdBtn = screen.getByRole('button', { name: 'Hold to file' });
     fireEvent.pointerDown(holdBtn);

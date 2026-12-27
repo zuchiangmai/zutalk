@@ -126,6 +126,7 @@ const themeCell = createCell<ThemePref>(initialThemePref);
 const resolvedThemeCell = createCell<ResolvedTheme>(resolveTheme(initialThemePref));
 const overlayCell = createCell<boolean>(false);
 const cityLoadCell = createCell<CityLoadState>(IDLE_CITY_LOAD);
+const calendarVersionCell = createCell(-1);
 
 export const stateSource: Source<State | null> = stateCell;
 export const frameSource: Source<Frame | null> = frameCell;
@@ -142,6 +143,7 @@ export const themeSource: Source<ThemePref> = themeCell;
 export const resolvedThemeSource: Source<ResolvedTheme> = resolvedThemeCell;
 export const overlaySource: Source<boolean> = overlayCell;
 export const cityLoadSource: Source<CityLoadState> = cityLoadCell;
+export const calendarVersionSource: Source<number> = calendarVersionCell;
 
 export function beginCityLoad(address: string): void {
   cityLoadCell.set({ status: 'loading', address: address.trim(), error: null });
@@ -345,6 +347,7 @@ export function take(event: Event): void {
     }
   } else if (event.kind === 'Invalidate') {
     if (event.is.view === 'Calendar') {
+      calendarVersionCell.update(previous => Math.max(previous, event.is.version));
       cityLoadCell.set(IDLE_CITY_LOAD);
     }
     queryCache.invalidate(event.is);
@@ -361,6 +364,7 @@ export function take(event: Event): void {
 /** Attaches a Bus, connects QueryCache, and starts the demand-driven rAF signal + vitals loop. */
 export function startBus(bus: Bus): () => void {
   activeBus = bus;
+  calendarVersionCell.set(-1);
   // Reset per-signal sequence watermarks and buffered frames so a fresh bus starts cleanly from seq 1.
   if (flushRaf && typeof globalThis.cancelAnimationFrame === 'function') {
     globalThis.cancelAnimationFrame(flushRaf);
@@ -519,6 +523,7 @@ export function resetChannel(): void {
   noticesCell.set([]);
   overlayCell.set(false);
   cityLoadCell.set(IDLE_CITY_LOAD);
+  calendarVersionCell.set(-1);
   queryCache.clear();
   resetIdentitySheet();
   resetRoute();

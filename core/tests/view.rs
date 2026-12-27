@@ -650,6 +650,10 @@ async fn view_engine_executes_all_queries_and_cancels_superseded_search() {
             path: "zu://did:zu:org/ev/event/1".into(),
             title: "Town hall".into(),
             start: Some(NOW),
+            end: None,
+            place: None,
+            tz: None,
+            aliases: None,
         }],
     }));
     let v1 = engine.invalidate(ViewKind::Library, None);
@@ -1120,6 +1124,10 @@ async fn view_engine_never_stamps_stale_source_with_newer_version() {
             path: "zu://did:zu:org/ev/event/e1".into(),
             title: "Fresh".into(),
             start: Some(NOW),
+            end: Some(NOW + 3_600_000),
+            place: Some("Lobby".into()),
+            tz: Some("UTC".into()),
+            aliases: Some(vec!["Original".into()]),
         }],
     };
     engine.set_calendar(Some(fresh.clone()));

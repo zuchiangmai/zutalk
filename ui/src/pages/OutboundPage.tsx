@@ -1,3 +1,4 @@
+import type { Calendar } from '$proto/Calendar';
 import type { HostState } from '$proto/HostState';
 import type { OutboundRow } from '$proto/OutboundRow';
 import type { Session } from '$proto/Session';
@@ -10,6 +11,8 @@ import {
   sessionSource,
   stateSource,
   t,
+  useCalendarEvents,
+  useCityCalendar,
   useQuery,
   useSource,
   word,
@@ -22,6 +25,7 @@ export type OutboundViewProps = {
   host: HostState;
   session: Session | null;
   rows: readonly OutboundRow[];
+  calendar?: Calendar | null;
   progressFile?: Writing | null;
   progressFiles?: readonly Writing[];
   queuedFiles?: number;
@@ -35,6 +39,7 @@ export function OutboundView({
   host,
   session,
   rows,
+  calendar = null,
   progressFile = null,
   progressFiles = [],
   queuedFiles = 0,
@@ -50,9 +55,9 @@ export function OutboundView({
     : host.is === 'Live' || host.is === 'Armed'
       ? host.viewers
       : 0;
-  const eventTitle =
-    session?.event_title ??
-    (host.is === 'Live' || host.is === 'Armed' ? (host.event?.title ?? null) : null);
+  const eventFor = useCalendarEvents(calendar);
+  const active = host.is === 'Live' || host.is === 'Armed' ? host.event : null;
+  const eventTitle = eventFor(active)?.title ?? session?.event_title ?? active?.title;
 
   return (
     <div className="main" style={{ flex: 1 }}>
@@ -112,7 +117,8 @@ export function OutboundView({
                 activeProg && activeProg.of > 0
                   ? Math.min(100, Math.round((activeProg.done / activeProg.of) * 100))
                   : 33;
-              const eventMeta = [row.filing.city, row.filing.title].filter(Boolean).join(' · ');
+              const title = eventFor(row.filing)?.title ?? row.filing.title;
+              const eventMeta = [row.filing.city, title].filter(Boolean).join(' · ');
               const whatSummary = row.filing.audio
                 ? t('file.summary_with_audio')
                 : t('file.summary_text_only');
@@ -180,12 +186,17 @@ export function OutboundPage({ embedded = false }: { embedded?: boolean } = {}) 
   const progress = useSource(progressSource);
   useSource(langSource);
   const outboundQuery = useQuery({ view: 'Outbound' });
+  const active = state && 'event' in state.host ? state.host.event : null;
+  const city = state?.setup.city?.trim();
+  const filedHere = outboundQuery.data?.some(row => row.filing.city === city);
+  const { calendar } = useCityCalendar(active?.city ?? (filedHere ? city : null));
 
   return (
     <OutboundView
       host={state?.host ?? { is: 'Idle' }}
       session={session}
       rows={outboundQuery.data ?? []}
+      calendar={calendar}
       progressFile={progress.file}
       progressFiles={progress.files}
       queuedFiles={progress.queued_files}

@@ -35,6 +35,8 @@ use ts_rs::TS;
 use zu::{Blob, Cid, Codec, Held, Path, Query, Record, Value};
 use zutalk_log::{info, warn};
 
+mod events;
+
 /// Record types read from and delivered to a city archive (`DECISIONS.md` #6): pol's own, so
 /// that its archive plays what is filed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,13 +130,26 @@ pub struct Calendar {
     pub events: Vec<CityEvent>,
 }
 
-/// An event of a city: the path of its record, its title, and when it starts, if it says.
+/// A city's event at its original path, with the current schedule in Unix milliseconds.
+/// Aliases are earlier visible titles from records the city still serves.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 pub struct CityEvent {
     pub path: String,
     pub title: String,
     #[ts(type = "number | null")]
     pub start: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub end: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub place: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tz: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub aliases: Option<Vec<String>>,
 }
 
 /// A physical room or stage served by a city (`space/item`), selectable in Venue Mode.
@@ -747,34 +762,11 @@ pub async fn spaces(http: &Client, address: &str) -> Result<(String, i64, Vec<Ci
     Ok((did, clock_offset.unwrap_or(0), spaces))
 }
 
-/// The calendar of the city at `address`: the DID its domain confirms (map.md § HTTPS
-/// well-known Method), and the events its host holds that are meant for it. An event without
-/// its body or a title cannot be chosen, and is left out.
+/// The calendar served by this city's host. The event path is stable across edits.
 pub async fn calendar(http: &Client, address: &str) -> Result<Calendar, End> {
     let origin = origin(address).map_err(End::Fatal)?;
-    let did = get(http, &format!("{origin}/.well-known/zu-did")).await?;
-    let did = String::from_utf8_lossy(&did).trim().to_owned();
-    let (mut query, mut events) = (Query::across(ARCHIVE_TYPES.event, Some(&did)), Vec::new());
-    for _ in 0..50 {
-        let url = query.url(&origin).map_err(|_| End::Fatal("city.unknown"))?;
-        let (held, next) =
-            query.read(&get(http, &url).await?).map_err(|_| End::Retry("city.busy"))?;
-        for record in &held.records {
-            let body = record.body.and_then(|cid| held.bodies.get(&cid));
-            let Some(Value::Map(body)) = body else { continue };
-            if matches!(body.get("cancelled"), Some(Value::Bool(true))) {
-                continue;
-            }
-            let (Some(Value::Str(title)), start) = (body.get("title"), body.get("start")) else {
-                continue;
-            };
-            let start = if let Some(Value::Int(start)) = start { Some(*start) } else { None };
-            events.push(CityEvent { path: record.path.to_string(), title: title.clone(), start });
-        }
-        let Some(next) = next else { break };
-        query.from = Some(next);
-    }
-    events.sort_by_key(|event| event.start);
+    let (did, _) = resolve_city_did(http, &origin).await?;
+    let events = events::load(http, &origin, &did).await?;
     Ok(Calendar { address: address.trim().into(), did, events })
 }
 

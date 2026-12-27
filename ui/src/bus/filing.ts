@@ -1,5 +1,3 @@
-import type { CityEvent } from '$proto/CityEvent';
-
 /** Required press duration before entering the undoable grace window (`HostFile.dc.html`). */
 export const HOLD_TO_FILE_MS = 1_400;
 
@@ -55,23 +53,6 @@ export function filePhaseStep(phase: FilePhase, event: FilePhaseEvent): FilePhas
     case 'ServerFailed':
       return phase === 'submitting' || phase === 'review' ? 'failed' : phase;
   }
-}
-
-/** Selects the city calendar event whose start time is closest to `nowMs`; falls back to the first event. */
-export function pickNearestEvent(events: readonly CityEvent[], nowMs: number): CityEvent | null {
-  if (events.length === 0) return null;
-  let best: CityEvent | null = null;
-  let bestDelta = Number.POSITIVE_INFINITY;
-  for (const ev of events) {
-    if (ev.start !== null) {
-      const delta = Math.abs(ev.start - nowMs);
-      if (delta < bestDelta) {
-        bestDelta = delta;
-        best = ev;
-      }
-    }
-  }
-  return best ?? events[0];
 }
 
 /** Estimates archived full-audio size in MB from recording duration in milliseconds. */

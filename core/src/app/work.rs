@@ -1809,10 +1809,9 @@ impl Work {
         self.desk.offer(Job::RotationSaved).map(|_| ())
     }
 
-    pub(crate) fn city(&self, address: String) {
+    pub(crate) fn city(&self, address: String) -> u64 {
         let http = self.http.clone();
         let results = self.results.clone();
-        let views = self.views.clone();
         let seq = self.alloc_seq();
         let jobs_done = self.jobs_done.clone();
         let jobs_failed = self.jobs_failed.clone();
@@ -1822,19 +1821,23 @@ impl Work {
             let res = city::calendar(&http, &address).await;
             let ms = started.elapsed().as_millis() as u64;
             match &res {
-                Ok(calendar) => {
+                Ok(_) => {
                     info!("job.done", kind = "calendar", job = seq, code = "ok", ms = ms);
                     jobs_done.add(1);
-                    views.set_calendar(Some(calendar.clone()));
-                    views.invalidate(ViewKind::Calendar, None);
                 }
                 Err(end) => {
                     warn!("job.done", kind = "calendar", job = seq, code = code(*end), ms = ms);
                     jobs_failed.add(1);
                 }
             }
-            let _ = results.send(Msg::City(res)).await; // dropped: the hub has ended
+            let _ = results.send(Msg::City { job: seq, result: res }).await; // dropped: the hub has ended
         });
+        seq
+    }
+
+    pub(crate) fn publish_calendar(&self, calendar: city::Calendar) {
+        self.views.set_calendar(Some(calendar));
+        self.views.invalidate(ViewKind::Calendar, None);
     }
 
     fn ensure_venue(&self) -> VenueHandle {

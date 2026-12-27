@@ -27,6 +27,7 @@ export const tauri: Bus = {
 };
 
 export * from './act';
+export * from './calendar';
 export * from './channel';
 export * from './filing';
 export * from './identity';

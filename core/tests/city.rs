@@ -120,6 +120,7 @@ struct City(Arc<Mutex<Hold>>);
 #[derive(Default)]
 struct Hold {
     held: Held,
+    paginate: bool,
     files: BTreeMap<Cid, Vec<u8>>,
     refuse: Option<(&'static str, &'static str)>,
     gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
@@ -167,8 +168,15 @@ impl Respond for City {
             ("GET", "/.well-known/zu-did") => ResponseTemplate::new(200).set_body_string(CITY),
             ("GET", "/.well-known/zu-recs") => {
                 let (by, to, ty, key) = (param("by"), param("to"), param("type"), param("key"));
-                let held = hold.current(&Query { by, to, ty, key, ..Query::default() });
-                ResponseTemplate::new(200).set_body_bytes(zu::query::answer(&held, None))
+                let mut held = hold.current(&Query { by, to, ty, key, ..Query::default() });
+                let mut next = None;
+                if hold.paginate {
+                    let offset = param("from").map(|n| n.parse::<usize>().unwrap()).unwrap_or(0);
+                    next = (offset + 1 < held.records.len()).then(|| (offset + 1).to_string());
+                    held.records = held.records.into_iter().skip(offset).take(1).collect();
+                    held.bodies.retain(|cid, _| held.records.iter().any(|r| r.body == Some(*cid)));
+                }
+                ResponseTemplate::new(200).set_body_bytes(zu::query::answer(&held, next.as_deref()))
             }
             ("POST", "/.well-known/zu-recs") => {
                 let Ok((given, _)) = Query::default().read(&request.body) else {
@@ -248,17 +256,42 @@ impl City {
 
     /// An event in its calendar, by its organizer: its path.
     fn event(&self, name: &str, body: serde_json::Value) -> String {
+        self.put(ORGANIZER, "ev/event", name, NOW, [], body);
+        zu::Path::new(ORGANIZER, "ev/event", name).unwrap().to_string()
+    }
+
+    fn put(
+        &self,
+        by: &str,
+        ty: &str,
+        name: &str,
+        at: i64,
+        prev: impl IntoIterator<Item = Cid>,
+        body: serde_json::Value,
+    ) -> Cid {
         let body = Value::from_json(&body.to_string()).unwrap();
-        let (cid, path) = (
-            Cid::of(Codec::Drisl, &body.encode()),
-            zu::Path::new(ORGANIZER, "ev/event", name).unwrap(),
-        );
-        let record =
-            Record::sign(&key(ORGANIZER), path.clone(), Some(cid), [], NOW, Some(CITY)).unwrap();
+        let cid = Cid::of(Codec::Drisl, &body.encode());
+        let path = zu::Path::new(by, ty, name).unwrap();
+        let record = Record::sign(&key(by), path, Some(cid), prev, at, Some(CITY)).unwrap();
+        let id = record.cid();
         let mut hold = self.0.lock().unwrap();
         hold.held.records.push(record);
         hold.held.bodies.insert(cid, body);
-        path.to_string()
+        id
+    }
+
+    fn coordinator(&self, by: &str) -> Cid {
+        let member = json!({"who":by, "kind":"resident", "ok":true});
+        let join = self.put(by, "city/role", "join", NOW - 3, [], member.clone());
+        let enter = self.put(CITY, "city/role", "admit", NOW - 2, [join], member);
+        self.put(
+            CITY,
+            "city/role",
+            "grant",
+            NOW - 1,
+            [enter],
+            json!({"who":by, "kind":"coordinator", "ok":true}),
+        )
     }
 
     /// The bodies of the records the city holds now at the paths of `key` (the take's, and its
@@ -570,7 +603,16 @@ async fn a_recording_goes_to_an_event_of_the_city_with_its_audio_and_again_witho
     let _store = STORE.lock().await;
     signed_in();
     let (city, server) = City::open().await;
-    let event = city.event("e1", json!({ "title": "Quarterly review", "start": NOW - 60_000 }));
+    let event = city.event("e1", json!({ "title": "Provisional event", "start": NOW - 90_000 }));
+    city.coordinator(ME);
+    city.put(
+        ME,
+        "ev/edit",
+        &format!("{ORGANIZER}~e1"),
+        NOW + 1,
+        [],
+        json!({ "title": "Quarterly review", "start": NOW - 60_000 }),
+    );
     city.event("e2", json!({ "start": NOW })); // no title: it cannot be chosen
     let data = tempfile::tempdir().unwrap();
     let id = recording(data.path(), 300_000 + 4_000);
@@ -810,6 +852,240 @@ fn archive_types_table_matches_packed_records() {
     let papers = city::records(&me, &filing, &recording, &[], NOW).unwrap();
     let types: Vec<&str> = papers.held.records.iter().map(|r| r.path.ty.as_str()).collect();
     assert_eq!(types, vec![city::ARCHIVE_TYPES.take, city::ARCHIVE_TYPES.note]);
+}
+
+#[tokio::test]
+async fn calendar_uses_the_event_path_and_the_office_held_at_edit_time() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    city.0.lock().unwrap().paginate = true;
+    let path = city.event("talk", json!({"title":"Draft", "start":100}));
+    city.event("second", json!({"title":"Other", "start":200}));
+    let grant = city.coordinator(ME);
+    let reference = format!("{ORGANIZER}~talk");
+    city.put(ME, "ev/edit", &reference, NOW + 1, [], json!({"title":"Final", "start":300}));
+    city.put(
+        CITY,
+        "city/role",
+        "remove",
+        NOW + 2,
+        [grant],
+        json!({"who":ME, "kind":"coordinator", "ok":false}),
+    );
+    city.put(
+        ME,
+        "ev/edit",
+        &format!("{ORGANIZER}~second"),
+        NOW + 3,
+        [],
+        json!({"title":"After leaving office", "start":400}),
+    );
+    city.put(
+        "did:zu:visitor",
+        "ev/edit",
+        &reference,
+        NOW + 4,
+        [],
+        json!({"title":"Unrelated edit", "start":500}),
+    );
+    city.put(
+        ME,
+        "ev/edit",
+        &format!("{ME}~talk"),
+        NOW + 1,
+        [],
+        json!({"title":"Same key, different creator", "start":600}),
+    );
+    let cal = city::calendar(&reqwest::Client::new(), &server.uri()).await.unwrap();
+    assert_eq!(cal.events.len(), 2);
+    assert_eq!(cal.events[0].title, "Other");
+    assert_eq!(
+        json!(cal.events[1]),
+        json!({"path":path, "title":"Final", "start":300, "aliases":["Draft"]})
+    );
+}
+
+#[tokio::test]
+async fn calendar_projects_the_revised_interval_and_only_visible_names() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    city.coordinator(ME);
+    let path = city.event(
+        "talk",
+        json!({"title":"Draft", "start":100, "end":200, "place":"North", "tz":"UTC"}),
+    );
+    let reference = format!("{ORGANIZER}~talk");
+    let prev =
+        city.put(ORGANIZER, "ev/edit", &reference, NOW + 1, [], json!({"title":"Superseded"}));
+    city.put(ORGANIZER, "ev/edit", &reference, NOW + 2, [prev], json!({"title":"Workshop"}));
+    city.put(
+        ME,
+        "ev/edit",
+        &reference,
+        NOW + 3,
+        [],
+        json!({"title":"Panel", "start":86_390_000, "end":86_500_000, "place":"South", "tz":"Etc/UTC"}),
+    );
+    city.put("did:zu:visitor", "ev/edit", &reference, NOW + 4, [], json!({"title":"Visitor"}));
+    let cal = city::calendar(&reqwest::Client::new(), &server.uri()).await.unwrap();
+    assert_eq!(
+        json!(cal.events),
+        json!([{"path":path, "title":"Panel", "start":86_390_000, "end":86_500_000,
+                "place":"South", "tz":"Etc/UTC", "aliases":["Draft","Workshop"]}])
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| !r.url.query_pairs().any(|(k, _)| k == "all")));
+}
+
+#[tokio::test]
+async fn calendar_keeps_restricted_and_withdrawn_names_out_of_search() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    city.coordinator(ME);
+    city.event("link", json!({"title":"Unlisted", "scope":"link"}));
+    city.event("polis", json!({"title":"Members", "scope":"polis"}));
+    let path = city.event("talk", json!({"title":"Private", "scope":"polis"}));
+    let reference = format!("{ORGANIZER}~talk");
+    let old = city.put(ORGANIZER, "ev/edit", &reference, NOW + 1, [], json!({"title":"Withdrawn"}));
+    let edit = zu::Path::new(ORGANIZER, "ev/edit", &reference).unwrap();
+    let remove = Record::sign(&key(ORGANIZER), edit, None, [old], NOW + 2, Some(CITY)).unwrap();
+    city.0.lock().unwrap().held.records.push(remove);
+    city.put(ME, "ev/edit", &reference, NOW + 3, [], json!({"title":"Open", "scope":"public"}));
+    let cal = city::calendar(&reqwest::Client::new(), &server.uri()).await.unwrap();
+    assert_eq!(json!(cal.events), json!([{"path":path, "title":"Open", "start":null}]));
+}
+
+#[tokio::test]
+async fn calendar_omits_unknown_details_and_repeated_or_restored_names() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    city.coordinator(ME);
+    let unscheduled = city.event("any", json!({"title":"TBD", "place":" ", "tz":""}));
+    let restored = city.event("back", json!({"title":"Draft", "start":100, "end":200}));
+    let reference = format!("{ORGANIZER}~back");
+    city.put(ORGANIZER, "ev/edit", &reference, NOW + 1, [], json!({"title":"Interim"}));
+    city.put(ME, "ev/edit", &reference, NOW + 2, [], json!({"title":"Draft", "start":300}));
+    let repeated = city
+        .event("same", json!({"title":"Same", "start":400, "end":450, "place":"Hall", "tz":"UTC"}));
+    let reference = format!("{ORGANIZER}~same");
+    city.put(ORGANIZER, "ev/edit", &reference, NOW + 1, [], json!({"title":"Same"}));
+    city.put(ME, "ev/edit", &reference, NOW + 2, [], json!({"title":"Last"}));
+    let legacy = city.event("old", json!({"title":"Legacy", "start":500, "end":0}));
+    let invalid = city.event("bad", json!({"title":"Past", "start":600, "end":"unknown"}));
+    let cal = city::calendar(&reqwest::Client::new(), &server.uri()).await.unwrap();
+    assert_eq!(
+        json!(cal.events),
+        json!([
+            {"path":unscheduled, "title":"TBD", "start":null},
+            {"path":restored, "title":"Draft", "start":300, "aliases":["Interim"]},
+            {"path":repeated, "title":"Last", "start":400, "end":450, "place":"Hall", "tz":"UTC",
+                "aliases":["Same"]},
+            {"path":legacy, "title":"Legacy", "start":500},
+            {"path":invalid, "title":"Past", "start":600}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn calendar_follows_host_changes_and_ignores_earlier_or_invalid_edits() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    let reference = format!("{ORGANIZER}~talk");
+    let path = city.event("talk", json!({"title":"Original", "start":100}));
+    city.put(ORGANIZER, "ev/hosts", &reference, NOW + 1, [], json!({"hosts":[ME]}));
+    city.put(ME, "ev/edit", &reference, NOW + 2, [], json!({"title":"Updated", "start":101}));
+    city.put(ORGANIZER, "ev/edit", &reference, NOW + 3, [], json!({"title":"No longer hosting"}));
+    city.put(
+        "did:zu:visitor",
+        "ev/hosts",
+        &reference,
+        NOW + 4,
+        [],
+        json!({"hosts":["did:zu:visitor"]}),
+    );
+    city.put("did:zu:visitor", "ev/edit", &reference, NOW + 5, [], json!({"title":"Not a host"}));
+    for (name, at, edit) in [
+        ("older", NOW - 1, json!({"title":"Before"})),
+        ("blank", NOW + 1, json!({"title":"   "})),
+        ("wrong", NOW + 2, json!({"title":"Wrong", "start":"tomorrow"})),
+        ("end", NOW + 2, json!({"title":"Wrong", "start":100, "end":99})),
+        ("bad-end", NOW + 2, json!({"title":"Wrong", "end":"later"})),
+        ("overflow", NOW + 2, json!({"title":"Wrong", "start":8_640_000_000_000_001_i64})),
+        ("bad-zone", NOW + 2, json!({"title":"Wrong", "tz":true})),
+        ("bad-place", NOW + 2, json!({"title":"Wrong", "place":1})),
+    ] {
+        city.event(name, json!({"title":"Kept", "start":200}));
+        city.put(ORGANIZER, "ev/edit", &format!("{ORGANIZER}~{name}"), at, [], edit);
+    }
+    let cal = city::calendar(&reqwest::Client::new(), &server.uri()).await.unwrap();
+    assert_eq!(cal.events.len(), 9);
+    assert_eq!(
+        json!(cal.events[0]),
+        json!({"path":path, "title":"Updated", "start":101, "aliases":["Original"]})
+    );
+    assert!(cal.events[1..].iter().all(|e| e.title == "Kept" && json!(e).get("aliases").is_none()));
+}
+
+#[tokio::test]
+async fn calendar_applies_cancellation_and_restoration_after_the_latest_edit() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    for (name, state) in [("gone", "removed"), ("cancel", "cancelled"), ("back", "live")] {
+        city.event(name, json!({"title":"Original", "start":1, "cancelled":name=="back"}));
+        city.put(
+            ORGANIZER,
+            "ev/edit",
+            &format!("{ORGANIZER}~{name}"),
+            NOW + 1,
+            [],
+            json!({"title":"Revised", "start":2, "state":state}),
+        );
+    }
+    city.event("series", json!({"title":"Series", "kind":"season"}));
+    city.event("group", json!({"title":"Group"}));
+    city.put(
+        ORGANIZER,
+        "ev/edit",
+        &format!("{ORGANIZER}~group"),
+        NOW + 1,
+        [],
+        json!({"title":"Group of events", "kind":"season"}),
+    );
+    let cal = city::calendar(&reqwest::Client::new(), &server.uri()).await.unwrap();
+    assert_eq!(cal.events.len(), 1);
+    assert!(cal.events[0].path.ends_with("/back"));
+    assert_eq!(cal.events[0].title, "Revised");
+    assert!(json!(cal.events[0]).get("aliases").is_none());
+}
+
+#[tokio::test]
+async fn calendar_allows_an_imported_host_only_while_their_account_is_linked() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (city, server) = City::open().await;
+    city.coordinator(ME);
+    let path = city.event(
+        "import",
+        json!({"title":"Original", "start":100, "src":{"id":"a"}, "srcHosts":[{"id":"h"}]}),
+    );
+    let host = "did:zu:speaker";
+    let reference = format!("{ORGANIZER}~import");
+    let link = |by, at, on| {
+        city.put(by, "sola/account", "h", at, [], json!({"from":"source","who":host,"on":on}));
+    };
+    link(ME, NOW + 1, true);
+    city.put(host, "ev/edit", &reference, NOW + 2, [], json!({"title":"Updated"}));
+    city.put(ORGANIZER, "ev/edit", &reference, NOW + 3, [], json!({"title":"Importer"}));
+    link(ORGANIZER, NOW + 4, false);
+    let http = reqwest::Client::new();
+    let cal = city::calendar(&http, &server.uri()).await.unwrap();
+    assert_eq!(
+        json!(cal.events),
+        json!([{"path":path, "title":"Updated", "start":100, "aliases":["Original"]}])
+    );
+    link(ME, NOW + 5, false);
+    link(ORGANIZER, NOW + 6, true);
+    let cal = city::calendar(&http, &server.uri()).await.unwrap();
+    assert_eq!(cal.events[0].title, "Original");
 }
 
 #[tokio::test]

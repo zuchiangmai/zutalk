@@ -144,7 +144,7 @@ pub(crate) enum Msg {
     TitleDownloadProgress(u32),
     TitleModelChanged(TitleModelStatus),
     UpdateReported(UpdateReport),
-    City(Result<Calendar, End>),
+    City { job: u64, result: Result<Calendar, End> },
     FilingReady(String, Filing),
     Filed { id: String, epoch: u64, said: Option<&'static str> },
     Claimed(Result<(), &'static str>),
@@ -192,7 +192,7 @@ impl Msg {
             Msg::TitleDownloadProgress(_) => "TitleDownloadProgress",
             Msg::TitleModelChanged(_) => "TitleModelChanged",
             Msg::UpdateReported(_) => "UpdateReported",
-            Msg::City(_) => "City",
+            Msg::City { .. } => "City",
             Msg::FilingReady(_, _) => "FilingReady",
             Msg::Filed { .. } => "Filed",
             Msg::Claimed(_) => "Claimed",
@@ -253,6 +253,7 @@ pub(crate) struct Hub {
     need_retain: bool,
     auth_gen: u64,
     host_gen: u64,
+    calendar_job: u64,
     job_gen: u64,
     update_manual: bool,
     update_told_fail: bool,
@@ -320,6 +321,7 @@ impl Hub {
             need_retain: false,
             auth_gen: 0,
             host_gen: 0,
+            calendar_job: 0,
             job_gen: 0,
             update_manual: false,
             update_told_fail: false,
@@ -435,6 +437,31 @@ impl Hub {
             }
         }
         self.state.host = next;
+    }
+
+    fn refresh_host_event(&mut self, calendar: &Calendar) {
+        let live = matches!(self.state.host, HostState::Live { .. });
+        let selected = match &mut self.state.host {
+            HostState::Arming { event, .. }
+            | HostState::Armed { event, .. }
+            | HostState::Live { event, .. } => event,
+            HostState::Idle | HostState::Stopping => return,
+        };
+        if let Some(event) = selected
+            && event.city == calendar.address
+            && let Some(fresh) = calendar.events.iter().find(|e| e.path == event.event)
+        {
+            event.title.clone_from(&fresh.title);
+            event.start = fresh.start;
+            if live {
+                self.session_reg.change(|cur| {
+                    let s = cur.as_ref()?;
+                    (s.event_title.as_ref() != Some(&fresh.title)).then(|| {
+                        Some(Session { event_title: Some(fresh.title.clone()), ..s.clone() })
+                    })
+                });
+            }
+        }
     }
 
     fn publish(&mut self) {
@@ -815,8 +842,13 @@ impl Hub {
                     }
                 }
             },
-            Msg::City(Ok(_)) => {}
-            Msg::City(Err(end)) => return Err(code(end)),
+            Msg::City { job, result } => {
+                if job == self.calendar_job {
+                    let calendar = result.map_err(code)?;
+                    self.refresh_host_event(&calendar);
+                    self.work.publish_calendar(calendar);
+                }
+            }
             Msg::FilingReady(id, filing) => {
                 if self.busy(&id) {
                     self.pending_filings.insert(id, filing);
@@ -1222,7 +1254,7 @@ impl Hub {
                 self.set_boot(BootEvent::Install, "update");
                 self.work.install();
             }
-            Command::City { address } => self.work.city(address),
+            Command::City { address } => self.calendar_job = self.work.city(address),
             Command::File { id, .. } if self.under_way(&id) => return Err("recording.under_way"),
             Command::File { id, event, audio } => {
                 self.work.begin_file(id, event, audio)?;

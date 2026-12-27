@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Calendar } from '$proto/Calendar';
 import type { Command } from '$proto/Command';
@@ -16,17 +16,16 @@ import {
   FILE_GRACE_MS,
   filePhaseStep,
   HOLD_TO_FILE_MS,
-  pickNearestEvent,
   type FilePhase,
   type FilePhaseEvent,
 } from '../src/bus/filing';
 import { go, leavingHostArm, type Route } from '../src/bus/route';
 import { ui } from '../src/bus/words';
-import { partitionCityEvents, RECENT_EVENT_WINDOW_MS } from '../src/pages/CityEventPicker';
-import { FileArchiveView } from '../src/pages/FileArchiveCard';
-import { HostView } from '../src/pages/HostPage';
-import { LiveView } from '../src/pages/LivePage';
-import { OutboundView } from '../src/pages/OutboundPage';
+import { CityEventPicker } from '../src/pages/CityEventPicker';
+import { FileArchiveCard, FileArchiveView } from '../src/pages/FileArchiveCard';
+import { HostPage, HostView } from '../src/pages/HostPage';
+import { LivePage, LiveView } from '../src/pages/LivePage';
+import { OutboundPage, OutboundView } from '../src/pages/OutboundPage';
 import { installDomMocks } from './dom';
 
 let restoreDom: () => void = () => {};
@@ -61,6 +60,55 @@ const SAMPLE_CALENDAR: Calendar = {
   ],
 };
 
+const RENAMED: Calendar = {
+  ...SAMPLE_CALENDAR,
+  events: [{ ...SAMPLE_CALENDAR.events[1], title: 'Open mic with guests', start: 1_760_000_300_000 }],
+};
+
+const FILING: OutboundRow['filing'] = {
+  city: SAMPLE_EVENT.city,
+  did: SAMPLE_CALENDAR.did,
+  event: SAMPLE_EVENT.event,
+  title: SAMPLE_EVENT.title,
+  audio: true,
+  key: 'archive-1',
+  state: 'city.filed',
+};
+
+function startCalendarBus(rows: OutboundRow[] = [], host: State['host'] = { is: 'Idle' }) {
+  const commands: Command[] = [];
+  let calendar = SAMPLE_CALENDAR;
+  let version = 1;
+  let delay: Promise<void> | undefined;
+  let emit: (event: import('$proto/Event').Event) => void = () => {};
+  const stop = startBus({
+    send: async command => { commands.push(command); },
+    query: async query => {
+      if (query.view === 'Outbound') return { version, value: { view: 'Outbound', data: rows } };
+      await delay;
+      return { version, value: { view: 'Calendar', data: calendar } };
+    },
+    listen(on) {
+      emit = on;
+      on({ kind: 'State', is: {
+        ...EMPTY,
+        me: 'did:zu:host',
+        setup: { ...EMPTY.setup, city: SAMPLE_EVENT.city, language: 'en' },
+        host,
+      } });
+      return () => {};
+    },
+  });
+  return {
+    commands, stop,
+    refresh: async (next: Calendar, pending?: Promise<void>) => act(async () => {
+      delay = pending;
+      calendar = next;
+      emit({ kind: 'Invalidate', is: { view: 'Calendar', key: null, version: ++version } });
+    }),
+  };
+}
+
 function makeRecording(overrides: Partial<RecordingView> = {}): RecordingView {
   return {
     row: {
@@ -93,6 +141,315 @@ function makeRecording(overrides: Partial<RecordingView> = {}): RecordingView {
     ...overrides,
   };
 }
+
+describe('Continuous city agenda', () => {
+  const start = Date.UTC(2026, 11, 26, 10, 30);
+  const day = 86_400_000;
+  const calendar: Calendar = {
+    address: 'city.example',
+    did: 'did:zu:city',
+    events: Array.from({ length: 420 }, (_, i) => ({
+      title: 'Session ' + i,
+      start: start + i * day,
+      end: start + i * day + 3_600_000,
+      tz: 'UTC',
+      path: 'ev/' + i,
+      place: 'Room ' + i,
+    })),
+  };
+
+  it('opens around the recording, keeps older and later sessions searchable and ignores import time', async () => {
+    const recording = makeRecording({
+      row: { ...makeRecording().row, started: start + 74 * day + 240_000 },
+    });
+    const props = {
+      recording,
+      calendar,
+      nowMs: start + 334 * day + 240_000,
+      signedIn: true,
+      defaultOpen: true,
+      onLoadCity: vi.fn(),
+      onConfirmFile: vi.fn(),
+      onRequireSignIn: vi.fn(),
+    };
+    const { rerender } = render(<FileArchiveView {...props} />);
+    const trigger = screen.getByRole('button', { name: 'Event' });
+    fireEvent.click(trigger);
+    expect(await screen.findByRole('option', { name: /Session 74 / })).toBeTruthy();
+    expect(screen.getAllByRole('option').length).toBeLessThan(30);
+    expect(screen.getByText('Recording started at 10:34')).toBeTruthy();
+    const search = screen.getByRole('searchbox');
+    for (const i of [0, 419]) {
+      fireEvent.change(search, { target: { value: 'Room ' + i } });
+      expect(await screen.findByRole('option', { name: new RegExp('Session ' + i + ' ') })).toBeTruthy();
+    }
+    fireEvent.change(search, { target: { value: 'no matches' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Search' }));
+    expect(await screen.findByRole('option', { name: /Session 74 / })).toBeTruthy();
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(document.activeElement).toBe(trigger);
+    rerender(<FileArchiveView {...props} recording={{ ...recording, source: 'file' }} />);
+    fireEvent.click(trigger);
+    expect(await screen.findByRole('option', { name: /Session 333 / })).toBeTruthy();
+    expect(screen.queryByText(/Recording started at/)).toBeNull();
+    expect(props.onConfirmFile).not.toHaveBeenCalled();
+  });
+
+  it('finds a refreshed name in place, selects its current path by keyboard and reopens on that choice', async () => {
+    const event = calendar.events[0];
+    const updated = { ...event, title: 'A new session title', aliases: ['Longevity Workshop #1'] };
+    const refreshed = { ...calendar, events: [updated, ...calendar.events.slice(1)] };
+    const props = {
+      calendar,
+      selectedPath: null,
+      nowMs: start + 250 * day,
+      onSelect: vi.fn(),
+      onLoadCity: vi.fn(),
+      allowClear: true,
+    };
+    const { rerender } = render(<div className="zt" data-theme="dark"><CityEventPicker {...props} /></div>);
+    const trigger = screen.getByRole('button', { name: 'Event' });
+    fireEvent.click(trigger);
+    expect(screen.getByRole('dialog').closest('.zt')?.getAttribute('data-theme')).toBe('dark');
+    expect(await screen.findByRole('option', { name: /Session 250 / })).toBeTruthy();
+    const input = screen.getByRole('searchbox');
+    expect(input).toBe(document.activeElement);
+    fireEvent.change(input, { target: { value: '12月26日' } });
+    expect(await screen.findByRole('option', { name: /Session 0 / })).toBeTruthy();
+    fireEvent.change(input, { target: { value: 'workshop01' } });
+    expect(screen.getByText('No matching events')).toBeTruthy();
+    rerender(<div className="zt" data-theme="dark"><CityEventPicker {...props} calendar={refreshed} /></div>);
+    expect(await screen.findByRole('option', { name: /A new session title.*Formerly Longevity Workshop #1/ })).toBeTruthy();
+    expect(input).toBe(document.activeElement);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(props.onSelect).toHaveBeenCalledWith(updated);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    rerender(<div className="zt" data-theme="dark"><CityEventPicker {...props} calendar={refreshed} selectedPath={updated.path} /></div>);
+    expect(trigger.textContent).toContain('10:30–11:30');
+    expect(trigger.textContent).toContain('Room 0');
+    fireEvent.click(trigger);
+    expect(await screen.findByRole('option', { name: /A new session title/, selected: true })).toBeTruthy();
+    expect(screen.queryByText(/Formerly/)).toBeNull();
+    const reopened = screen.getByRole('searchbox');
+    fireEvent.keyDown(reopened, { key: 'ArrowDown' });
+    fireEvent.keyDown(reopened, { key: 'ArrowDown' });
+    fireEvent.keyDown(reopened, { key: 'Enter' });
+    expect(props.onSelect).toHaveBeenLastCalledWith(calendar.events[1]);
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('option', { name: 'No event selected' }));
+    expect(props.onSelect).toHaveBeenLastCalledWith(null);
+  });
+});
+
+describe('City event renames', () => {
+  const city = { do: 'City', address: SAMPLE_EVENT.city };
+
+  it('checks again when returning to the host window and shares an in-flight refresh', async () => {
+    const bus = startCalendarBus([], {
+      is: 'Armed', event: SAMPLE_EVENT, captions: false, viewers: 0, link: null,
+    });
+    try {
+      const page = render(<HostPage />);
+      await bus.refresh(SAMPLE_CALENDAR);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(bus.commands).toEqual([city, city]);
+      await bus.refresh(RENAMED);
+      page.unmount();
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(bus.commands).toEqual([city, city]);
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it.each([SAMPLE_EVENT, null])('only refreshes a bound event on returning to a live recording (%j)', async event => {
+    const commands: Command[] = [];
+    const stop = startBus({
+      send: async command => { commands.push(command); },
+      listen(on) {
+        on({ kind: 'State', is: {
+          ...EMPTY, me: 'did:zu:host', setup: { ...EMPTY.setup, city: 'other.example', language: 'en' },
+          host: { is: 'Live', event, outbound: true, viewers: 2, link: 'https://zutalk.example/r/demo' },
+        } });
+        on({ kind: 'Signal', is: { seq: 1, signal: { of: 'Session', is: {
+          id: 'live-host', started: 1, status: { is: 'Recording' },
+          outbound: true, viewers: 2, event_title: event?.title ?? null,
+        } } } });
+        return () => {};
+      },
+    });
+    try {
+      render(<LivePage />);
+      expect(await screen.findByText('2 watching')).toBeTruthy();
+      expect(commands).toEqual([]);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(commands).toEqual(event ? [city] : []);
+    } finally {
+      stop();
+    }
+  });
+
+  it('updates the host banner, picker and QR without rearming, including after a warm re-entry', async () => {
+    const host: State['host'] = {
+      is: 'Armed', event: SAMPLE_EVENT, captions: true, viewers: 2, link: 'https://zutalk.example/r/demo',
+    };
+    const bus = startCalendarBus([], host);
+    try {
+      const first = render(<HostPage />);
+      await bus.refresh(SAMPLE_CALENDAR);
+      first.unmount();
+      const second = render(<HostPage />);
+      second.unmount();
+      render(<HostPage />);
+      expect(bus.commands).toEqual([city, city]);
+      fireEvent.click(screen.getByRole('button', { name: 'Enlarge QR' }));
+      await bus.refresh(RENAMED);
+      expect(screen.queryByText(SAMPLE_EVENT.title)).toBeNull();
+      expect(within(screen.getByRole('dialog')).getByText(RENAMED.events[0].title)).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Event' }).textContent).toContain(RENAMED.events[0].title);
+      expect(bus.commands).toEqual([city, city]);
+      fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0]);
+      fireEvent.click(screen.getByRole('button', { name: 'Captions' }));
+      expect(bus.commands.at(-1)).toEqual({
+        do: 'HostArm', captions: false,
+        event: { ...SAMPLE_EVENT, title: RENAMED.events[0].title, start: RENAMED.events[0].start },
+      });
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it('only refreshes a private archive picker on opening and preserves the same event on a manual refresh', async () => {
+    const bus = startCalendarBus();
+    try {
+      render(<FileArchiveCard recording={makeRecording()} />);
+      await act(async () => {});
+      expect(bus.commands).toEqual([]);
+      fireEvent.click(screen.getByRole('button', { name: 'File to an event' }));
+      expect(bus.commands).toEqual([city]);
+      await bus.refresh(SAMPLE_CALENDAR);
+      fireEvent.click(screen.getByRole('button', { name: 'Event' }));
+      fireEvent.click(await screen.findByRole('option', { name: /Open mic/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh calendar' }));
+      expect(bus.commands).toEqual([city, city]);
+      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+      await bus.refresh(RENAMED);
+      expect(screen.getByRole('button', { name: 'Event' }).textContent).toContain(RENAMED.events[0].title);
+      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(false);
+      fireEvent.click(screen.getByRole('button', { name: 'Don’t file' }));
+      fireEvent.click(screen.getByRole('button', { name: 'File to an event' }));
+      expect(bus.commands).toEqual([city, city, city]);
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it('uses a matching calendar for a filed label and keeps the stored title for a different city identity', async () => {
+    const bus = startCalendarBus();
+    try {
+      render(<FileArchiveCard recording={makeRecording({ filed: FILING })} />);
+      await bus.refresh(RENAMED);
+      expect(screen.getByText(`${FILING.city} · ${RENAMED.events[0].title}`)).toBeTruthy();
+      await bus.refresh({ ...RENAMED, did: 'did:zu:other' });
+      expect(screen.getByText(`${FILING.city} · ${FILING.title}`)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Re-file' }));
+      expect(bus.commands).toEqual([city, city]);
+      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it('waits for the new Calendar query before enabling filing, even when the old event is cached', async () => {
+    const bus = startCalendarBus();
+    try {
+      render(<FileArchiveCard recording={makeRecording()} hostEvent={SAMPLE_EVENT} defaultOpen />);
+      await screen.findByText(SAMPLE_EVENT.title);
+      let resolve!: () => void;
+      await bus.refresh(RENAMED, new Promise<void>(done => { resolve = done; }));
+      const hold = screen.getByRole('button', { name: 'Hold to file' });
+      expect(hold.hasAttribute('disabled')).toBe(true);
+      await act(async () => resolve());
+      expect(screen.getByText(RENAMED.events[0].title)).toBeTruthy();
+      expect(hold.hasAttribute('disabled')).toBe(false);
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it('refreshes outbound filings once per page and leaves recording titles and other cities untouched', async () => {
+    const rows = [FILING, FILING, { ...FILING, city: 'other.example' }, { ...FILING, did: 'did:zu:other' }]
+      .map((filing, index) => ({ id: String(index), title: `My notes ${index}`, started: 1, filing }));
+    const bus = startCalendarBus(rows);
+    try {
+      render(<OutboundPage />);
+      await screen.findByText('My notes 0');
+      await bus.refresh(RENAMED);
+      expect(bus.commands).toEqual([city]);
+      expect(screen.getAllByText(`${FILING.city} · ${RENAMED.events[0].title}`)).toHaveLength(2);
+      expect(screen.getByText(`${FILING.city} · ${FILING.title}`)).toBeTruthy();
+      expect(screen.getByText(`other.example · ${FILING.title}`)).toBeTruthy();
+      expect(screen.getAllByText(/My notes/)).toHaveLength(4);
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it('does not fetch an unrelated historical city when browsing outbound or opening a filed recording', async () => {
+    const filing = { ...FILING, city: 'past.example' };
+    const bus = startCalendarBus([{ id: 'rec-1', title: 'My notes', started: 1, filing }]);
+    try {
+      const outbound = render(<OutboundPage />);
+      await screen.findByText('My notes');
+      outbound.unmount();
+      render(<FileArchiveCard recording={makeRecording({ filed: filing })} />);
+      expect(screen.getByText(`${filing.city} · ${filing.title}`)).toBeTruthy();
+      expect(bus.commands).toEqual([]);
+      fireEvent.click(screen.getByRole('button', { name: 'Re-file' }));
+      expect(bus.commands).toEqual([{ do: 'City', address: filing.city }]);
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it('waits for an earlier city load and never selects its same-path event', async () => {
+    const bus = startCalendarBus();
+    const other = { do: 'City' as const, address: 'other.example' };
+    try {
+      await send(other);
+      render(<FileArchiveCard recording={makeRecording()} hostEvent={SAMPLE_EVENT} defaultOpen />);
+      expect(bus.commands).toEqual([other]);
+      await bus.refresh({ ...RENAMED, address: other.address });
+      expect(screen.queryByText(RENAMED.events[0].title)).toBeNull();
+      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+      expect(bus.commands).toEqual([other, city]);
+      await bus.refresh(SAMPLE_CALENDAR);
+      expect(screen.getByText(SAMPLE_EVENT.title)).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(false);
+    } finally {
+      bus.stop();
+    }
+  });
+
+  it('keeps a manual city change visible and clears the old selection even if the path exists in both cities', async () => {
+    const bus = startCalendarBus();
+    try {
+      render(<FileArchiveCard recording={makeRecording()} hostEvent={SAMPLE_EVENT} defaultOpen />);
+      await bus.refresh(SAMPLE_CALENDAR);
+      fireEvent.click(screen.getByRole('button', { name: 'Change city' }));
+      const address = 'new.example';
+      fireEvent.change(screen.getByRole('textbox', { name: 'City' }), { target: { value: address } });
+      fireEvent.click(screen.getByRole('button', { name: 'Load calendar' }));
+      expect(screen.getByDisplayValue(address)).toBeTruthy();
+      await bus.refresh({ ...RENAMED, address });
+      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+      expect(bus.commands.filter(command => command.do === 'City')).toEqual([city, { do: 'City', address }]);
+    } finally {
+      bus.stop();
+    }
+  });
+});
 
 describe('P5-04 hosting, filing, and outbound flows', () => {
   it('filePhaseStep_transition_table', () => {
@@ -204,9 +561,6 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     }
 
     // Pure helpers
-    expect(pickNearestEvent(SAMPLE_CALENDAR.events, 1_760_000_500_000)?.path).toBe(SAMPLE_EVENT.event);
-    expect(pickNearestEvent([], 1_000)).toBeNull();
-    expect(pickNearestEvent([{ path: 'p1', title: 'No time', start: null }], 1_000)?.path).toBe('p1');
     expect(estimateAudioMb(4_360_000)).toBe(139);
     expect(estimateAudioMb(1_000)).toBe(1);
   });
@@ -402,7 +756,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(button('Hold to file').hasAttribute('disabled')).toBe(true);
     expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByText(/transcript, translations and speaker names/i)).toBeTruthy();
-    fireEvent.click(button('Event'));
+    await act(async () => { fireEvent.click(button('Event')); });
     fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
     expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByText(/audio can’t be removed/i)).toBeTruthy();
@@ -411,7 +765,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     fireEvent.click(button('Don’t file'));
     fireEvent.click(button('File to an event'));
     expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(button('Event'));
+    await act(async () => { fireEvent.click(button('Event')); });
     fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
     fireEvent.pointerDown(button('Hold to file'));
     act(() => { vi.advanceTimersByTime(HOLD_TO_FILE_MS); });
@@ -453,7 +807,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(submit).toHaveBeenCalledWith(SAMPLE_EVENT.event, false);
   });
 
-  it.each(['city', 'event', 'account', 'take', 'audio', 'refine', 'import'])('cancels the filing countdown if %s changes', change => {
+  it.each(['city', 'event', 'rename', 'end', 'place', 'tz', 'account', 'take', 'audio', 'refine', 'import'])('cancels the filing countdown if %s changes', change => {
     vi.useFakeTimers();
     const props = {
       recording: makeRecording(),
@@ -472,6 +826,10 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     const update = {
       city: { calendar: { ...SAMPLE_CALENDAR, did: 'did:zu:other' } },
       event: { calendar: { ...SAMPLE_CALENDAR, events: [SAMPLE_CALENDAR.events[0]] } },
+      rename: { calendar: RENAMED },
+      end: { calendar: { ...SAMPLE_CALENDAR, events: [{ ...SAMPLE_CALENDAR.events[1], end: 1_760_000_100_000 }] } },
+      place: { calendar: { ...SAMPLE_CALENDAR, events: [{ ...SAMPLE_CALENDAR.events[1], place: 'Hall A' }] } },
+      tz: { calendar: { ...SAMPLE_CALENDAR, events: [{ ...SAMPLE_CALENDAR.events[1], tz: 'UTC' }] } },
       account: { signedIn: false },
       take: { recording: makeRecording({ take: 2 }) },
       audio: { recording: makeRecording({ row: { ...props.recording.row, audio: false }, audio_ext: null }) },
@@ -485,7 +843,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
   });
 
-  it('FileArchiveView_requires_1400ms_hold_and_8s_undo_cancels_before_dispatch', () => {
+  it('FileArchiveView_requires_1400ms_hold_and_8s_undo_cancels_before_dispatch', async () => {
     vi.useFakeTimers();
     const onConfirmFile = vi.fn();
 
@@ -505,7 +863,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Text only' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Event' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Event' })); });
     fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
     expect(screen.getByRole('button', { name: 'Text only' }).getAttribute('aria-pressed')).toBe('true');
     expect(screen.queryByText(/audio can’t be removed/i)).toBeNull();
@@ -819,22 +1177,18 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(onStopOutbound).toHaveBeenCalledTimes(1);
   });
 
-  it('CityEventPicker_opens_searchable_dropdown_with_status_and_selection', () => {
+  it('CityEventPicker_opens_searchable_dropdown_with_status_and_selection', async () => {
     const now = 1_760_000_000_000;
     const cal: Calendar = {
       address: 'zuchiangmai.com',
       did: 'did:zu:zcm',
       events: [
-        { path: 'ev/past-old', title: 'Old retro', start: now - RECENT_EVENT_WINDOW_MS - 10_000_000 },
-        { path: 'ev/past-recent', title: 'Yesterday salon', start: now - RECENT_EVENT_WINDOW_MS - 1_000_000 },
+        { path: 'ev/past-old', title: 'Old retro', start: now - 2 * 86_400_000 },
+        { path: 'ev/past-recent', title: 'Yesterday salon', start: now - 86_400_000 },
         { path: 'ev/now', title: 'Live town hall', start: now + 60_000 },
         { path: 'ev/next', title: 'Tomorrow workshop', start: now + 86_400_000 },
       ],
     };
-
-    const grouped = partitionCityEvents(cal.events, now);
-    expect(grouped.upcoming.map((e) => e.path)).toEqual(['ev/now', 'ev/next']);
-    expect(grouped.past.map((e) => e.path)).toEqual(['ev/past-recent', 'ev/past-old']);
 
     const onArm = vi.fn();
     const onLoadCity = vi.fn();
@@ -867,15 +1221,12 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(screen.getByText('No event selected')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Event' }));
     expect(screen.getByRole('listbox', { name: 'Event' })).toBeTruthy();
-    expect(screen.getByText('4 events')).toBeTruthy();
-    expect(screen.getByText('Nearest')).toBeTruthy();
-    expect(screen.getByText('Upcoming & recent')).toBeTruthy();
-    expect(screen.getByText('Earlier events')).toBeTruthy();
+    expect(screen.getByRole('searchbox')).toBe(document.activeElement);
 
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Filter events…' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search events or dates' }), {
       target: { value: 'salon' },
     });
-    expect(screen.getByRole('option', { name: /Yesterday salon/ })).toBeTruthy();
+    expect(await screen.findByRole('option', { name: /Yesterday salon/ })).toBeTruthy();
     expect(screen.queryByRole('option', { name: /Tomorrow workshop/ })).toBeNull();
 
     fireEvent.click(screen.getByRole('option', { name: /Yesterday salon/ }));
@@ -884,7 +1235,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         city: 'zuchiangmai.com',
         event: 'ev/past-recent',
         title: 'Yesterday salon',
-        start: now - RECENT_EVENT_WINDOW_MS - 1_000_000,
+        start: now - 86_400_000,
       },
       true,
     );

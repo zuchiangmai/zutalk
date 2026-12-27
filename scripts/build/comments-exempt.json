@@ -412,10 +412,6 @@
     "max": 3
   },
   {
-    "file": "ui/src/pages/CityEventPicker.tsx",
-    "max": 3
-  },
-  {
     "file": "ui/src/pages/FileArchiveCard.tsx",
     "max": 8
   },
