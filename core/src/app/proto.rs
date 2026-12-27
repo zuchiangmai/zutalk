@@ -627,7 +627,7 @@ where
 /// while recording or importing. `DestroyAudio` deletes a recording's audio for good and keeps its
 /// text; `Term` puts a term in the glossary, or (none) takes it out. `City` reads the calendar of
 /// the city at an address. `File` submits a transcript to a selected event. It includes
-/// available audio only if the user explicitly requested it for this submission.
+/// available audio by default unless the user chooses text only.
 #[derive(Clone, PartialEq, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "do")]

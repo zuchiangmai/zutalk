@@ -1225,5 +1225,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
 
     fireEvent.click(screen.getByRole('button', { name: 'Re-file' }));
     expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Include audio' }).getAttribute('aria-pressed')).toBe('true');
+    expect(props.onConfirmFile).not.toHaveBeenCalled();
   });
 });

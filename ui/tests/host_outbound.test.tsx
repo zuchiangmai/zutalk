@@ -383,7 +383,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(onStop).not.toHaveBeenCalled();
   });
 
-  it('shows the event action, requires an explicit destination and resets audio on cancel and retry', async () => {
+  it('requires a destination and includes available audio by default on open, event selection and retry', async () => {
     vi.useFakeTimers();
     const submit = vi.fn(async () => false);
     const props = {
@@ -400,36 +400,60 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     fireEvent.click(button('File to an event'));
     expect(screen.getByText('Choose an event')).toBeTruthy();
     expect(button('Hold to file').hasAttribute('disabled')).toBe(true);
-    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByText(/transcript, translations and speaker names/i)).toBeTruthy();
-    expect(screen.queryByText(/approx\. .* MB/)).toBeNull();
     fireEvent.click(button('Event'));
     fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
-    fireEvent.click(button('Include audio'));
     expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByText(/audio can’t be removed/i)).toBeTruthy();
     expect(screen.getByText(/approx\. .* MB/)).toBeTruthy();
+    fireEvent.click(button('Text only'));
     fireEvent.click(button('Don’t file'));
     fireEvent.click(button('File to an event'));
-    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(button('Event'));
     fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
-    fireEvent.click(button('Include audio'));
     fireEvent.pointerDown(button('Hold to file'));
     act(() => { vi.advanceTimersByTime(HOLD_TO_FILE_MS); });
+    expect(screen.getByText('Transcript · Full audio')).toBeTruthy();
     await act(async () => { vi.advanceTimersByTime(FILE_GRACE_MS); });
     expect(submit).toHaveBeenCalledWith(SAMPLE_CALENDAR.events[0].path, true);
-    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     rerender(<FileArchiveView {...props} recording={makeRecording({ filed: {
       city: SAMPLE_EVENT.city, did: SAMPLE_CALENDAR.did, title: SAMPLE_EVENT.title,
-      event: SAMPLE_EVENT.event, audio: true, key: 'f2', state: 'city.interrupted',
+      event: SAMPLE_EVENT.event, audio: false, key: 'f2', state: 'city.interrupted',
     } })} />);
     expect(screen.getByText('Upload interrupted. Review and submit again.')).toBeTruthy();
     fireEvent.click(button('Try filing again'));
-    expect(button('Text only').getAttribute('aria-pressed')).toBe('true');
+    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['city', 'event', 'account', 'take', 'refine', 'import'])('cancels the filing countdown if %s changes', change => {
+  it('files text only without an audio choice or warning when there is no local recording', () => {
+    vi.useFakeTimers();
+    const submit = vi.fn();
+    render(
+      <FileArchiveView
+        recording={makeRecording({ row: { ...makeRecording().row, audio: false }, audio_ext: null })}
+        calendar={SAMPLE_CALENDAR}
+        hostEvent={SAMPLE_EVENT}
+        defaultOpen
+        signedIn
+        onLoadCity={vi.fn()}
+        onConfirmFile={submit}
+        onRequireSignIn={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Include audio' })).toBeNull();
+    expect(screen.queryByText(/audio can’t be removed/i)).toBeNull();
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Hold to file' }));
+    act(() => { vi.advanceTimersByTime(HOLD_TO_FILE_MS); });
+    expect(screen.getByText('Transcript only')).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(FILE_GRACE_MS); });
+    expect(submit).toHaveBeenCalledWith(SAMPLE_EVENT.event, false);
+  });
+
+  it.each(['city', 'event', 'account', 'take', 'audio', 'refine', 'import'])('cancels the filing countdown if %s changes', change => {
     vi.useFakeTimers();
     const props = {
       recording: makeRecording(),
@@ -450,6 +474,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       event: { calendar: { ...SAMPLE_CALENDAR, events: [SAMPLE_CALENDAR.events[0]] } },
       account: { signedIn: false },
       take: { recording: makeRecording({ take: 2 }) },
+      audio: { recording: makeRecording({ row: { ...props.recording.row, audio: false }, audio_ext: null }) },
       refine: { refining: true },
       import: { importing: true },
     }[change];
@@ -479,6 +504,12 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       />,
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Text only' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Event' }));
+    fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
+    expect(screen.getByRole('button', { name: 'Text only' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByText(/audio can’t be removed/i)).toBeNull();
+    expect(screen.queryByText(/approx\. .* MB/)).toBeNull();
     const holdBtn = screen.getByRole('button', { name: 'Hold to file' });
 
     // 1) Release early at 800 ms -> returns to review, zero File calls.
@@ -504,6 +535,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
     expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Text only' }).getAttribute('aria-pressed')).toBe('true');
     act(() => {
       vi.advanceTimersByTime(10_000);
     });
@@ -521,7 +553,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       vi.advanceTimersByTime(FILE_GRACE_MS);
     });
     expect(onConfirmFile).toHaveBeenCalledTimes(1);
-    expect(onConfirmFile).toHaveBeenCalledWith(SAMPLE_EVENT.event, false);
+    expect(onConfirmFile).toHaveBeenCalledWith(SAMPLE_CALENDAR.events[0].path, false);
   });
 
   it('FileArchiveView_resets_and_cancels_grace_when_recording_id_changes', () => {
@@ -553,6 +585,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       />,
     );
 
+    fireEvent.click(screen.getByRole('button', { name: 'Text only' }));
     // Hold 1.4 s on recording A -> enters 8 s grace window.
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Hold to file' }));
     act(() => {
@@ -634,64 +667,31 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     );
     expect(screen.queryByText('Filed')).toBeNull();
     expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Include audio' }).getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('FileArchiveView_recovers_to_review_when_confirm_is_rejected', async () => {
+  it('FileArchiveView keeps the text-only choice after rejection and on retry', async () => {
     vi.useFakeTimers();
     const onConfirmFile = vi.fn(() => Promise.resolve(false));
 
-    const { rerender } = render(
-      <FileArchiveView
-        recording={makeRecording()}
-        calendar={null}
-        progressFile={null}
-        hostEvent={SAMPLE_EVENT}
-        defaultOpen
-        signedIn
-        nowMs={1_760_000_000_000}
-        onLoadCity={vi.fn()}
-        onConfirmFile={onConfirmFile}
-        onRequireSignIn={vi.fn()}
-      />,
-    );
-
-    // Without a loaded calendar, Hold to file must stay disabled even when hostEvent is present.
+    const props = {
+      recording: makeRecording(),
+      calendar: SAMPLE_CALENDAR,
+      hostEvent: SAMPLE_EVENT,
+      defaultOpen: true,
+      signedIn: true,
+      onLoadCity: vi.fn(),
+      onConfirmFile,
+      onRequireSignIn: vi.fn(),
+    };
+    const { rerender } = render(<FileArchiveView {...props} calendar={null} />);
     expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
 
-    rerender(
-      <FileArchiveView
-        recording={makeRecording()}
-        calendar={SAMPLE_CALENDAR}
-        progressFile={null}
-        hostEvent={SAMPLE_EVENT}
-        defaultOpen
-        refining
-        signedIn
-        nowMs={1_760_000_000_000}
-        onLoadCity={vi.fn()}
-        onConfirmFile={onConfirmFile}
-        onRequireSignIn={vi.fn()}
-      />,
-    );
+    rerender(<FileArchiveView {...props} refining />);
     expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
 
-    // Once calendar is loaded and not refining, a rejected confirm recovers back to review.
-    rerender(
-      <FileArchiveView
-        recording={makeRecording()}
-        calendar={SAMPLE_CALENDAR}
-        progressFile={null}
-        hostEvent={SAMPLE_EVENT}
-        defaultOpen
-        refining={false}
-        signedIn
-        nowMs={1_760_000_000_000}
-        onLoadCity={vi.fn()}
-        onConfirmFile={onConfirmFile}
-        onRequireSignIn={vi.fn()}
-      />,
-    );
-
+    rerender(<FileArchiveView {...props} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Text only' }));
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Hold to file' }));
     act(() => {
       vi.advanceTimersByTime(HOLD_TO_FILE_MS);
@@ -704,7 +704,17 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     });
 
     expect(onConfirmFile).toHaveBeenCalledTimes(1);
+    expect(onConfirmFile).toHaveBeenCalledWith(SAMPLE_EVENT.event, false);
+    expect(screen.getByRole('button', { name: 'Text only' }).getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
+
+    rerender(<FileArchiveView {...props} recording={makeRecording({ filed: {
+      city: SAMPLE_EVENT.city, did: SAMPLE_CALENDAR.did, title: SAMPLE_EVENT.title,
+      event: SAMPLE_EVENT.event, audio: false, key: 'f1', state: 'city.unreachable',
+    } })} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Try filing again' }));
+    expect(screen.getByRole('button', { name: 'Text only' }).getAttribute('aria-pressed')).toBe('true');
+    expect(onConfirmFile).toHaveBeenCalledTimes(1);
   });
 
   it('OutboundView_renders_idle_or_live_and_all_filing_states', () => {

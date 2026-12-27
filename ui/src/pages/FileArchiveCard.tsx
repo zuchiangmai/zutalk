@@ -89,7 +89,7 @@ export function FileArchiveView({
   const [phase, setPhase] = useState<FilePhase>(() =>
     deriveInitialPhase(recording, activeFile, defaultOpen),
   );
-  const [includeAudio, setIncludeAudio] = useState(false);
+  const [textOnly, setTextOnly] = useState(false);
   const [target, setTarget] = useState<{ city: string; event: string; did?: string } | null>(
     recording.filed ?? hostEvent,
   );
@@ -113,7 +113,7 @@ export function FileArchiveView({
     : null;
   const busy = importing || refining;
   const canHold = !!resolvedEvent && !busy && (!cityLoad || cityLoad.status === 'idle');
-  const effectiveAudio = row.audio && includeAudio;
+  const effectiveAudio = row.audio && !textOnly;
   const consent = canHold && signedIn && resolvedEvent && calendar
     ? JSON.stringify([row.id, recording.take, calendar.did, calendar.address,
         resolvedEvent.path, resolvedEvent.title, resolvedEvent.start, effectiveAudio])
@@ -130,7 +130,6 @@ export function FileArchiveView({
     if (phase !== 'holding' && phase !== 'grace') return;
     if (!consent || approved.current !== consent) {
       holdStartedAtRef.current = null;
-      setIncludeAudio(false);
       setPhase('review');
     }
   }, [phase, consent]);
@@ -141,7 +140,7 @@ export function FileArchiveView({
     holdStartedAtRef.current = null;
     setShowHoldHint(false);
     setPhase(deriveInitialPhase(recording, activeFile, defaultOpen));
-    setIncludeAudio(false);
+    setTextOnly(false);
     setTarget(recording.filed ?? hostEvent);
     setGraceRemainingSec(Math.ceil(FILE_GRACE_MS / 1_000));
   }, [row.id, row.audio, recording, activeFile, defaultOpen, hostEvent]);
@@ -156,10 +155,6 @@ export function FileArchiveView({
       setPhase((p) => filePhaseStep(p, { is: 'ServerFailed' }));
     }
   }, [recording.filed?.state, activeFile]);
-
-  useEffect(() => {
-    if (!row.audio || busy || !signedIn || !resolvedEvent) setIncludeAudio(false);
-  }, [row.audio, busy, signedIn, resolvedEvent]);
 
   useEffect(() => {
     if (phase !== 'holding') return;
@@ -183,7 +178,6 @@ export function FileArchiveView({
     const expireId = setTimeout(() => {
       if (activeIdRef.current !== targetRowId || current.current !== consent) return;
       setPhase((p) => filePhaseStep(p, { is: 'GraceExpire' }));
-      setIncludeAudio(false);
       const rejected = () => {
         if (activeIdRef.current === targetRowId) {
           setPhase((p) => filePhaseStep(p, { is: 'SubmitRejected' }));
@@ -200,7 +194,7 @@ export function FileArchiveView({
   }, [phase, row.id, consent]);
 
   const reopen = () => {
-    setIncludeAudio(false);
+    if (phase !== 'failed') setTextOnly(false);
     setTarget(recording.filed ?? hostEvent);
     setPhase(p => filePhaseStep(p, { is: 'Reopen' }));
   };
@@ -316,13 +310,7 @@ export function FileArchiveView({
           <span className="file-destination">{eventDisplay}</span>
           <Tag>{summaryText}</Tag>
           <span className="spacer" />
-          <Button
-            variant="ghost"
-            onClick={() => {
-              setIncludeAudio(false);
-              setPhase((p) => filePhaseStep(p, { is: 'GraceUndo' }));
-            }}
-          >
+          <Button variant="ghost" onClick={() => setPhase((p) => filePhaseStep(p, { is: 'GraceUndo' }))}>
             <Icon name="undo" size="s" />
             {t('undo')}
           </Button>
@@ -429,7 +417,6 @@ export function FileArchiveView({
           cityLoad={cityLoad}
           nowMs={nowMs}
           onSelect={(ev) => {
-            setIncludeAudio(false);
             setTarget(ev && calendar ? { city: calendar.address, did: calendar.did, event: ev.path } : null);
           }}
           onLoadCity={(address) => {
@@ -457,7 +444,7 @@ export function FileArchiveView({
                   { value: 'audio', label: t('file.audio_include') },
                 ]}
                 value={effectiveAudio ? 'audio' : 'text'}
-                onChange={value => setIncludeAudio(value === 'audio')}
+                onChange={value => setTextOnly(value === 'text')}
               />
               {effectiveAudio && (
                 <span className="k num">

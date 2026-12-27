@@ -4,7 +4,7 @@
 //! own records, signed with the identity they already have and addressed to the city in `to`.
 //! They are written as the city's own software reads a recording (pol: `kinds/tape.ts`,
 //! `market/tape`): one `tape/take` naming its transcript, a file for each language it was
-//! translated into, its speakers' names and, only when requested, its audio as files; and one
+//! translated into, its speakers' names and any audio included in this submission; and one
 //! `arc/item` note that puts the take on its event's page in the archive. Never its note. No
 //! request needs another proof: records are signed, and a file is taken only when a record
 //! names it.
