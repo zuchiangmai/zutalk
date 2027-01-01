@@ -180,13 +180,12 @@ describe('IdentitySheet bus state machine and UI flows', () => {
 
     const { container } = render(<Shell />);
 
-    // Click sidebar local identity entry to open Ask.
+    // The single account entry goes directly to QR sign-in from Settings.
+    expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(screen.getByRole('button', { name: /Account/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(screen.getByRole('dialog')).toBeTruthy();
-    expect(screen.getByText('Welcome to ZuTalk')).toBeTruthy();
-
-    // Click "Sign in with QR" -> dispatches SignIn.
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in with QR' }));
     expect(sent).toContainEqual({ do: 'SignIn' });
 
     // Core pushes Scanning with QR url + expires_at -> renders SVG QR and countdown.

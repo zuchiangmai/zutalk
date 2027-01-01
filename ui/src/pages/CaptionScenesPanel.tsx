@@ -1,5 +1,5 @@
 import { Switch } from '@base-ui/react/switch';
-import { previewFor } from './previewSample';
+import { previewFor, usePreviewClock, revealSample } from './previewSample';
 import { Slider } from '@base-ui/react/slider';
 import { useState, type CSSProperties } from 'react';
 import type { CaptionBg } from '$proto/CaptionBg';
@@ -28,29 +28,28 @@ import { Icon } from '../ds/icons';
 import { Button, LanguagePickerMenu, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { MAX_CAPTION_COLUMNS } from '../bus/captionSetup';
 
-function Landscape() {
-  return (
-    <svg preserveAspectRatio="xMidYMid slice" viewBox="0 0 640 400" aria-hidden="true">
-      <circle cx="470" cy="102" r="49" fill="var(--live)" opacity=".67" />
-      <path
-        fill="var(--accent)"
-        opacity=".20"
-        d="M0 156Q70 130 145 159T266 157T395 150T514 136T640 98V242H0Z"
-      />
-      <path fill="var(--accent)" opacity=".38" d="M0 109Q99 120 187 172T335 191T462 178T640 144V245H0Z" />
-      <path fill="var(--mint)" d="M0 200H640V400H0Z" />
-      <path
-        fill="var(--c-forest-600)"
-        d="M0 157Q88 160 151 185T307 209Q93 238 368 270T372 400H0ZM640 140Q610 151 570 180T389 211Q604 220 640 304Z"
-      />
-      <path
-        fill="var(--c-forest-900)"
-        d="M0 224Q43 268 198 283T234 400H0ZM640 216Q562 226 481 246T517 321T550 400H640Z"
-      />
-      <path fill="var(--c-forest-900)" d="M315 230h49l-8 5h-33Z" />
-      <path fill="var(--c-paper)" d="M343 193v34h-19Zm3 7v27h11Z" />
-    </svg>
-  );
+function DemoCaptions({ languages, lines }: { languages: string[]; lines: number }) {
+  const { frame, sentence } = usePreviewClock();
+  return languages.map((lang, i) => {
+    const delay = i === 0 ? 0 : 8;
+    const text = revealSample(previewFor(lang, sentence), (frame + 1 - delay) / (32 - delay));
+    return (
+      <div key={lang} className="col" lang={lang} aria-hidden>
+        <span className="lg">{lang.toUpperCase()}</span>
+        <p className="roll" dir="auto">
+          <span>
+            {Array.from({ length: lines - 1 }, (_, n) => (
+              <span className="o" key={n}>
+                {previewFor(lang, sentence - lines + n + 1)}
+                <br />
+              </span>
+            ))}
+            {text || '\u00a0'}
+          </span>
+        </p>
+      </div>
+    );
+  });
 }
 
 type RangeProps = {
@@ -350,34 +349,14 @@ export function CaptionScenesView({
               <Tag>{t('captions.lines_badge', summary.lines)}</Tag>
             </div>
             <div className="screen" aria-label={t('captions.settings')}>
-              <Landscape />
-
+              <div className="scene-desktop" aria-hidden>
+                <i />
+                <i />
+                <i />
+                <i />
+              </div>
               <div className={capwinClasses} style={previewStyle} data-scene={prefs.scene}>
-                {previewLangs.slice(0, MAX_CAPTION_COLUMNS).map((lang) => {
-                  const sample = previewFor(lang);
-                  return (
-                    <div key={lang} className="col" lang={lang}>
-                      <span className="lg">{langName(lang, lang)}</span>
-                      <p className="roll" dir="auto">
-                        <span>
-                          {summary.lines > 2 && sample.old && (
-                            <span className="o">
-                              {langName(lang, lang)}
-                              <br />
-                            </span>
-                          )}
-                          {summary.lines > 1 && sample.old && (
-                            <span className="o">
-                              {sample.old}
-                              <br />
-                            </span>
-                          )}
-                          {sample.tail}
-                        </span>
-                      </p>
-                    </div>
-                  );
-                })}
+                <DemoCaptions languages={previewLangs.slice(0, MAX_CAPTION_COLUMNS)} lines={summary.lines} />
               </div>
             </div>
           </section>

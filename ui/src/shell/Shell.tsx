@@ -12,7 +12,6 @@ import {
   leaveSettings,
   listenFileDrop,
   noticesSource,
-  openIdentitySheet,
   overlaySource,
   progressSource,
   resolvedThemeSource,
@@ -298,6 +297,12 @@ export function Shell() {
       say('reports.notice');
     } catch { return; }
   }, [state?.version, state?.first_run, state?.setup.error_reporting]);
+  useEffect(() => routeSource.subscribe(() => {
+    if (isSettingsRoute(routeSource.getSnapshot()) && identitySheetSource.getSnapshot() === 'closed') {
+      setGuide(current => current === 'fresh' || current === 'open' ? 'off' : current);
+      setPaletteOpen(false);
+    }
+  }), []);
   const showGuide = guideAllowed && (guide === 'open' || guide === 'fresh');
   const onVenuePage = !inSettings && route.page === 'venue';
   const venueFullWindow = onVenuePage;
@@ -328,9 +333,6 @@ export function Shell() {
           liveElapsedMs={liveElapsedMs}
           liveOutbound={liveOutbound}
           hasUpdate={hasUpdate}
-          version={state?.version ?? null}
-          me={state?.me ?? null}
-          handle={state?.handle ?? null}
           venueEnabled={Boolean(state?.setup.venue.enabled)}
         />
       ) : venueFullWindow ? null : (
@@ -342,8 +344,6 @@ export function Shell() {
           liveElapsedMs={liveElapsedMs}
           spokenLanguages={state?.setup.spoken ?? []}
           route={route}
-          me={state?.me ?? null}
-          handle={state?.handle ?? null}
           updateMenu={!collapsed && state && (
             <UpdateMenu state={state} recording={session !== null} importing={importing}
               onCheckUpdate={() => void send({ do: 'CheckUpdate' })}
@@ -355,7 +355,6 @@ export function Shell() {
           collapsed={collapsed}
           onCollapse={() => setCollapsed(true)}
           onOpenSearch={() => setPaletteOpen(true)}
-          onOpenIdentity={() => openIdentitySheet('ask')}
         />
       )}
 

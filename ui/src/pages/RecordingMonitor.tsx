@@ -1,3 +1,4 @@
+import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
 import { useEffect, useRef, useState } from 'react';
 import type { Column } from '$proto/Column';
 import type { Status } from '$proto/Status';
@@ -25,7 +26,7 @@ export function RecordingMonitor({ status, input, inputStopped, device, system, 
   const [detail, setDetail] = useState<'input' | 'caption' | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const state = captionState(status, input);
-  const sampled = !inputStopped && state !== 'paused' && (input.sampled ?? input.at > 0);
+  const sampled = useFreshLevel(input.at, !inputStopped && state !== 'paused' && (input.sampled ?? input.at > 0));
   const level = sampled ? Math.round(dbfs(input.rms)) : null;
   const problems = state === 'lost' || state === 'behind'
     ? columns.filter(c => c.health.is !== 'Live') : [];
@@ -62,9 +63,7 @@ export function RecordingMonitor({ status, input, inputStopped, device, system, 
       <button type="button" className="monitor-input" aria-label={soundTip ? device + ' · ' + soundTip : device}
         aria-expanded={detail === 'input'} onClick={() => setDetail(detail === 'input' ? null : 'input')}>
         <Icon name={system ? 'waveform' : 'mic'} />
-        <span className="meter" aria-hidden="true">
-          {input.bars.map((scale, idx) => <i key={idx} style={{ transform: `scaleY(${sampled ? scale : barScale(0)})` }} />)}
-        </span>
+        <VoiceWave className="meter" active={sampled} level={barScale(input.rms)} />
         <Icon name="chevron-down" size="s" />
       </button>
       {soundTip && <span className="monitor-tip input-tip" role="tooltip">{soundTip}</span>}

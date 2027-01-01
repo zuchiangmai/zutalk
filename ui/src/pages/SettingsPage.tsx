@@ -216,8 +216,15 @@ export function SettingsView({
   const [keysOpen, setKeysOpen] = useState(() => (section === 'quota' || showAll) && !usesCaptionQuota(state));
 
   return (
-    <div className={account ? 'page account-page' : 'page'}>
-      <h1 className="page-t">{account ? t('settings.account_group') : sectionTitle(section)}</h1>
+    <div className={account ? 'page account-page preferences' : 'page preferences'}>
+      <header className="preferences-heading">
+        <h1 className="page-t">{account ? t('settings.account_group') : sectionTitle(section)}</h1>
+        {(showAll || section === 'general') && onGuide && (
+          <Pill quiet onClick={onGuide} disabled={recording || importing}>
+            <Icon name="guide" />{t('guide.title')}
+          </Pill>
+        )}
+      </header>
 
       {(showAll || account) && (
         <section className="group">
@@ -244,10 +251,10 @@ export function SettingsView({
             </div>
           ) : (
             <div className="account-welcome">
-              <span className="brand-mark" aria-hidden />
-              <Tag>{t('identity.local')}</Tag>
-              <h2>{t('identity.ask.title')}</h2>
-              <p>{t('identity.ask.desc')}</p>
+              <div className="account-intro">
+                <h2><Icon name="user" />{t('identity.local')}</h2>
+                <p className="k">{t('identity.ask.desc')}</p>
+              </div>
               <Button onClick={() => onOpenIdentity('login')}>{t('signin')}</Button>
               <div className="account-more">
                 <Pill quiet onClick={() => onOpenIdentity('create')}>{t('identity.ask.create')}</Pill>
@@ -345,8 +352,9 @@ export function SettingsView({
 
           <details className="quota-keys" open={keysOpen} onToggle={event => setKeysOpen(event.currentTarget.open)}>
             <summary>
-              <Icon name="chevron-down" size="s" />
+              <Icon name="key" />
               {t('settings.own_keys')}
+              <Icon name="chevron-down" className="disclosure" />
             </summary>
             <div className="k">{t('settings.own_keys_precedence')}</div>
             {state.keys.map(([service, from]) => {
@@ -368,7 +376,7 @@ export function SettingsView({
               return (
                 <form
                   key={service}
-                  className="line"
+                  className="key-entry"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const trimmed = inputVal.trim();
@@ -377,9 +385,10 @@ export function SettingsView({
                     setKeyInputs((prev) => ({ ...prev, [service]: '' }));
                   }}
                 >
-                  <span style={{ width: 96, fontWeight: 500 }}>{displayName}</span>
-                  <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(from === 'Granted' && state.left === null ? 'quota.waiting' : badge.labelKey)}</Tag>
-                  <span className="spacer" />
+                  <div className="key-provider">
+                    <strong>{displayName}</strong>
+                    <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(from === 'Granted' && state.left === null ? 'quota.waiting' : badge.labelKey)}</Tag>
+                  </div>
                   <input
                     className="field"
                     type="password"
@@ -390,7 +399,6 @@ export function SettingsView({
                     onChange={(e) =>
                       setKeyInputs((prev) => ({ ...prev, [service]: e.target.value }))
                     }
-                    style={{ width: 176 }}
                   />
                   <Pill type="submit" disabled={!inputVal.trim()}>
                     {t('save')}
@@ -416,24 +424,52 @@ export function SettingsView({
 
       {(showAll || section === 'general') && (
         <>
-          {onGuide && <div className="line guide-reopen"><Pill onClick={onGuide} disabled={recording || importing}><Icon name="book" size="s" />{t('guide.title')}</Pill></div>}
-          <section className="group settings-appearance">
-            <h2 className="h">{t('settings.app_language')}</h2>
-            <div className="line">
+          <section className="group preference-list">
+            <div className="preference-row">
+              <div>
+                <h2 className="h">{t('settings.app_language')}</h2>
+              </div>
               <Choice label={t('settings.app_language')} value={state.setup.language ?? ''}
                 onChange={language => onSetup({ ...state.setup, language: language || null })}
                 items={[{ value: '', label: t('lang.system') },
                   ...sortedLangs.map(code => ({ value: code, lang: code, label: langName(code, code) }))]}
               />
             </div>
-
-            <h2 className="h">{t('settings.appearance')}</h2>
-            <div className="line">
+            <div className="preference-row">
+              <div>
+                <h2 className="h">{t('settings.appearance')}</h2>
+              </div>
               <Seg
                 options={themeOptions}
                 value={theme}
                 ariaLabel={t('settings.appearance')}
                 onChange={onThemeChange}
+              />
+            </div>
+          </section>
+          <section className="group preference-list">
+            <div className="preference-row">
+              <div>
+                <h2 className="h">{t('quality.title')}</h2>
+                <p className="k">{t('quality.tip', t(`quality.${state.setup.quality}.tip`))}</p>
+              </div>
+              <Seg
+                options={qualityOptions}
+                value={state.setup.quality}
+                ariaLabel={t('quality.title')}
+                onChange={(quality) => onSetup({ ...state.setup, quality })}
+              />
+            </div>
+            <div className="preference-row">
+              <div>
+                <h2 className="h">{t('home.keep')}</h2>
+                <p className="k">{t('keep.tip')}</p>
+              </div>
+              <Seg
+                options={keepOptions}
+                value={encodeKeep(state.setup.keep)}
+                ariaLabel={t('home.keep')}
+                onChange={(val) => onSetup({ ...state.setup, keep: decodeKeep(val) })}
               />
             </div>
           </section>
@@ -506,35 +542,6 @@ export function SettingsView({
             )}
           </section>
 
-          <section className="group">
-            <h2 className="h">{t('quality.title')}</h2>
-            <div className="line">
-              <Seg
-                options={qualityOptions}
-                value={state.setup.quality}
-                ariaLabel={t('quality.title')}
-                onChange={(quality) => onSetup({ ...state.setup, quality })}
-              />
-            </div>
-            <p className="k" style={{ marginTop: 8 }}>
-              {t('quality.tip', t(`quality.${state.setup.quality}.tip`))}
-            </p>
-          </section>
-
-          <section className="group">
-            <h2 className="h">{t('home.keep')}</h2>
-            <div className="line">
-              <Seg
-                options={keepOptions}
-                value={encodeKeep(state.setup.keep)}
-                ariaLabel={t('home.keep')}
-                onChange={(val) => onSetup({ ...state.setup, keep: decodeKeep(val) })}
-              />
-            </div>
-            <p className="k" style={{ marginTop: 8 }}>
-              {t('keep.tip')}
-            </p>
-          </section>
         </>
       )}
 
@@ -588,7 +595,7 @@ export function SettingsView({
       )}
 
       {(showAll || section === 'venue') && (
-        <section className="group">
+        <section className="group venue-preferences">
           {showAll && <h2 className="h">{t('settings.nav.venue')}</h2>}
           <div className="line">
             <span className="grow" style={{ fontWeight: 500 }}>
@@ -758,7 +765,10 @@ export function SettingsView({
               change={(error_reporting) => onSetup({ ...state.setup, error_reporting })} />
           </section>
           <details className="group diagnostics-fold" open={showAll || state.diagnostics.is !== 'Idle'}>
-            <summary>{t('settings.diagnostics')}</summary>
+            <summary>
+              <Icon name="activity" />{t('settings.diagnostics')}
+              <Icon name="chevron-down" className="disclosure" />
+            </summary>
             <div className="line">
               <span className="grow k">{t('settings.diagnose_tip')}</span>
               <DiagnosticButton state={state.diagnostics} onExport={onDiagnose} />

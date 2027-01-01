@@ -182,7 +182,7 @@ export function AudioInputMenu({
         disabled={disabled}
         onClick={toggleOpen}
       >
-        <Icon name={micMuted ? 'mic-off' : 'mic'} />
+        <Icon name={micMuted ? 'monitor' : 'mic'} />
         {showLabel && <span className="home-choice-label">{t('device')}</span>}
         <span id={valueId} className="audio-select-label" title={label}>{label}</span>
         <Icon name="chevron-down" size="s" className="audio-select-caret" />

@@ -685,7 +685,7 @@ export function KnowledgeView({
               {/* Footer: Import from file + permanent DECISIONS.md #7 privacy notice */}
               <div className="kb-foot">
                 <Pill onClick={() => onImportFile(draft.id)}>
-                  <Icon name="upload" size="s" />
+                  <Icon name="import" size="s" />
                   {t('knowledge.import_file')}
                 </Pill>
                 <span className="spacer" />

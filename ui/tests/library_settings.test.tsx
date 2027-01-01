@@ -723,9 +723,9 @@ describe('SettingsPage', () => {
     expect(screen.getAllByText('No caption quota available')).toHaveLength(1);
     expect(screen.queryByText('Quota used up')).toBeNull();
     expect(screen.queryByText('0:00 left')).toBeNull();
-    const keys = screen.getByText('Your own keys').closest('details');
+    const keys = screen.getByText('API keys').closest('details');
     expect(keys?.open).toBe(false);
-    fireEvent.click(screen.getByText('Your own keys'));
+    fireEvent.click(screen.getByText('API keys'));
     expect(keys?.open).toBe(true);
     expect(screen.getByLabelText('Soniox key')).toBeTruthy();
     expect(screen.queryByText('Granted')).toBeNull();
@@ -755,7 +755,7 @@ describe('SettingsPage', () => {
     });
 
     render(<SettingsPage section="quota" nowMs={nowMs} />);
-    fireEvent.click(screen.getByText('Your own keys'));
+    fireEvent.click(screen.getByText('API keys'));
 
     const sonioxRow = screen.getByLabelText('Soniox key').closest('form')!;
     const openRouterRow = screen.getByLabelText('OpenRouter key').closest('form')!;
@@ -880,7 +880,7 @@ describe('SettingsPage', () => {
 
     expect(screen.getByText('Local only')).toBeTruthy();
     expect(screen.getByText('Sign in to view and use your community quota.')).toBeTruthy();
-    expect(screen.getByText('Used first when set')).toBeTruthy();
+    expect(screen.getByText('Saved keys take priority over community credit.')).toBeTruthy();
 
     // Clicking identity entry opens IdentitySheet on demand.
     fireEvent.click(screen.getByRole('button', { name: 'Create identity' }));

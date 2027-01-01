@@ -797,3 +797,39 @@ async fn invalidation_overflow_falls_back_to_coarse_view_invalidations() {
     drop(joins_tx);
     task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn native_menu_clock_uses_capture_seconds_without_refreshing_every_audio_block() {
+    let stats = Stats::new();
+    let shell = Tree::root("shell", stats.clone());
+    let (regs, outlet) = Registers::new();
+    let (_tx, rx) = queue::bounded::<(String, RecordingSink)>(
+        &stats,
+        "shell.joins",
+        SHELL_JOINS_MSGS,
+        Full::Wait,
+    );
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let values = observed.clone();
+    let level = outlet.level.clone();
+    let _kept = pump::start(
+        &shell,
+        outlet,
+        rx,
+        |_| {},
+        pump::CaptionOutput::Native(Box::new(move || {
+            if let Some(ms) = level.now().1.at_ms {
+                values.lock().unwrap().push(ms);
+            }
+        })),
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for ms in [Some(100), Some(200), Some(990), Some(1000), Some(1800), Some(2050), None, Some(100)]
+    {
+        regs.level.set(SoundLevel { peak: 0, rms: 0, at_ms: ms });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*observed.lock().unwrap(), [100, 1000, 2050, 100]);
+    shell.cancel();
+    shell.wait().await;
+}

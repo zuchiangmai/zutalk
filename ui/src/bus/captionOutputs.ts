@@ -1,6 +1,8 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { say } from './channel';
+import { say, sessionSource, stateSource } from './channel';
+import { send } from './act';
+import { identitySheetSource } from './identity';
 import { go } from './route';
 import { createCell, type Source } from './source';
 
@@ -19,6 +21,7 @@ export type CaptionOutputs = {
 /** Only an explicit presentation request may put captions on a display. */
 export type CaptionOutputAction =
   | { op: 'inspect' }
+  | { op: 'showMain' }
   | { op: 'recover' }
   | { op: 'stop' }
   | ({ op: 'present'; languages: string[] } & Presentation)
@@ -81,6 +84,21 @@ export function connectCaptionOutputs(): () => void {
     }).then(stop => {
       if (active) captionOutput({ op: 'inspect' });
       return stop;
+    }),
+    listen('tray-start', () => {
+      if (!active || sessionSource.getSnapshot()) return;
+      const state = stateSource.getSnapshot();
+      if (!state || state.mic_check === 'checking' || state.venue.phase !== 'Off'
+          || identitySheetSource.getSnapshot() !== 'closed' || document.querySelector('.guide-dialog')) {
+        captionOutput({ op: 'showMain' });
+        return;
+      }
+      void send({ do: 'Start' }).then(ok => {
+        if (!ok && active) captionOutput({ op: 'showMain' });
+      });
+    }),
+    listen('general-settings', () => {
+      if (active) go({ page: 'settings', section: 'general' });
     }),
     listen('caption-settings', () => {
       if (active) go({ page: 'captions' });

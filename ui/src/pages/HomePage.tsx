@@ -1,3 +1,4 @@
+import { VoiceWave } from '../ds/VoiceWave';
 import { useId, useState, type ReactNode } from 'react';
 import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
@@ -36,17 +37,6 @@ function keepLabel(keep: number | null): string {
   return t('keep.days', keep);
 }
 
-function SoundWave() {
-  const heights = [4, 7, 4, 10, 16, 8, 5, 13, 25, 19, 8, 14, 29, 43, 27, 12, 20, 36, 18, 10, 23, 49, 66, 38, 24, 48, 31, 13, 7];
-  return (
-    <svg className="home-wave" viewBox="0 0 174 72" aria-hidden="true">
-      {heights.map((height, i) => (
-        <rect key={i} x={i * 6 + 1} y={(72 - height) / 2} width="3.5" height={height} rx="1.75" />
-      ))}
-    </svg>
-  );
-}
-
 type Panel = 'languages' | 'options';
 
 function SetupPanel({ name, summary, open, onToggle, onEscape, onDismiss, children }: {
@@ -80,7 +70,7 @@ function SetupPanel({ name, summary, open, onToggle, onEscape, onDismiss, childr
         aria-label={label} title={label} aria-describedby={summary ? id : undefined} aria-expanded={open}
         aria-controls={open ? id + '-panel' : undefined}
         onClick={event => { event.currentTarget.focus({ preventScroll: true }); onToggle(); }}>
-        <Icon name={name === 'languages' ? 'captions' : 'settings'} />
+        <Icon name={name === 'languages' ? 'language' : 'sliders'} />
         <span className="home-choice-label">{label}</span>
         <span id={id} className="home-choice-value" title={summary}>{summary}</span>
         <Icon name="chevron-down" size="s" />
@@ -219,7 +209,7 @@ export function HomeView({
   return (
     <section className="stage home-stage">
       <div className="home-record">
-        <SoundWave />
+        <VoiceWave artwork className="home-wave" level={0.86} />
         <button
           type="button"
           className="rec"
@@ -237,9 +227,9 @@ export function HomeView({
             <path opacity=".64" d="M76 7C47-3 12 13 5 46C-2 79 21 111 57 112C90 113 113 87 112 54C112 34 98 16 81 10C101 20 110 38 109 58C109 88 84 109 56 108C25 107 3 80 9 48C14 20 43-1 76 7Z" />
             <path opacity=".42" d="M6 42C14 12 43-2 70 4C51 0 19 9 6 42ZM13 87C35 126 98 123 112 74C96 120 37 123 13 87ZM102 32C94 17 74 7 62 8C78 10 92 17 102 32Z" />
           </svg>
-          <Icon name="mic" />
+          <Icon name={!isVenueMode && setup.sound === 'System' ? 'monitor' : 'mic'} />
         </button>
-        <SoundWave />
+        <VoiceWave artwork className="home-wave" level={0.86} />
       </div>
       <div className="stage-t">{primaryLabel}</div>
       {!micBusy && (!captionsBlocked || isVenueMode) && (
@@ -253,7 +243,7 @@ export function HomeView({
       {!recording && captionsBlocked && (
         <div className="home-key-guard">
           <span className="home-key-guard-text">
-            <Icon name="info" size="s" />
+            <Icon name="alert" size="s" />
             {t(limit === 'daily' ? 'code.captions.quota.daily' : limit ? 'code.captions.quota' : 'code.captions.no_key')}
           </span>
           <Button
@@ -539,7 +529,7 @@ export function HomeView({
 
       <div className="stage-foot">
         <Pill quiet onClick={onImport}>
-          <Icon name="upload" />
+          <Icon name="import" />
           {t('import')}
         </Pill>
         <div className="stage-foot-end">
@@ -554,7 +544,7 @@ export function HomeView({
               {venueRunning ? (
                 <span className={`dot${state.venue.phase === 'Capturing' ? ' live' : ''}`} />
               ) : (
-                <Icon name="pin" size="s" />
+                <Icon name="location" size="s" />
               )}
               {venueRunning ? t('venue.back') : t('venue.entry')}
             </Pill>

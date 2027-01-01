@@ -494,7 +494,7 @@ export function ReaderView({
               aria-expanded={openMenu === 'more'}
               onClick={() => setOpenMenu((prev) => (prev === 'more' ? null : 'more'))}
             >
-              <Icon name="more" filled />
+              <Icon name="more" />
             </button>
             {openMenu === 'more' && (
               <div className="pop pop-right menu" role="menu">
@@ -794,7 +794,7 @@ export function ReaderView({
             aria-expanded={openMenu === 'export'}
             onClick={() => setOpenMenu((prev) => (prev === 'export' ? null : 'export'))}
           >
-            <Icon name="download" />
+            <Icon name="export" />
           </button>
           {openMenu === 'export' && (
             <div className="pop pop-right menu" role="menu">

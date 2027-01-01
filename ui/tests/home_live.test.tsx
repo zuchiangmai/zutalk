@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Column } from '$proto/Column';
 import type { Frame } from '$proto/Frame';
@@ -15,6 +15,7 @@ import { menuPlacement } from '../src/ds/useAnchoredMenu';
 import { UpdateMenu } from '../src/pages/VersionPanel';
 import { HomeView } from '../src/pages/HomePage';
 import { LiveCaptions } from '../src/pages/LiveCaptions';
+import { VoiceScope, VoiceWave, voiceAmplitude } from '../src/ds/VoiceWave';
 import { RecordingMonitor } from '../src/pages/RecordingMonitor';
 import {
   LEVEL_BARS_COUNT,
@@ -50,6 +51,7 @@ describe('Home updates', () => {
   it('shows the local changelog without claiming an online check, and returns focus', () => {
     render(<UpdateMenu {...props} state={{ ...EMPTY, version: '0.9.40', update: null, update_status: { is: 'Disabled' } }} />);
     const button = screen.getByRole('button', { name: /Version & updates/ });
+    expect(button.querySelector('.tabler-icon-circle-arrow-up')).toBeTruthy();
     fireEvent.click(button);
     expect(screen.getByText(/continuous agenda/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Check for updates' })).toBeNull();
@@ -372,11 +374,11 @@ describe('HomeView', () => {
       />,
     );
 
-    const trigger = screen.getByRole('button', { name: '录入设备' });
+    const trigger = screen.getByRole('button', { name: '音频输入' });
     expect(screen.getByText('USB Mic')).toBeTruthy();
     fireEvent.click(trigger);
     fireEvent.click(
-      screen.getByRole('menuitemradio', { name: 'USB Mic + 电脑播放声（线上会议）' }),
+      screen.getByRole('menuitemradio', { name: 'USB Mic + 系统音频' }),
     );
     expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Both', device: 'usb' }));
 
@@ -397,9 +399,9 @@ describe('HomeView', () => {
       />,
     );
 
-    const mutedTrigger = screen.getByRole('button', { name: '录入设备' });
+    const mutedTrigger = screen.getByRole('button', { name: '音频输入' });
     expect(mutedTrigger.classList.contains('warn')).toBe(true);
-    expect(screen.getByText('仅电脑播放声（关闭麦克风）')).toBeTruthy();
+    expect(screen.getByText('仅系统音频（麦克风关闭）')).toBeTruthy();
 
     fireEvent.click(mutedTrigger);
     fireEvent.click(screen.getByRole('menuitemradio', { name: '系统默认（Built-in Mic）' }));
@@ -474,6 +476,46 @@ describe('LiveCaptions and fault visibility', () => {
   });
 });
 
+describe('VoiceWave', () => {
+  it('uses the input level, falls flat in silence and bounds the glow', () => {
+    expect(voiceAmplitude(0.2)).toBe(0);
+    expect(voiceAmplitude(0.35)).toBeLessThan(voiceAmplitude(0.8));
+    expect(voiceAmplitude(4)).toBe(1);
+    expect(voiceAmplitude(NaN)).toBe(0);
+    const { container, rerender } = render(<VoiceWave level={0.8} />);
+    const wave = container.querySelector('.voice-wave')!;
+    expect(wave.getAttribute('data-sound')).toBe('true');
+    rerender(<VoiceWave active={false} level={0.8} />);
+    expect(wave.getAttribute('data-sound')).toBe('false');
+  });
+
+  it('propagates a syllable out from the center, leaves a fading trail and settles', () => {
+    const scope = new VoiceScope();
+    const idle = scope.step(0, true).slice();
+    const pulse = scope.step(1).slice();
+    const center = 2 * 43 + 21;
+    const side = 3 * 43 + 31;
+    expect(pulse[center]).toBeGreaterThan(idle[center] + 0.25);
+    expect(pulse[side]).toBe(idle[side]);
+    const fade = scope.step(0).slice();
+    expect(fade[center]).toBeGreaterThan(idle[center]);
+    scope.step(0);
+    expect(scope.step(0)[side]).toBeGreaterThan(idle[side]);
+    expect(scope.settled).toBe(false);
+    for (let i = 0; i < 24; i++) scope.step(0);
+    expect(scope.settled).toBe(true);
+    expect(scope.step(0)).toEqual(idle);
+  });
+
+  it('keeps moving at sustained volume and can clear immediately on pause', () => {
+    const scope = new VoiceScope();
+    const first = scope.step(0.8, true).slice();
+    for (let i = 0; i < 7; i++) scope.step(0.8);
+    expect(scope.step(0.8)).not.toEqual(first);
+    expect(scope.step(0, true)).toEqual(new VoiceScope().step(0, true));
+  });
+});
+
 describe('levelBarHeights and resolveLiveAnchor', () => {
   it('computes resting bars when silent or paused and rises on loud input', () => {
     const silent = levelBarHeights({ rms: 0, peak: 0 }, false);
@@ -509,6 +551,26 @@ describe('levelBarHeights and resolveLiveAnchor', () => {
 });
 
 describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () => {
+  it('stops showing input after missed samples and resumes on a fresh capture timestamp', () => {
+    vi.useFakeTimers();
+    try {
+      const input = { quiet: false, at: 1200, review: false, rms: 9200, bars: [0.85] };
+      const meter = (at: number) => <RecordingMonitor input={{ ...input, at }}
+        device="USB" system={false} status={{ is: 'Recording' }} />;
+      const { container, rerender } = render(meter(1200));
+      const wave = container.querySelector('.voice-wave')!;
+      expect(wave.getAttribute('data-sound')).toBe('true');
+      act(() => { vi.advanceTimersByTime(300); });
+      rerender(meter(1300));
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(wave.getAttribute('data-sound')).toBe('true');
+      act(() => { vi.advanceTimersByTime(160); });
+      expect(wave.getAttribute('data-sound')).toBe('false');
+      rerender(meter(1900));
+      expect(wave.getAttribute('data-sound')).toBe('true');
+    } finally { cleanup(); vi.useRealTimers(); }
+  });
+
   it('leaves healthy input quiet and keeps the retry action outside the meter', () => {
     const input = { quiet: false, at: 25000, review: false, rms: 1000, bars: [0.55] };
     const props = { input, device: 'Microphone', system: false };
@@ -773,13 +835,13 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     const { rerender, container } = render(<LiveView {...props} session={session} frame={cut('keys.quota')}
       water={{ ...water, health: [[stage, { is, why: 'error' }]] }} />);
     expect(screen.getByRole('alert').textContent).toBe(message);
-    const lastBar = () => container.querySelector<HTMLElement>('.meter i:last-child')?.style.transform;
+    const sound = () => container.querySelector('.voice-wave.meter')!.getAttribute('data-sound');
     if (stage === 'Capture') {
-      expect(lastBar()).toBe('scaleY(0.2)');
+      expect(sound()).toBe('false');
       fireEvent.click(container.querySelector('.monitor-input')!);
       expect(container.querySelector('.monitor-scale .num')?.textContent).toBe('—');
     } else {
-      expect(lastBar()).not.toBe('scaleY(0.2)');
+      expect(sound()).toBe('true');
     }
     expect(screen.queryByText('Recording continues.')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Check Quota' })).toBeNull();
@@ -787,7 +849,7 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     rerender(<LiveView {...props} session={session} frame={cut('keys.quota')}
       water={{ ...water, health: [[stage, { is: 'Live' }]] }} />);
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(lastBar()).not.toBe('scaleY(0.2)');
+    expect(sound()).toBe('true');
     expect(screen.getByText('Caption quota reached')).toBeTruthy();
   });
 
@@ -804,8 +866,8 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText('Recording continues.')).toBeNull();
     expect(!!container.querySelector('.record-time .dot.live')).toBe(false);
-    const lastBar = () => container.querySelector<HTMLElement>('.meter i:last-child')?.style.transform;
-    expect(lastBar() === 'scaleY(0.2)').toBe(stage === 'Capture');
+    const sound = () => container.querySelector('.voice-wave.meter')!.getAttribute('data-sound');
+    expect(sound() === 'false').toBe(stage === 'Capture');
     rerender(<LiveView {...props} session={session} frame={cut('keys.quota')}
       water={{ ...water, health: [[stage, { is: 'Live' }]] }} />);
     expect(screen.getByText('Recording continues.')).toBeTruthy();

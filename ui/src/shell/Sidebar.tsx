@@ -4,7 +4,6 @@ import type { LibraryRow } from '$proto/LibraryRow';
 import type { LibrarySummary } from '$proto/LibrarySummary';
 import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
-import { shortDid } from '../bus/identity';
 import type { Route } from '../bus/route';
 import { clock, formatMonth, langName, t, when, word } from '../bus/words';
 import { Icon } from '../ds/icons';
@@ -69,8 +68,6 @@ export type SidebarProps = {
   liveElapsedMs?: number;
   spokenLanguages?: readonly string[];
   route: Route;
-  me: string | null;
-  handle?: string | null;
   updateMenu?: ReactNode;
   nowMs?: number;
   onGo: (route: Route) => void;
@@ -78,7 +75,6 @@ export type SidebarProps = {
   onOpenSearch: () => void;
   collapsed?: boolean;
   onCollapse?: () => void;
-  onOpenIdentity?: () => void;
 };
 
 export function Sidebar({
@@ -89,8 +85,6 @@ export function Sidebar({
   liveElapsedMs = 0,
   spokenLanguages = [],
   route,
-  me,
-  handle = null,
   updateMenu,
   nowMs = Date.now(),
   onGo,
@@ -98,18 +92,11 @@ export function Sidebar({
   onOpenSearch,
   collapsed = false,
   onCollapse,
-  onOpenIdentity,
 }: SidebarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const filteredRecent = session ? recent.filter((r) => r.id !== session.id) : recent;
   const groups = groupRecentByDay(filteredRecent.slice(0, LIBRARY_SIDEBAR_RECENT_ROWS), nowMs);
   const totalCount = summary?.total ?? recent.length;
-  const avatarChar = handle
-    ? handle.replace(/^@/, '').slice(0, 1).toUpperCase() || 'Z'
-    : me
-      ? me.replace(/^did:zu:|^@/, '').slice(0, 1).toUpperCase() || 'Z'
-      : 'L';
-  const identityLabel = me ? (handle ? `@${handle}` : shortDid(me)) : t('identity.local');
   const importActive = progress?.imports.length ?? 0;
   const importQueued = progress?.queued_imports ?? 0;
   const refineActive = progress?.refines.length || (progress?.refine ? 1 : 0);
@@ -142,7 +129,7 @@ export function Sidebar({
               onImport?.();
             }}
           >
-            <Icon name="upload" />
+            <Icon name="import" />
           </button>
           <button
             type="button"
@@ -314,7 +301,6 @@ export function Sidebar({
       )}
 
       <div className="side-foot">
-        {updateMenu}
         <div className="side-foot-nav">
           <button
             type="button"
@@ -323,42 +309,11 @@ export function Sidebar({
             aria-current={route.page === 'settings' ? 'page' : undefined}
             onClick={() => goAndCloseDrawer({ page: 'settings' })}
           >
-            <Icon name="settings" size="s" />
+            <Icon name="settings" />
             <span className="side-foot-label">{t('nav.settings')}</span>
           </button>
+          {updateMenu}
         </div>
-
-        {me ? (
-          <button
-            type="button"
-            className={`side-account${route.page === 'settings' ? ' on' : ''}`}
-            title={identityLabel}
-            onClick={() => goAndCloseDrawer({ page: 'settings', section: 'account' })}
-          >
-            <span className="avatar" aria-hidden="true">
-              {avatarChar}
-            </span>
-            <span className={`me${handle ? ' handle' : ''}`}>{identityLabel}</span>
-            <Icon name="chevron-right" size="s" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="side-account local"
-            aria-label={t('signin')}
-            title={t('identity.ask.login')}
-            onClick={() => {
-              setMobileOpen(false);
-              onOpenIdentity?.();
-            }}
-          >
-            <span className="avatar local" aria-hidden="true">
-              <Icon name="lock" size="s" />
-            </span>
-            <span className="me">{t('signin')}</span>
-            <Icon name="chevron-right" size="s" />
-          </button>
-        )}
       </div>
     </aside>
   );

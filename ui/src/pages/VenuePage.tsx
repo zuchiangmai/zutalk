@@ -1,3 +1,4 @@
+import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
 import { lowQuotaMinutes, captionLimit } from '../bus/quota';
 import { cloudCaptions, setCloudCaptions } from '../bus/captionSetup';
 import { useEffect, useRef, useState } from 'react';
@@ -125,7 +126,8 @@ export function VenueView({
   const venue = state.venue;
   const stageView = venueSetup.stage_view;
   const isMicOff = venue.phase === 'Paused' || venue.phase === 'Quiet' || venue.phase === 'Off';
-  const bars = Array<number>(5).fill(barScale(isMicOff ? 0 : level.rms));
+  const sampled = useFreshLevel(level, !isMicOff);
+  const inputLevel = barScale(level.rms);
 
   const activeSpaceName =
     venue.space_name || venueSetup.space_name || venue.space || venueSetup.space || t('venue.space_none');
@@ -234,15 +236,7 @@ export function VenueView({
             {venue.phase === 'Capturing' && (
               <span className="venue-clock num">{clock(liveElapsedMs)}</span>
             )}
-            <div className="venue-bars" aria-hidden="true">
-              {bars.map((scale, idx) => (
-                <span
-                  key={idx}
-                  className="venue-bar"
-                  style={{ transform: `scaleY(${scale})` }}
-                />
-              ))}
-            </div>
+            <VoiceWave className="venue-bars" level={inputLevel} active={sampled} />
           </div>
 
           <span className="spacer" />
@@ -323,15 +317,7 @@ export function VenueView({
             </div>
           ) : (
             <div className="venue-waveform-card" role="status">
-              <div className="venue-wave-bars" aria-hidden="true">
-                {bars.map((scale, idx) => (
-                  <span
-                    key={idx}
-                    className="venue-wave-bar"
-                    style={{ transform: `scaleY(${scale})` }}
-                  />
-                ))}
-              </div>
+              <VoiceWave className="venue-wave-bars" level={inputLevel} active={sampled} />
               <h2 className="venue-state-title">{activeSpaceName}</h2>
               <p className="k">{t(`venue.phase.${venue.phase}`)}</p>
               <p className="k">{t('privacy.soniox')}</p>
@@ -407,7 +393,7 @@ export function VenueView({
 
           {(venue.offline || venue.last_error) && (
             <div className="venue-offline-banner" role="status">
-              <Icon name="info" size="s" />
+              <Icon name={venue.offline ? 'alert' : 'info'} size="s" />
               <span className="num">
                 {venue.offline ? t('venue.offline_queue', venue.queued_segments, formatBytes(venue.queued_bytes))
                   : word('code', venue.last_error ?? 'venue.recovery')}

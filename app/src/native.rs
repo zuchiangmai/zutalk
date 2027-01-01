@@ -72,12 +72,17 @@ impl Context {
                     serde_json::from_value(event["rect"].clone()).map_err(|_| ())?;
                 send(Command::CaptionGeometry { scene: CaptionScene::SelfView, rect })
             }
-            Some("settings") => {
+            Some(action @ ("settings" | "generalSettings" | "showMain")) => {
                 let window = self.app.get_webview_window("main").ok_or(())?;
                 window.show().map_err(|_| ())?;
                 window.unminimize().map_err(|_| ())?;
                 window.set_focus().map_err(|_| ())?;
-                window.emit("caption-settings", ()).map_err(|_| ())
+                if action == "settings" {
+                    window.emit("caption-settings", ()).map_err(|_| ())?;
+                } else if action == "generalSettings" {
+                    window.emit("general-settings", ()).map_err(|_| ())?;
+                }
+                Ok(())
             }
             Some("recover") => {
                 send(Command::CaptionLock { locked: false })?;
@@ -88,6 +93,11 @@ impl Context {
             Some("lock") => send(Command::CaptionLock { locked: true }),
             Some("unlock") => send(Command::CaptionLock { locked: false }),
             Some("reconnect") => send(Command::Reconnect),
+            Some("quit") => {
+                self.app.exit(0);
+                Ok(())
+            }
+            Some("start") => self.app.emit_to("main", "tray-start", ()).map_err(|_| ()),
             Some("pause") => send(Command::Pause),
             Some("resume") => send(Command::Resume),
             Some("mark") => {
@@ -129,6 +139,8 @@ fn words() -> Result<Vec<u8>, serde_json::Error> {
         let mut dict = serde_json::from_str::<serde_json::Map<String, Value>>(text)?;
         dict.retain(|key, _| {
             key.starts_with("captions.")
+                || key.starts_with("tray.")
+                || key.starts_with("status.")
                 || key.starts_with("health.")
                 || key.starts_with("venue.phase.")
                 || matches!(
@@ -140,6 +152,8 @@ fn words() -> Result<Vec<u8>, serde_json::Error> {
                         | "meter.behind"
                         | "live.captions_paused"
                         | "live.not_started"
+                        | "nav.settings"
+                        | "start"
                         | "pause"
                         | "resume"
                         | "stop"
@@ -168,6 +182,7 @@ pub fn install(app: &AppHandle, outlet: &Outlet) -> Result<CaptionOutput, &'stat
     }
     let state = outlet.state.clone();
     let frame = outlet.frame.clone();
+    let level = outlet.level.clone();
     let session = outlet.session.clone();
     let app = app.clone();
     let pending = Arc::new(AtomicBool::new(false));
@@ -178,6 +193,7 @@ pub fn install(app: &AppHandle, outlet: &Outlet) -> Result<CaptionOutput, &'stat
         let queued = pending.clone();
         let state = state.clone();
         let frame = frame.clone();
+        let level = level.clone();
         let session = session.clone();
         if app
             .run_on_main_thread(move || {
@@ -186,7 +202,15 @@ pub fn install(app: &AppHandle, outlet: &Outlet) -> Result<CaptionOutput, &'stat
                 let (_, session) = session.now();
                 let (seq, frame) = frame.now();
                 let current = session.as_ref().as_ref();
+                let elapsed_ms = if current.is_some() {
+                    u64::from(level.now().1.at_ms.unwrap_or(frame.t_audio))
+                } else {
+                    state.venue.elapsed_ms
+                };
                 let packet = json!({
+                    "input": state.setup.sound,
+                    "micTest": state.mic_check.as_deref() == Some("checking"),
+                    "seconds": elapsed_ms / 1_000,
                     "shown": state.captions,
                     "language": state.setup.language,
                     "scenes": state.setup.caption.scenes,

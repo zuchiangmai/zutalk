@@ -47,11 +47,14 @@
   width: min(100%, 490px);
   margin: 14px 0 28px;
 }
-.home-wave {
+.home-record .home-wave {
+  flex: 1 1 174px;
   min-width: 0;
-  width: 174px;
-  fill: color-mix(in srgb, var(--accent) 76%, var(--ink3));
-  mask-image: linear-gradient(to right, transparent, #0004 25%, #000b 82%, #0005);
+  height: 52px;
+  border-radius: 0;
+  box-shadow: none;
+  background: none;
+  mask-image: linear-gradient(to right, transparent, #000c 50%, #000b 75%, #0003);
 }
 .home-wave:last-child { transform: scaleX(-1); }
 .home-record .rec {

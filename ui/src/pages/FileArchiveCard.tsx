@@ -454,7 +454,7 @@ export function FileArchiveView({
       </div>
 
       <div className="banner">
-        <Icon name="info" />
+        <Icon name="alert" />
         <span>{t('file.public_warning')}{effectiveAudio && <> {t('file.audio_warning')}</>}</span>
       </div>
 

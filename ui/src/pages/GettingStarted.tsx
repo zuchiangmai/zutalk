@@ -1,9 +1,10 @@
+import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
 import { Dialog } from '@base-ui/react/dialog';
-import { levelBarHeights, QUIET_RMS, LEVEL_BARS_COUNT } from '../bus/monitor';
+import { barScale, QUIET_RMS } from '../bus/monitor';
 import { levelSource } from '../bus/channel';
-import { previewFor } from './previewSample';
+import { previewFor, usePreviewClock, revealSample } from './previewSample';
 import { ErrorReporting } from './ErrorReporting';
-import { IconUser, IconCheck, IconMicrophone, IconSubtitles } from '@tabler/icons-react';
+import { IconUser, IconCheck, IconMicrophone, IconSubtitles, IconDeviceDesktop } from '@tabler/icons-react';
 import { useEffect, useRef, useState } from 'react';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
@@ -12,6 +13,7 @@ import { LANGS, langName, system, wordsIn, type Key } from '../bus/words';
 import { cloudCaptions, MAX_CAPTION_COLUMNS, setCloudCaptions } from '../bus/captionSetup';
 import { identitySheetSource } from '../bus/identity';
 import { Button, Pill } from '../ds/primitives';
+import { Choice } from '../ds/Choice';
 import { applyAudioInputChoice, buildAudioInputChoices } from './AudioInputMenu';
 
 const marker = 'zutalk.guide.v1';
@@ -217,91 +219,87 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
               {index === 0 || index === 2 ? (
                 <Scene
                   enabled={index === 0 || cloud}
-                  label={t('guide.sample')}
-                  languages={index === 0 ? [language] : draft.shown}
-                  source={index === 0 ? 'en' : (draft.spoken[0] ?? 'en')}
+                  t={t}
+                  languages={index === 0 ? [language === 'zh-Hans' ? 'en' : language] : draft.shown}
+                  source={index === 0 ? 'zh' : (draft.spoken[0] ?? language.split('-')[0])}
+                />
+              ) : index === 1 && draft.sound !== 'System' ? (
+                <MicTest
+                  key={device?.id}
+                  device={draft.device}
+                  status={state.mic_check}
+                  t={t}
+                  detected={heard}
+                  heard={setHeard}
+                  checked={setChecked}
                 />
               ) : (
-                <div className="guide-badge" data-done={index === 4 || (index === 1 && heard)}>
-                  {index === 4 || (index === 1 && heard) ? (
+                <div className="guide-badge" data-done={index === 4}>
+                  {index === 4 ? (
                     <IconCheck size={42} />
                   ) : index === 1 ? (
-                    <IconMicrophone size={38} />
+                    <IconDeviceDesktop size={38} />
                   ) : (
                     <IconUser size={38} />
                   )}
                 </div>
               )}
-              <Dialog.Title aria-live="polite">
-                {index === 0
-                  ? t(fresh ? 'identity.ask.title' : 'guide.title')
-                  : index === 1 && heard
-                    ? t('guide.heard')
-                    : index === 4
-                      ? t('guide.ready')
-                      : steps[index][0]}
-              </Dialog.Title>
-              <Dialog.Description>
-                {index === 0
-                  ? t('guide.product')
-                  : index === 1
-                    ? t('guide.test')
-                    : index === 2
-                      ? cloud
-                        ? t('privacy.soniox')
-                        : t('guide.local')
-                      : index === 3
-                        ? account
-                        : [steps[0][1], steps[1][1], steps[2][1], cloud && account]
-                            .filter(Boolean)
-                            .join(' · ')}
-              </Dialog.Description>
+              {(index !== 1 || draft.sound === 'System') && (
+                <>
+                  <Dialog.Title aria-live="polite">
+                    {index === 0
+                      ? t(fresh ? 'identity.ask.title' : 'guide.title')
+                      : index === 4
+                        ? t('guide.ready')
+                        : steps[index][0]}
+                  </Dialog.Title>
+                  <Dialog.Description>
+                    {index === 0
+                      ? t('guide.product')
+                      : index === 1
+                        ? t('audio.system_only')
+                        : index === 2
+                          ? cloud
+                            ? t('privacy.soniox')
+                            : t('privacy.record_only')
+                          : index === 3
+                            ? account
+                            : [steps[0][1], steps[1][1], steps[2][1], cloud && account]
+                                .filter(Boolean)
+                                .join(' · ')}
+                  </Dialog.Description>
+                </>
+              )}
               {index === 0 && (
-                <div className="guide-grid">
-                  {['', ...LANGS].map((code) => (
-                    <button
-                      type="button"
-                      key={code}
-                      lang={code || language}
-                      aria-pressed={(draft.language ?? '') === code}
-                      onClick={() => edit({ ...draft, language: code || null })}
-                    >
-                      {code ? langName(code, code) : t('lang.system')}
-                    </button>
-                  ))}
+                <div className="guide-choice">
+                  <Choice
+                    label={t('settings.app_language')}
+                    value={draft.language ?? ''}
+                    onChange={(code) => edit({ ...draft, language: code || null })}
+                    items={[
+                      { value: '', label: t('lang.system') },
+                      ...[...LANGS]
+                        .sort()
+                        .map((code) => ({ value: code, lang: code, label: langName(code, code) })),
+                    ]}
+                  />
                 </div>
               )}
               {index === 1 && (
-                <>
-                  {draft.sound !== 'System' && (
-                    <MicTest
-                      key={device?.id}
-                      device={draft.device}
-                      status={state.mic_check}
-                      t={t}
-                      heard={setHeard}
-                      checked={setChecked}
-                    />
-                  )}
-                  <div className="guide-devices">
-                    {devices.map((item) => (
-                      <button
-                        type="button"
-                        key={item.id}
-                        aria-pressed={item.active}
-                        onClick={() => {
-                          if (item.active) return;
-                          setHeard(false);
-                          setChecked(false);
-                          edit(applyAudioInputChoice(draft, item));
-                        }}
-                      >
-                        {item.label}
-                        {item.active && <IconCheck size={16} />}
-                      </button>
-                    ))}
-                  </div>
-                </>
+                <div className="guide-choice">
+                  <Choice
+                    label={t('device')}
+                    value={device?.id ?? ''}
+                    items={devices.map(({ id, label }) => ({ value: id, label }))}
+                    onChange={(id) => {
+                      const selected = devices.find((item) => item.id === id);
+                      if (!selected || selected.active) return;
+                      setChecked(false);
+                      setHeard(false);
+                      edit(applyAudioInputChoice(draft, selected));
+                    }}
+                  />
+                </div>
               )}
               {index === 2 && (
                 <>
@@ -430,7 +428,6 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
               )}
               <Button
                 disabled={blocked || unsaved}
-                data-secondary={(index === 1 && !checked && draft.sound !== 'System') || (index === 3 && !state.me && !own)}
                 onClick={() => (index === 4 ? void finish() : choose(pages[at + 1]))}
               >
                 {t(index === 4 ? 'guide.finish' : 'guide.next')}
@@ -446,36 +443,48 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
 function Scene({
   enabled,
   languages,
-  label,
+  t,
   source,
 }: {
   enabled: boolean;
   languages: string[];
-  label: string;
+  t: (key: Key) => string;
   source: string;
 }) {
-  const lines = Array.from(new Set([source, ...languages]));
+  const { sentence, frame, still } = usePreviewClock();
+  const targets = languages.filter((lang) => lang !== source);
+  const original = previewFor(source, sentence);
+  const typed = revealSample(original, (frame + 1) / 24);
+  const wave = [
+    0.18, 0.35, 0.84, 0.62, 0.22, 0.4, 0.96, 0.67, 0.43, 0.21, 0.28, 0.58, 0.34, 0.15, 0.26, 0.49, 0.74, 0.95,
+    0.59, 0.31,
+  ];
   return (
-    <div className="guide-scene">
-      <small>{label}</small>
-      <div className="guide-wave" aria-hidden>
-        {Array.from({ length: LEVEL_BARS_COUNT }, (_, n) => (
-          <i key={n} style={{ animationDelay: -(n * 0.37) + 's' }} />
-        ))}
+    <div className="guide-scene" aria-label={t('guide.sample')} role="img">
+      <div className="guide-scene-header" aria-hidden>
+        <i className="guide-dot" />
+        {t('status.Recording')}
+        <small>{t('guide.sample')}</small>
+        <VoiceWave className="guide-wave" level={wave[frame % wave.length]} />
       </div>
-      {enabled && (
-        <div key={lines.join('|')}>
-          {lines.map((lang, i) => (
-            <div
-              key={lang}
-              lang={lang}
-              dir="auto"
-              className="guide-example"
-              style={{ animationDelay: i * 0.72 + 's' }}
-            >
-              {previewFor(lang).tail}
+      {enabled ? (
+        <div className="guide-lines" aria-hidden>
+          <div className="guide-original" lang={source} dir="auto" data-typing={typed !== original}>
+            {typed}
+          </div>
+          {targets.map((lang, i) => (
+            <div key={lang} className="guide-example" data-visible={still || frame >= 29 + i * 6}>
+              <b>{lang.toUpperCase()}</b>
+              <span lang={lang} dir="auto">
+                {previewFor(lang, sentence)}
+              </span>
             </div>
           ))}
+        </div>
+      ) : (
+        <div className="guide-local">
+          <IconCheck size={18} />
+          {t('guide.local')}
         </div>
       )}
     </div>
@@ -486,12 +495,14 @@ function MicTest({
   device,
   status,
   t,
+  detected,
   heard,
   checked,
 }: {
   device: string | null;
   status?: string;
   t: (key: Key) => string;
+  detected: boolean;
   heard: (v: boolean) => void;
   checked: (v: boolean) => void;
 }) {
@@ -500,8 +511,9 @@ function MicTest({
   const level = useSource(levelSource);
   const prior = useRef(level);
   const [showLink, setShowLink] = useState(true);
-  const [bars, setBars] = useState(() => levelBarHeights(level, true));
+  const [strength, setStrength] = useState(0);
   const running = status === 'checking';
+  const fresh = useFreshLevel(level, running);
   useEffect(
     () => () => {
       if (active.current) void send({ do: 'MicCheck', on: false, device: null });
@@ -514,31 +526,52 @@ function MicTest({
     checked(true);
     samples.current = level.rms > QUIET_RMS ? samples.current + 1 : 0;
     if (samples.current >= 6) heard(true);
-    setBars((prev) => levelBarHeights(level, false, prev));
+    setStrength(barScale(level.rms));
   }, [level, running, heard, checked]);
   return (
     <>
-      <div className="guide-wave" aria-hidden>
-        {bars.map((v, i) => (
-          <i key={i} style={{ transform: 'scaleY(' + v + ')' }} />
-        ))}
+      <div className="guide-microphone" data-live={running} aria-hidden>
+        <span
+          className="guide-ring"
+          style={{
+            transform: 'scale(' + (1 + Math.max(0, (fresh ? strength : 0) - barScale(0)) * 0.28) + ')',
+          }}
+        />
+        <IconMicrophone size={44} stroke={1.7} />
+        {detected && (
+          <span className="guide-heard">
+            <IconCheck size={20} />
+          </span>
+        )}
       </div>
+      <VoiceWave className="guide-wave" active={fresh} level={strength} />
+      <Dialog.Title aria-live="polite">{t(detected ? 'guide.heard' : 'device')}</Dialog.Title>
+      <Dialog.Description>{t('guide.test')}</Dialog.Description>
       <Button
-        variant={running ? 'ghost' : 'primary'}
+        variant="ghost"
         onClick={() => {
           active.current = !running;
           samples.current = 0;
           prior.current = level;
-          if (!running) { checked(false); heard(false); }
-          setBars(levelBarHeights(level, true));
+          if (!running) {
+            checked(false);
+            heard(false);
+          }
+          setStrength(0);
           void send({ do: 'MicCheck', on: !running, device: running ? null : device });
         }}
       >
         {t(running ? 'stop' : 'guide.allow')}
       </Button>
-      {status && !running && <p role="alert">{status === 'audio.mic.denied' ? t('guide.denied') : (t(('code.' + status) as Key) || status)}</p>}
+      {status && !running && (
+        <p role="alert">
+          {status === 'audio.mic.denied' ? t('guide.denied') : t(('code.' + status) as Key) || status}
+        </p>
+      )}
       {status === 'audio.mic.denied' && showLink && (
-        <Button variant="ghost" onClick={() => void microphoneSettings().then(setShowLink)}>{t('guide.settings')}</Button>
+        <Button variant="ghost" onClick={() => void microphoneSettings().then(setShowLink)}>
+          {t('guide.settings')}
+        </Button>
       )}
     </>
   );

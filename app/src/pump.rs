@@ -185,6 +185,7 @@ struct PumpState<S> {
     frame_seq: u64,
     session_seq: u64,
     level_seq: u64,
+    menu_second: Option<u32>,
     progress_seq: u64,
     water_seq: u64,
     stats_seq: u64,
@@ -207,6 +208,7 @@ impl<S: Sink> PumpState<S> {
             frame_seq: 0,
             session_seq: 0,
             level_seq: 0,
+            menu_second: None,
             progress_seq: 0,
             water_seq: 0,
             stats_seq: 0,
@@ -311,6 +313,15 @@ impl<S: Sink> PumpState<S> {
             return;
         }
         self.level_seq = seq;
+        let second = level.at_ms.map(|ms| ms / 1_000);
+        if second != self.menu_second {
+            self.menu_second = second;
+            if second.is_some()
+                && let CaptionOutput::Native(refresh) = &self.output
+            {
+                refresh();
+            }
+        }
         self.push_event(Event::Signal(Stamped { seq, signal: Signal::Level(level) }));
     }
 

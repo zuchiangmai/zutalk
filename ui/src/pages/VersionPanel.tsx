@@ -116,11 +116,10 @@ export function UpdateMenu(props: UpdateProps) {
         }
       }}>
       <button type="button" ref={trigger} className="update-trigger" aria-expanded={open}
-        aria-controls={open ? id : undefined} data-ready={Boolean(version)}
-        title={title} onClick={() => setOpen(!open)}>
-        <Icon name={working ? 'refresh' : version ? 'download' : 'info'} />
-        <span>{label()}</span>
-        {!version && !working && state.version && <span className="num">v{state.version}</span>}
+        aria-controls={open ? id : undefined} data-ready={Boolean(version)} data-working={working}
+        aria-label={label()} title={label()} onClick={() => setOpen(!open)}>
+        <Icon name={working ? 'refresh' : 'update'} />
+        {!working && (version || state.version) && <span className="num">v{version || state.version}</span>}
       </button>
       {open && (
         <section id={id} className="update-pop" aria-label={title}>
