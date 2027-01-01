@@ -257,3 +257,26 @@ macro_rules! __event {
         )
     }};
 }
+
+/// Only fixed operational errors may leave a device. Never forward arbitrary notices or identifiers.
+pub const REPORTABLE_ERRORS: &[&str] = &[
+    "audio.closed",
+    "audio.format",
+    "audio.thread",
+    "audio.mic.busy",
+    "audio.mic.gone",
+    "audio.mic.none",
+    "audio.system.lost",
+    "audio.system.open",
+    "audio.silent",
+    "disk",
+    "settings",
+    "transcription.failed",
+    "keys.store",
+    "update.failed",
+    "diagnose",
+    "city.transcription.failed",
+    "audio.file.codec",
+    "audio.file.format",
+    "audio.file.open",
+];

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { IconLayoutSidebarLeftExpand, IconPlus, IconSearch, IconSettings } from '@tabler/icons-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { LibraryFilter } from '$proto/LibraryFilter';
 import {
   clock,
@@ -21,6 +22,7 @@ import {
   send,
   sessionSource,
   setOverlay,
+  setTheme,
   setVenueSelected,
   stateSource,
   t,
@@ -35,6 +37,9 @@ import { activeStyle, updateActiveStyle } from '../captions/style';
 import { Icon } from '../ds/icons';
 import { Pill } from '../ds/primitives';
 import { CaptionScenesPage } from '../pages/CaptionScenesPanel';
+import { UpdateMenu } from '../pages/VersionPanel';
+import { GettingStarted, guideSeen, rememberGuide } from '../pages/GettingStarted';
+import { identitySheetSource } from '../bus/identity';
 import { HomePage } from '../pages/HomePage';
 import { HostPage } from '../pages/HostPage';
 import { IdentitySheet } from '../pages/IdentitySheet';
@@ -45,7 +50,8 @@ import { OutboundPage } from '../pages/OutboundPage';
 import { ReaderPage } from '../pages/ReaderPage';
 import { ResultPage } from '../pages/ResultPage';
 import { SettingsPage } from '../pages/SettingsPage';
-import { captionLimit, lowQuotaMinutes } from '../bus/quota';
+import { cloudCaptions } from '../bus/captionSetup';
+import { lowQuotaMinutes } from '../bus/quota';
 import { VenuePage } from '../pages/VenuePage';
 import { CommandPalette } from './CommandPalette';
 import { HealthOverlayConnected } from './HealthOverlay';
@@ -95,9 +101,27 @@ export function Shell() {
   const route = useSource(routeSource);
   const notices = useSource(noticesSource);
   const theme = useSource(resolvedThemeSource);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const previousTheme = useRef(theme);
+  useLayoutEffect(() => {
+    const shell = shellRef.current;
+    if (!shell || previousTheme.current === theme) return;
+    previousTheme.current = theme;
+    shell.classList.add('theme-changing');
+    void shell.offsetWidth;
+    shell.classList.remove('theme-changing');
+  }, [theme]);
   const overlayOpen = useSource(overlaySource);
   useSource(langSource);
 
+  const [guide, setGuide] = useState<'auto' | 'fresh' | 'open' | 'off'>(() => guideSeen() ? 'off' : 'auto');
+  const identitySheet = useSource(identitySheetSource);
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem('zutalk.sidebar.hidden') === '1'; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('zutalk.sidebar.hidden', collapsed ? '1' : '0'); } catch { return; }
+  }, [collapsed]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [dropHover, setDropHover] = useState(false);
   const dragDepthRef = useRef(0);
@@ -106,7 +130,7 @@ export function Shell() {
   const inSettings = isSettingsRoute(route);
   const diagnosticsVisible = overlayOpen || (route.page === 'settings' && route.section === 'system');
   const venueCapturing = state?.venue.phase === 'Capturing';
-  const resetAt = state && captionLimit(state, nowMs) === 'daily' ? state.quota?.resets_at : null;
+  const resetAt = state?.quota && state.quota.resets_at > nowMs ? state.quota.resets_at : null;
 
   const tzOffsetMin = useMemo(() => -new Date().getTimezoneOffset(), []);
   const recentQuery = useQuery({
@@ -141,9 +165,16 @@ export function Shell() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || identitySheet !== 'closed' || document.querySelector('.guide-dialog')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
+      } else if ((e.metaKey || e.ctrlKey) && (e.key === '\\' || e.key.toLowerCase() === 'b')
+        && !(e.target instanceof Element && e.target.closest('input, textarea, [contenteditable], [role="dialog"], [role="listbox"]'))
+        && !inSettings && route.page !== 'venue'
+        && !paletteOpen && !overlayOpen) {
+        e.preventDefault();
+        setCollapsed(previous => !previous);
       } else if (e.altKey && e.key.toLowerCase() === 'h') {
         e.preventDefault();
         toggleOverlay();
@@ -155,7 +186,7 @@ export function Shell() {
         if (
           !(
             target instanceof Element &&
-            target.closest('input, textarea, select, [role="dialog"], [role="menu"]')
+            target.closest('input, textarea, select, [role="dialog"], [role="menu"], [role="listbox"], [aria-expanded="true"]')
           )
         ) {
           e.preventDefault();
@@ -165,7 +196,7 @@ export function Shell() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [inSettings, paletteOpen]);
+  }, [inSettings, paletteOpen, identitySheet, overlayOpen, route.page]);
 
   useEffect(() => {
     return listenFileDrop(setDropHover, (input) => {
@@ -252,6 +283,22 @@ export function Shell() {
 
   const importing = progress.imports.length > 0 || progress.queued_imports > 0;
   const venueRunning = Boolean(state && state.venue.phase !== 'Off');
+  const guideAllowed = !session && !importing && !venueRunning && host.is === 'Idle' && !overlayOpen && !paletteOpen;
+  const eligible = Boolean(state?.first_run && !state.me && !state.local_shelf.recordings
+    && !state.setup.venue.enabled && route.page === 'home' && recentQuery.data?.rows.length === 0);
+  useLayoutEffect(() => {
+    if (!guideAllowed && (guide === 'open' || guide === 'fresh')) setGuide('off');
+    if (guide === 'auto' && eligible && guideAllowed && identitySheet === 'closed') setGuide('fresh');
+  }, [guide, eligible, guideAllowed, identitySheet]);
+  useEffect(() => {
+    if (!state?.version || state.first_run || state.setup.error_reporting != null) return;
+    try {
+      if (localStorage.getItem('zutalk.reports.v1')) return;
+      localStorage.setItem('zutalk.reports.v1', 'shown');
+      say('reports.notice');
+    } catch { return; }
+  }, [state?.version, state?.first_run, state?.setup.error_reporting]);
+  const showGuide = guideAllowed && (guide === 'open' || guide === 'fresh');
   const onVenuePage = !inSettings && route.page === 'venue';
   const venueFullWindow = onVenuePage;
   const venueSpaceName =
@@ -262,11 +309,12 @@ export function Shell() {
       : (state?.venue.elapsed_ms ?? 0);
   const homeVenueCity =
     route.page === 'home' && Boolean(state?.setup.venue.enabled) && venueSelected
-      ? state?.setup.venue.city || state?.setup.city || 'zuchiangmai.com'
+      ? state?.setup.venue.city || null
       : null;
 
   return (
     <div
+      ref={shellRef}
       className="zt zt-shell"
       data-theme={theme}
       data-page={route.page}
@@ -296,16 +344,39 @@ export function Shell() {
           route={route}
           me={state?.me ?? null}
           handle={state?.handle ?? null}
-          hasUpdate={hasUpdate}
+          updateMenu={!collapsed && state && (
+            <UpdateMenu state={state} recording={session !== null} importing={importing}
+              onCheckUpdate={() => void send({ do: 'CheckUpdate' })}
+              onUpdate={() => void send({ do: 'Update' })} />
+          )}
           nowMs={nowMs}
           onGo={go}
           onImport={() => void importFiles()}
+          collapsed={collapsed}
+          onCollapse={() => setCollapsed(true)}
           onOpenSearch={() => setPaletteOpen(true)}
           onOpenIdentity={() => openIdentitySheet('ask')}
         />
       )}
 
       <main className="main">
+        {collapsed && !inSettings && !venueFullWindow && (
+          <div className="compact-nav">
+            <button type="button" className="icon-btn" aria-label={t('nav.expand')} title={t('nav.expand') + ' (⌘B / Ctrl+B)'} onClick={() => setCollapsed(false)}>
+              <IconLayoutSidebarLeftExpand size={19} />
+            </button>
+            <button type="button" className="icon-btn" aria-label={t('search')} title={t('search')} onClick={() => setPaletteOpen(true)}>
+              <IconSearch size={18} />
+            </button>
+            <button type="button" className="icon-btn" aria-label={t('nav.new')} title={t('nav.new')} onClick={() => go({ page: 'home' })}>
+              <IconPlus size={18} />
+            </button>
+            <span className="spacer" />
+            <button type="button" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')} onClick={() => go({ page: 'settings' })}>
+              <IconSettings size={18} />
+            </button>
+          </div>
+        )}
         {captionsClickThrough && (
           <div className="pass-unlock-bar" role="status">
             <Icon name="info" size="s" />
@@ -321,11 +392,8 @@ export function Shell() {
             host={host}
             session={session}
             liveElapsedMs={liveElapsedMs}
-            update={state?.update ?? null}
-            recording={session !== null || importing || venueRunning}
             venueCity={homeVenueCity}
-            lowQuotaMinutes={state?.setup.shown.length ? lowQuotaMinutes(state, nowMs) : null}
-            onUpdate={() => void send({ do: 'Update' })}
+            lowQuotaMinutes={state && cloudCaptions(state.setup, venueRunning || Boolean(state.setup.venue.enabled && venueSelected && route.page === 'home')) ? lowQuotaMinutes(state, nowMs) : null}
             onGoLive={() => go({ page: 'live' })}
             onStopOutbound={() => void send({ do: 'StopOutbound' })}
             onCancelHost={() => void send({ do: 'HostCancel' })}
@@ -354,6 +422,17 @@ export function Shell() {
                   <span>{t('venue.stop')}</span>
                 </Pill>
               </>
+            )}
+            {route.page === 'home' && !venueRunning && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={t(theme === 'dark' ? 'theme.light' : 'theme.dark')}
+                aria-label={t(theme === 'dark' ? 'theme.light' : 'theme.dark')}
+                onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              >
+                <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+              </button>
             )}
           </TopBar>
         )}
@@ -384,7 +463,7 @@ export function Shell() {
         ) : route.page === 'knowledge' ? (
           <KnowledgePage initialTopicId={route.topicId} embedded />
         ) : (
-          <SettingsPage section={route.section ?? 'account'} nowMs={nowMs} />
+          <SettingsPage section={route.section ?? 'general'} nowMs={nowMs} onGuide={guideAllowed ? () => setGuide('open') : undefined} />
         )}
 
         <NoticeToast
@@ -405,6 +484,12 @@ export function Shell() {
       />
 
       <IdentitySheet />
+      {state && showGuide && (
+        <GettingStarted state={state} fresh={guide === 'fresh'}
+          dismiss={() => { rememberGuide(); setGuide('off'); }}
+          save={setup => send({ do: 'Setup', setup })}
+        />
+      )}
 
       {overlayOpen && (
         <HealthOverlayConnected

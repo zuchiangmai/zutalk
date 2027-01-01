@@ -11,6 +11,8 @@ import type { Status } from '$proto/Status';
 import { EMPTY } from '../dev/mock';
 import { EMPTY_PROGRESS, resetChannel, startBus, type Bus } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
+import { menuPlacement } from '../src/ds/useAnchoredMenu';
+import { UpdateMenu } from '../src/pages/VersionPanel';
 import { HomeView } from '../src/pages/HomePage';
 import { LiveCaptions } from '../src/pages/LiveCaptions';
 import { RecordingMonitor } from '../src/pages/RecordingMonitor';
@@ -42,6 +44,37 @@ afterEach(() => {
   restoreDom();
 });
 
+describe('Home updates', () => {
+  const props = { recording: false, importing: false, onUpdate: vi.fn(), onCheckUpdate: vi.fn() };
+
+  it('shows the local changelog without claiming an online check, and returns focus', () => {
+    render(<UpdateMenu {...props} state={{ ...EMPTY, version: '0.9.40', update: null, update_status: { is: 'Disabled' } }} />);
+    const button = screen.getByRole('button', { name: /Version & updates/ });
+    fireEvent.click(button);
+    expect(screen.getByText(/continuous agenda/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Check for updates' })).toBeNull();
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Close' }), { key: 'Escape' });
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('shows release notes as text and requires an explicit restart after recording', () => {
+    const state: State = { ...EMPTY, update: '0.9.42', update_status: { is: 'Ready', version: '0.9.42' },
+      update_notes: '<b>Faster search</b>', restart_busy: false };
+    const { rerender } = render(<UpdateMenu {...props} recording state={state} />);
+    fireEvent.click(screen.getByRole('button', { name: /0.9.42/ }));
+    expect(screen.getByText('<b>Faster search</b>')).toBeTruthy();
+    const restart = screen.getByRole('button', { name: /Restart to update/ }) as HTMLButtonElement;
+    expect(restart.disabled).toBe(true);
+    expect(props.onUpdate).not.toHaveBeenCalled();
+    rerender(<UpdateMenu {...props} state={state} />);
+    fireEvent.click(restart);
+    expect(props.onUpdate).toHaveBeenCalledTimes(1);
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByText('<b>Faster search</b>')).toBeNull();
+  });
+});
+
 describe('HomeView', () => {
   const baseState: State = {
     ...EMPTY,
@@ -67,6 +100,46 @@ describe('HomeView', () => {
     move_old: { id: 'old-1', step: 'moving', done: 41, of: 175 },
   };
 
+  it('keeps all three menus below their rows at default size and flips near the lower edge', () => {
+    for (const bottom of [395, 448, 501]) {
+      const box = { top: bottom - 52, bottom, right: 851 };
+      const placed = menuPlacement(box, 340, { width: 1000, height: 688 });
+      expect(placed.up).toBe(false);
+      expect(placed.left).toBe(511);
+      expect(placed.inset).toBe(bottom + 6);
+      expect(placed.inset + placed.height).toBe(676);
+    }
+    const above = menuPlacement({ top: 376, bottom: 428, right: 380 }, 356, { width: 380, height: 480 });
+    expect(above).toEqual({ up: true, left: 12, height: 358, inset: 110 });
+  });
+
+  it('opens one panel, navigates input choices without changing them, and restores focus', () => {
+    const onSetup = vi.fn();
+    render(<HomeView state={baseState} progress={progress} session={null} onStart={vi.fn()}
+      onSetup={onSetup} onOpenSettings={vi.fn()} onGoLive={vi.fn()} onImport={vi.fn()} />);
+    const languages = screen.getByRole('button', { name: 'Languages' });
+    const audio = screen.getByRole('button', { name: 'Audio input' });
+    fireEvent.click(languages);
+    fireEvent.keyDown(audio, { key: 'ArrowDown' });
+    expect(languages.getAttribute('aria-expanded')).toBe('false');
+    const menu = screen.getByRole('menu', { name: 'Audio input' });
+    expect(audio.getAttribute('aria-controls')).toBe(menu.id);
+    const choices = screen.getAllByRole('menuitemradio');
+    expect(document.activeElement).toBe(choices[0]);
+    fireEvent.keyDown(choices[0], { key: 'End' });
+    expect(document.activeElement).toBe(choices.at(-1));
+    fireEvent.keyDown(menu, { key: 'Home' });
+    fireEvent.keyDown(menu, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(choices[1]);
+    expect(choices[0].getAttribute('aria-checked')).toBe('true');
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    expect(document.activeElement).toBe(audio);
+    expect(onSetup).not.toHaveBeenCalled();
+    fireEvent.click(languages);
+    fireEvent.pointerDown(document.body);
+    expect(languages.getAttribute('aria-expanded')).toBe('false');
+  });
+
   it('respects daily resets and own keys without blocking audio recording', () => {
     const props = { session: null, progress, onStart: vi.fn(), onSetup: vi.fn(), onImport: vi.fn(),
       onGoLive: vi.fn(), onOpenSettings: vi.fn(), onOpenQuota: vi.fn() };
@@ -80,6 +153,22 @@ describe('HomeView', () => {
     expect(screen.queryByRole('button', { name: 'Check Quota' })).toBeNull();
     rerender(<HomeView {...props} state={{ ...account, keys: [['soniox', 'Own']], left: 0 }} nowMs={9999} />);
     expect(screen.queryByRole('button', { name: 'Check Quota' })).toBeNull();
+  });
+
+  it('turns off personal cloud captions without discarding languages or venue preferences', () => {
+    const props = { session: null, progress, onStart: vi.fn(), onSetup: vi.fn(), onImport: vi.fn(),
+      onGoLive: vi.fn(), onOpenSettings: vi.fn() };
+    const { rerender } = render(<HomeView {...props} state={baseState} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Languages' }));
+    const toggle = screen.getByRole('button', { name: 'Cloud captions' });
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(toggle);
+    expect(props.onSetup).toHaveBeenCalledWith({ ...baseState.setup, record_only: true });
+    rerender(<HomeView {...props} state={{ ...baseState, setup: props.onSetup.mock.calls[0]![0] }} />);
+    expect(screen.queryByText(/send audio and selected context/)).toBeNull();
+    expect(screen.getByText('Record audio only')).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(props.onSetup).toHaveBeenLastCalledWith(baseState.setup);
   });
 
   it('starts recording, updates unified languages/sound/device setup, imports, and shows 0.8 migration status', () => {
@@ -109,13 +198,13 @@ describe('HomeView', () => {
     expect(onStart).toHaveBeenCalledTimes(1);
 
     const languages = screen.getByRole('button', { name: 'Languages' });
-    expect(languages.textContent).toBe('中文 · English');
+    expect(languages.getAttribute('aria-describedby')).toBe(screen.getByText('中文 · English').id);
     expect(languages.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('button', { name: 'Add to Captions' })).toBeNull();
     expect(screen.getByText('30 days')).toBeTruthy();
     fireEvent.click(languages);
     fireEvent.click(screen.getByRole('button', { name: 'Add to Captions' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'ไทย' }));
+    fireEvent.click(screen.getByRole('option', { name: 'ไทย' }));
     expect(onSetup).toHaveBeenCalledWith(
       expect.objectContaining({ spoken: ['zh', 'en'], shown: ['zh', 'en', 'th'] }),
     );
@@ -127,7 +216,7 @@ describe('HomeView', () => {
 
     onSetup.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Add to Spoken languages' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: '日本語' }));
+    fireEvent.click(screen.getByRole('option', { name: '日本語' }));
     expect(onSetup).toHaveBeenCalledWith(
       expect.objectContaining({ spoken: ['zh', 'en', 'ja'], shown: ['zh', 'en'] }),
     );
@@ -200,9 +289,9 @@ describe('HomeView', () => {
     );
 
     const summary = screen.getByRole('button', { name: 'Languages' });
-    expect(summary.textContent).toBe('Auto-detect → 中文');
+    expect(summary.getAttribute('aria-describedby')).toBe(screen.getByText('Auto-detect → 中文').id);
     fireEvent.click(summary);
-    expect(screen.getByText('Auto')).toBeTruthy();
+    expect(screen.getByText('Auto-detect')).toBeTruthy();
     const lastShown = screen.getByRole('button', { name: '中文' }) as HTMLButtonElement;
     expect(lastShown.disabled).toBe(true);
     fireEvent.click(lastShown);
@@ -474,9 +563,9 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
   const liveProps = () => ({
     level: { rms: 550, peak: 3100, at_ms: 4_380_000 },
     notes: [], elapsedMs: 4_380_000, captionsOpen: false, host: { is: 'Idle' } as const,
-    update: null, signedIn: true, onPause: vi.fn(), onResume: vi.fn(), onStop: vi.fn(),
+    signedIn: true, onPause: vi.fn(), onResume: vi.fn(), onStop: vi.fn(),
     onReconnect: vi.fn(), onToggleCaptions: vi.fn(), onAddNote: vi.fn(), onRemoveNote: vi.fn(),
-    onUpdate: vi.fn(), onOpenSettings: vi.fn(), onRefreshQuota: vi.fn(),
+    onOpenSettings: vi.fn(), onRefreshQuota: vi.fn(),
   });
 
   const cut = (why: string, health: 'Dead' | 'Stalled' = 'Dead'): Frame => ({
@@ -507,6 +596,12 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
       expect(props.onReconnect).not.toHaveBeenCalled();
       rerender(<LiveView {...props} session={makeSession({ is: 'AudioOnly', why })} frame={cut(why)}
         quotaMs={3_600_000} />);
+      if (why.endsWith('daily')) {
+        expect(screen.queryByText(/1:00:00/)).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Resume Captions' })).toBeNull();
+        rerender(<LiveView {...props} session={makeSession({ is: 'AudioOnly', why })} frame={cut(why)}
+          quotaMs={3_600_000} dailyBlocked={false} />);
+      }
       expect(screen.getByText(/1:00:00/)).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: 'Resume Captions' }));
       expect(props.onReconnect).toHaveBeenCalledOnce();
@@ -770,7 +865,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         elapsedMs={65_000}
         captionsOpen={false}
         host={{ is: 'Idle' }}
-        update={null}
         onPause={onPause}
         onResume={onResume}
         onStop={vi.fn()}
@@ -778,7 +872,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         onToggleCaptions={vi.fn()}
         onAddNote={vi.fn()}
         onRemoveNote={vi.fn()}
-        onUpdate={vi.fn()}
       />,
     );
 
@@ -792,7 +885,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
           elapsedMs={65_000}
           captionsOpen={false}
           host={{ is: 'Idle' }}
-          update={null}
           onPause={onPause}
           onResume={onResume}
           onStop={vi.fn()}
@@ -800,7 +892,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
           onToggleCaptions={vi.fn()}
           onAddNote={vi.fn()}
           onRemoveNote={vi.fn()}
-          onUpdate={vi.fn()}
         />,
       );
       expect(screen.getByRole('status').textContent).toBe(expectedText);
@@ -822,7 +913,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
       elapsedMs: 12_000,
       captionsOpen: false,
       host: { is: 'Idle' as const },
-      update: null,
       initialNotesOpen: true,
       onPause: vi.fn(),
       onResume: vi.fn(),
@@ -831,7 +921,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
       onToggleCaptions: vi.fn(),
       onAddNote,
       onRemoveNote: vi.fn(),
-      onUpdate: vi.fn(),
     };
 
     const { container, rerender } = render(<LiveView {...props} frame={makeFrame(12_000, 'Chapter three begins')} />);
@@ -895,7 +984,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         elapsedMs={5_000}
         captionsOpen={false}
         host={{ is: 'Idle' }}
-        update={null}
         transcriptLines={[]}
         shownLangs={['zh']}
         signedIn={false}
@@ -906,7 +994,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         onToggleCaptions={vi.fn()}
         onAddNote={vi.fn()}
         onRemoveNote={vi.fn()}
-        onUpdate={vi.fn()}
         onSignIn={onSignIn}
       />,
     );
@@ -925,7 +1012,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         elapsedMs={36_000}
         captionsOpen={false}
         host={{ is: 'Idle' }}
-        update={null}
         transcriptLines={lines}
         shownLangs={['zh']}
         onPause={vi.fn()}
@@ -935,7 +1021,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         onToggleCaptions={vi.fn()}
         onAddNote={vi.fn()}
         onRemoveNote={vi.fn()}
-        onUpdate={vi.fn()}
       />,
     );
 
@@ -1077,7 +1162,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         elapsedMs={5_000}
         captionsOpen={false}
         host={{ is: 'Idle' }}
-        update={null}
         signedIn
         onPause={vi.fn()}
         onResume={vi.fn()}
@@ -1086,7 +1170,6 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
         onToggleCaptions={vi.fn()}
         onAddNote={vi.fn()}
         onRemoveNote={vi.fn()}
-        onUpdate={vi.fn()}
         onOpenSettings={onOpenSettings}
       />,
     );

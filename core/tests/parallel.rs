@@ -429,13 +429,26 @@ fn unit_contracts_for_quota_polling_serde_and_refine_limit() {
         resets_at: 2_000,
         services: vec![ServiceQuota { service: "soniox".into(), used: 0, limit: 0, remaining: 0 }],
         max_async_per_user: None,
+        micros_per_second: None,
+        ..Quota::default()
     };
     assert!(!is_exhausted(&zero_limit_quota, zutalk_core::id::keys::Service::Soniox, 1_000));
 
-    let val = Value::Map(pol_quota_map(42_000, 3));
+    let mut fields = pol_quota_map(42_000, 3);
+    fields.insert("microsPerSecond".into(), Value::Int(125));
+    fields.insert("grantLeft".into(), Value::Int(10000));
+    fields.insert("monthlyLeft".into(), Value::Int(32000));
+    fields.insert("heldMicros".into(), Value::Int(9000));
+    fields.insert("grantExpiresAt".into(), Value::Int(60000));
+    let val = Value::Map(fields);
     let (left, parsed) = parse_zu_svc(&val).expect("parse zu-svc quota");
     assert_eq!(left, 42_000);
     assert_eq!(parsed.max_async_per_user, Some(3));
+    assert_eq!(parsed.micros_per_second, Some(125));
+    assert_eq!(
+        (parsed.monthly_left, parsed.grant_left, parsed.held_micros, parsed.grant_expires_at),
+        (Some(32000), Some(10000), Some(9000), Some(60000))
+    );
 
     assert_eq!(refine_limit_for(From::Own, Some(&parsed)), REFINE_OWN_JOBS);
     assert_eq!(refine_limit_for(From::Granted, None), REFINE_CITY_DEFAULT_JOBS);
@@ -1562,10 +1575,12 @@ async fn remove_during_transcription(before_reply: bool) {
     app.wait_library(|rows| rows.iter().all(|r| r.id != rec_id)).await;
 
     let clean_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while deleted.lock().expect("deleted lock").len() < 2 {
+    let journal = data.join("tape").join(&rec_id).join(zutalk_core::ai::write::Journal::FILE);
+    while deleted.lock().expect("deleted lock").len() < 2 || journal.exists() {
         assert!(
             tokio::time::Instant::now() < clean_deadline,
-            "remote DELETE requests did not arrive on cancel: {:?}",
+            "cancellation incomplete (journal present: {}): {:?}",
+            journal.exists(),
             deleted.lock().expect("deleted lock")
         );
         tokio::time::sleep(Duration::from_millis(20)).await;

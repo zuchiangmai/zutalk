@@ -1,12 +1,9 @@
-//! Plaintext `.ogg` spooler, `< 50 ms` hot space switcher, privacy mic release, Ogg CRC crash
-//! recovery, and incremental 5-minute `tape/reel` background uploader for Venue Mode.
-//!
-//! Venue Mode writes standard unencrypted 16 kHz 32 kbps Ogg Opus segments under
-//! `<data>/venue-spool/<reel_key>/`, never touching `.tape2` encryption or the secret store.
+//! Authenticated local venue spool, Ogg crash recovery, and incremental city upload.
 
 use crate::capture::audio::{Hear, Hearing, Notice, Source};
 use crate::capture::clock::{Block, wall_ms};
 use crate::capture::codec::{self, Encoder, Format, OPUS_PACKETS_PER_BLOCK, named as named_format};
+use crate::capture::tape::{Pass, venue as sealed};
 use crate::capture::vad::{
     Phase as VadPhase, VAD_BLOCK_MS, Vad, VadGate, VadOp, local_minute_of_day,
 };
@@ -19,13 +16,14 @@ use crate::out::city::{self, CitySpace, Levels, ReelPart, ReelSpec, ReelState};
 use crate::rt::queue::{self, Fanout, Full, Rx, Tx};
 use crate::rt::signal::Register;
 use crate::rt::supervise::{End, Tree};
-use futures_util::stream;
+use zeroize::Zeroizing;
+
+use reqwest::Client;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use reqwest::{Body, Client};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -40,7 +38,7 @@ use zutalk_log::{info, warn};
 pub const VENUE_QUIET_START_DEFAULT_MIN: u16 = 23 * 60 + 30;
 /// Default local minute-of-day when Venue Mode exits overnight quiet hours (07:30 = 450).
 pub const VENUE_QUIET_END_DEFAULT_MIN: u16 = 7 * 60 + 30;
-/// Duration of each plaintext `.ogg` segment written to `venue-spool` (5 minutes).
+/// Duration of each encrypted `.ogg` segment written to `venue-spool` (5 minutes).
 pub const VENUE_PART_MS: u32 = 300_000;
 /// Hard disk ceiling on `<data>/venue-spool/` (8 GiB = ~550 hours of 32 kbps speech).
 pub const VENUE_SPOOL_MAX_BYTES: u64 = 8 * 1_024 * 1_024 * 1_024;
@@ -54,10 +52,6 @@ pub const VENUE_MAX_SPACES_ROWS: usize = 32;
 pub const VENUE_CMD_QUEUE_MSGS: usize = 64;
 /// Audio blocks buffered between the capture pump and `venue.capture` (16 seconds).
 pub const VENUE_AUDIO_QUEUE_BLOCKS: usize = 160;
-/// Streaming file-read chunks buffered between `venue.blob` and `reqwest` (2 × 64 KiB = 128 KiB).
-pub const VENUE_BLOB_QUEUE_CHUNKS: usize = 2;
-/// Chunk size read per disk read while streaming `.ogg` blobs to the city host (64 KiB).
-pub const VENUE_STREAM_CHUNK_BYTES: usize = 65_536;
 /// Periodic gate, pause-expiry, and elapsed-time check cadence in `venue.capture` (1 Hz).
 pub const VENUE_TICK_MS: u64 = 1_000;
 /// Initial retry wait when `venue.upload` encounters a transient network or 5xx error (2 seconds).
@@ -76,7 +70,7 @@ const OGG_GRANULE_RATE_HZ: u64 = 48_000;
 const MINUTES_PER_DAY: u16 = 1_440;
 /// Maximum valid UTC offset in minutes (±14 hours).
 const MAX_TZ_OFFSET_MIN: i32 = 14 * 60;
-/// Subdirectory under `<data>/` holding unencrypted `.ogg` segments awaiting city upload.
+/// Subdirectory under `<data>/` holding encrypted `.ogg` segments awaiting city upload.
 pub const VENUE_SPOOL_DIR: &str = "venue-spool";
 
 fn clone_source(source: &Source) -> Source {
@@ -263,6 +257,8 @@ impl SpoolPartMeta {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReelManifest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     pub reel_key: String,
     pub city: String,
     pub city_did: String,
@@ -289,7 +285,7 @@ impl ReelManifest {
             .count() as u32
     }
 
-    /// True when every part in `parts` has been uploaded and deleted from local disk.
+    /// True when every part has a durable upload acknowledgement.
     pub fn all_parts_uploaded(&self) -> bool {
         (0..self.parts.len()).all(|idx| idx < 64 && ((self.uploaded_mask >> idx) & 1) == 1)
     }
@@ -319,16 +315,60 @@ pub fn ogg_page_crc32(page: &[u8]) -> u32 {
     crc
 }
 
-/// Validates and truncates an unsealed `.ogg.part` file to its last CRC-valid Ogg audio page,
-/// stamps the Ogg EOS flag (`0x04`) with a fresh page CRC, renames it to `<stem>.ogg`, and
-/// returns `(duration_ms, Blob)` — or deletes the `.ogg.part` and returns `None` if no audio
-/// page survived before the crash.
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "venue.audio")
+}
+
+fn part_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    let reel =
+        path.parent().and_then(Path::file_name).and_then(|n| n.to_str()).ok_or_else(invalid)?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?;
+    let name = name.strip_suffix(".part").unwrap_or(name);
+    keys::derive("venue", &format!("{reel}/{name}")).map(Zeroizing::new).map_err(|_| invalid())
+}
+
+fn read_part(path: &Path, partial: bool) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > sealed::LIMIT_BYTES {
+        return Err(invalid());
+    }
+    let data = fs::read(path)?;
+    sealed::open(&data, &*part_key(path)?, partial, &Pass::City)
+}
+
+fn protect(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut writer = sealed::Writer::new(Vec::new(), &*part_key(path)?)?;
+    writer.write_all(bytes)?;
+    write_atomic(path, &writer.finish()?)
+}
+
+fn migrate_legacy(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > sealed::LIMIT_BYTES {
+        return Err(invalid());
+    }
+    if meta.len() < 4 && path.extension().is_some_and(|s| s == "part") {
+        return Ok(());
+    }
+    let mut prefix = [0; 4];
+    std::io::Read::read_exact(&mut File::open(path)?, &mut prefix)?;
+    if &prefix == b"OggS" {
+        protect(path, &fs::read(path)?)?;
+    }
+    Ok(())
+}
+
+/// Repairs an interrupted part without discarding an unreadable original.
 pub fn recover_ogg_part_file(part_path: &Path) -> io::Result<Option<(u32, PathBuf, Blob)>> {
-    let mut bytes = match fs::read(part_path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    if !part_path.try_exists()? {
+        return Ok(None);
+    }
+    migrate_legacy(part_path)?;
+    let partial = part_path.extension().is_some_and(|e| e == "part");
+    if partial && fs::metadata(part_path)?.len() < 4 {
+        return Ok(None);
+    }
+    let mut bytes = read_part(part_path, partial)?;
     let mut offset = 0usize;
     let mut page_idx = 0usize;
     let mut pre_skip_48k = 0u16;
@@ -379,10 +419,15 @@ pub fn recover_ogg_part_file(part_path: &Path) -> io::Result<Option<(u32, PathBu
     }
 
     let Some((last_start, valid_end, last_granule)) = last_audio_page else {
-        let _ = fs::remove_file(part_path); // dropped: empty or header-only partial file discarded on crash recovery
-        return Ok(None);
+        if partial && offset == bytes.len() && page_idx <= 2 {
+            return Ok(None);
+        }
+        return Err(invalid());
     };
 
+    if !partial && (valid_end != bytes.len() || bytes[last_start + 5] & 0x04 == 0) {
+        return Err(invalid());
+    }
     bytes.truncate(valid_end);
     bytes[last_start + 5] |= 0x04;
     let eos_crc = ogg_page_crc32(&bytes[last_start..valid_end]).to_le_bytes();
@@ -392,13 +437,20 @@ pub fn recover_ogg_part_file(part_path: &Path) -> io::Result<Option<(u32, PathBu
         part_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let final_name = file_name.strip_suffix(".part").unwrap_or(&file_name);
     let final_path = part_path.with_file_name(final_name);
-    write_atomic(&final_path, &bytes)?;
     if final_path != part_path {
-        let _ = fs::remove_file(part_path); // dropped: superseded `.ogg.part` removed once `.ogg` is synced
+        if final_path.try_exists()? {
+            if read_part(&final_path, false)? != bytes {
+                return Err(invalid());
+            }
+        } else {
+            protect(&final_path, &bytes)?;
+        }
+        fs::remove_file(part_path)?;
     }
 
     let net_granules = last_granule.saturating_sub(u64::from(pre_skip_48k));
-    let dur_ms = ((net_granules * 1_000) / OGG_GRANULE_RATE_HZ).max(VAD_BLOCK_MS) as u32;
+    let dur_ms =
+        ((net_granules.saturating_mul(1_000)) / OGG_GRANULE_RATE_HZ).max(VAD_BLOCK_MS) as u32;
     let blob = Blob {
         cid: Cid::of(Codec::Raw, &bytes),
         mime: "audio/ogg".into(),
@@ -427,15 +479,84 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-fn save_manifest(reel_dir: &Path, manifest: &ReelManifest) -> io::Result<()> {
-    let bytes =
-        serde_json::to_vec(manifest).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_atomic(&reel_dir.join("reel.json"), &bytes)
+static MANIFEST_IO: Mutex<()> = Mutex::new(());
+
+fn save_manifest(dir: &Path, m: &ReelManifest) -> io::Result<()> {
+    let bytes = serde_json::to_vec(m).map_err(io::Error::other)?;
+    write_atomic(&dir.join("reel.json"), &bytes)
 }
 
-fn load_manifest(reel_dir: &Path) -> io::Result<ReelManifest> {
-    let bytes = fs::read(reel_dir.join("reel.json"))?;
-    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+fn load_manifest(dir: &Path) -> io::Result<ReelManifest> {
+    let m: ReelManifest =
+        serde_json::from_slice(&fs::read(dir.join("reel.json"))?).map_err(io::Error::other)?;
+    if dir.file_name().and_then(|n| n.to_str()) != Some(&m.reel_key)
+        || m.parts.len() > city::REEL_PARTS_MAX
+        || m.parts
+            .iter()
+            .enumerate()
+            .any(|(idx, p)| p.n as usize != idx || part_index(&p.file_name) != Some(idx))
+    {
+        return Err(invalid());
+    }
+    Ok(m)
+}
+
+fn part_index(name: &str) -> Option<usize> {
+    let digits = name.strip_suffix(".ogg")?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn update_manifest(dir: &Path, change: impl FnOnce(&mut ReelManifest)) -> io::Result<ReelManifest> {
+    let _guard = MANIFEST_IO.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut latest = load_manifest(dir)?;
+    change(&mut latest);
+    save_manifest(dir, &latest)?;
+    Ok(latest)
+}
+
+fn checkpoint(dir: &Path, active: &ReelManifest) -> io::Result<()> {
+    update_manifest(dir, |latest| {
+        latest.parts.clone_from(&active.parts);
+        latest.end = latest.end.max(active.end);
+        if active.state == ReelState::Sealed {
+            latest.state = ReelState::Sealed;
+        }
+    })
+    .map(|_| ())
+}
+
+fn remove_empty(dir: &Path) -> io::Result<()> {
+    if !fs::read_dir(dir)?.all(|e| e.is_ok_and(|f| f.file_name() == "reel.json")) {
+        return Err(invalid());
+    }
+    fs::remove_file(dir.join("reel.json"))?;
+    fs::remove_dir(dir)
+}
+
+fn remove_synced(dir: &Path, manifest: &ReelManifest) -> io::Result<()> {
+    let _guard = MANIFEST_IO.lock().unwrap_or_else(PoisonError::into_inner);
+    let disk = load_manifest(dir)?;
+    if disk.state != ReelState::Sealed
+        || !disk.all_parts_uploaded()
+        || disk.parts != manifest.parts
+        || !disk.sealed_delivered
+    {
+        return Err(invalid());
+    }
+    for part in &disk.parts {
+        let file = dir.join(&part.file_name);
+        if file.try_exists()? {
+            fs::remove_file(file)?;
+        }
+    }
+    if fs::read_dir(dir)?.any(|item| !item.is_ok_and(|e| e.file_name() == "reel.json")) {
+        return Err(invalid());
+    }
+    fs::remove_file(dir.join("reel.json"))?;
+    fs::remove_dir(dir)
 }
 
 /// Total bytes currently stored under `<data>/venue-spool/`.
@@ -461,79 +582,107 @@ pub fn spool_bytes(spool_root: &Path) -> u64 {
     total
 }
 
-/// Scans `<data>/venue-spool/` on boot: recovers any interrupted `.ogg.part` files to their last
-/// valid Ogg page CRC, marks unsealed reels as `sealed`, and removes empty orphan directories.
-pub fn recover_spool(spool_root: &Path) -> u32 {
-    let Ok(entries) = fs::read_dir(spool_root) else {
-        return 0;
-    };
-    let mut recovered_reels = 0u32;
-    let mut dirs: Vec<PathBuf> =
-        entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
+/// Recovers interrupted and renamed parts. Unknown directories are never deleted.
+pub fn recover_spool(root: &Path) -> u32 {
+    recover_all(root, || {})
+}
 
-    for reel_dir in dirs {
-        let Ok(mut manifest) = load_manifest(&reel_dir) else {
-            let _ = fs::remove_dir_all(&reel_dir); // dropped: directory without readable reel.json cannot be signed
+fn recover_all(root: &Path, notice: impl Fn()) -> u32 {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return 0,
+        Err(_) => {
+            notice();
+            return 0;
+        }
+    };
+    let mut count = 0;
+    for item in entries {
+        let Ok(entry) = item else {
+            notice();
             continue;
         };
-        let mut touched = false;
-        if let Ok(children) = fs::read_dir(&reel_dir) {
-            let mut part_files: Vec<PathBuf> = children
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".ogg.part"))
-                })
-                .collect();
-            part_files.sort();
-            for part_path in part_files {
-                touched = true;
-                if let Ok(Some((dur, final_path, blob))) = recover_ogg_part_file(&part_path) {
-                    let file_name = final_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if !manifest.parts.iter().any(|p| p.file_name == file_name)
-                        && manifest.parts.len() < city::REEL_PARTS_MAX
-                    {
-                        let t0: u32 = manifest.parts.iter().map(|p| p.dur).sum();
-                        let n = manifest.parts.len() as u32;
-                        manifest.parts.push(SpoolPartMeta {
-                            n,
-                            file_name,
-                            cid: blob.cid.to_string(),
-                            size: blob.size,
-                            t0,
-                            dur,
-                            lv: String::new(),
-                        });
-                    }
-                }
-            }
-        }
-        if manifest.state != ReelState::Sealed {
-            touched = true;
-            manifest.state = ReelState::Sealed;
-            let total_dur_ms: i64 = manifest.parts.iter().map(|p| i64::from(p.dur)).sum();
-            manifest.end = manifest.end.max(manifest.start + total_dur_ms);
-        }
-        if manifest.parts.is_empty() {
-            let _ = fs::remove_dir_all(&reel_dir); // dropped: empty unsealed reel directory cleaned on boot
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        if touched && save_manifest(&reel_dir, &manifest).is_ok() {
-            recovered_reels += 1;
-            info!(
-                "venue.reel",
-                op = "recover",
-                why = "boot",
-                parts = manifest.parts.len() as u32,
-                ms = (manifest.end - manifest.start).max(0) as u64,
-            );
+        let dir = entry.path();
+        match recover_reel(&dir) {
+            Ok(true) => count += 1,
+            Ok(false) => {}
+            Err(_) => {
+                warn!("venue.reel", op = "recover", why = "failed", parts = 0u32, ms = 0u64);
+                notice();
+            }
         }
     }
-    recovered_reels
+    count
+}
+
+fn recover_reel(dir: &Path) -> io::Result<bool> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && (name.ends_with(".ogg") || name.ends_with(".ogg.part"))
+        {
+            migrate_legacy(&path)?;
+            files.push(path);
+        }
+    }
+    let mut m = load_manifest(dir)?;
+    let mut changed = m.state != ReelState::Sealed;
+    files.sort();
+    for file in files {
+        let name = file.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+        let final_name = name.strip_suffix(".part").unwrap_or(name);
+        if m.parts.iter().any(|p| p.file_name == final_name) {
+            if name != final_name && dir.join(final_name).is_file() {
+                let _verified = recover_ogg_part_file(&file)?;
+            }
+            continue;
+        }
+        if part_index(final_name) != Some(m.parts.len()) || m.parts.len() >= city::REEL_PARTS_MAX {
+            return Err(invalid());
+        }
+        let Some((dur, _, blob)) = recover_ogg_part_file(&file)? else {
+            if name == final_name {
+                return Err(invalid());
+            }
+            fs::remove_file(&file)?;
+            continue;
+        };
+        let t0 = m.parts.iter().try_fold(0u32, |t, p| t.checked_add(p.dur)).ok_or_else(invalid)?;
+        let n = m.parts.len() as u32;
+        m.uploaded_mask &= !(1u64 << n);
+        m.sealed_delivered = false;
+        m.parts.push(SpoolPartMeta {
+            n,
+            file_name: final_name.into(),
+            cid: blob.cid.to_string(),
+            size: blob.size,
+            t0,
+            dur,
+            lv: String::new(),
+        });
+        changed = true;
+    }
+    if m.parts.is_empty() {
+        return Ok(false);
+    }
+    if changed {
+        m.state = ReelState::Sealed;
+        let duration = m.parts.iter().map(|p| i64::from(p.dur)).sum();
+        m.end = m.end.max(m.start.saturating_add(duration));
+        save_manifest(dir, &m)?;
+        info!(
+            "venue.reel",
+            op = "recover",
+            why = "boot",
+            parts = m.parts.len() as u32,
+            ms = duration as u64
+        );
+    }
+    Ok(changed)
 }
 
 #[derive(Clone)]
@@ -550,10 +699,10 @@ struct OpenPart {
     final_path: PathBuf,
     file_name: String,
     levels: Levels,
-    stream: OggOpus<BufWriter<File>>,
+    stream: OggOpus<BufWriter<sealed::Writer<File>>>,
 }
 
-/// Active unencrypted `.ogg` reel writer under `<data>/venue-spool/<reel_key>/`.
+/// Active encrypted `.ogg` reel writer under `<data>/venue-spool/<reel_key>/`.
 pub struct ActiveReelWriter {
     reel_dir: PathBuf,
     manifest: ReelManifest,
@@ -565,6 +714,7 @@ pub struct ActiveReelWriter {
 }
 
 struct ReelCreateMeta {
+    by: String,
     reel_key: String,
     city: String,
     city_did: String,
@@ -586,6 +736,7 @@ impl ActiveReelWriter {
         let reel_dir = spool_root.join(&meta.reel_key);
         fs::create_dir_all(&reel_dir)?;
         let manifest = ReelManifest {
+            by: Some(meta.by),
             reel_key: meta.reel_key,
             city: meta.city,
             city_did: meta.city_did,
@@ -630,7 +781,8 @@ impl ActiveReelWriter {
             let file_name = format!("{n:04}.ogg");
             let final_path = self.reel_dir.join(&file_name);
             let part_path = self.reel_dir.join(format!("{n:04}.ogg.part"));
-            let file = File::create(&part_path)?;
+            let key = part_key(&part_path)?;
+            let file = sealed::Writer::new(File::create_new(&part_path)?, &key)?;
             let packet_frames = self.format.block_frames() as u32 / OPUS_PACKETS_PER_BLOCK as u32;
             let skip = self.delay + (self.preroll_packets.len() as u32) * packet_frames;
             let mut stream = OggOpus::new(BufWriter::new(file), self.format, skip)?;
@@ -677,11 +829,11 @@ impl ActiveReelWriter {
         }
         let mut buf = open.stream.finish()?;
         buf.flush()?;
-        let file = buf.into_inner().map_err(|e| e.into_error())?;
+        let file = buf.into_inner().map_err(|e| e.into_error())?.finish()?;
         file.sync_all()?;
         drop(file);
         fs::rename(&open.part_path, &open.final_path)?;
-        let bytes = fs::read(&open.final_path)?;
+        let bytes = read_part(&open.final_path, false)?;
         let cid = Cid::of(Codec::Raw, &bytes);
         let dur = open.blocks * (VAD_BLOCK_MS as u32);
         self.manifest.parts.push(SpoolPartMeta {
@@ -693,7 +845,7 @@ impl ActiveReelWriter {
             dur,
             lv: open.levels.finish(),
         });
-        save_manifest(&self.reel_dir, &self.manifest)?;
+        checkpoint(&self.reel_dir, &self.manifest)?;
         info!(
             "venue.reel",
             op = "part",
@@ -711,10 +863,10 @@ impl ActiveReelWriter {
             self.manifest.start + i64::from(self.blocks_written) * (VAD_BLOCK_MS as i64);
         self.manifest.end = end_ms.max(computed_end).max(self.manifest.start);
         if self.manifest.parts.is_empty() {
-            let _ = fs::remove_dir_all(&self.reel_dir); // dropped: empty reel directory needs no upload
+            remove_empty(&self.reel_dir)?;
             return Ok(self.manifest);
         }
-        save_manifest(&self.reel_dir, &self.manifest)?;
+        checkpoint(&self.reel_dir, &self.manifest)?;
         info!(
             "venue.reel",
             op = "seal",
@@ -728,6 +880,10 @@ impl ActiveReelWriter {
 
 /// Shared runtime state between `venue.capture` and `venue.upload`.
 struct SharedVenue {
+    upload_session: tokio_util::sync::CancellationToken,
+    retry_owned: bool,
+    used_bytes: u64,
+    queue: VenueStatus,
     active: bool,
     setup: VenueSetup,
     me: Option<Me>,
@@ -751,12 +907,39 @@ struct SharedVenue {
     lane_setup: lane::Setup,
 }
 
+fn venue_snapshot(shared: &Mutex<SharedVenue>, spool_root: &Path) -> VenueStatus {
+    let mut manifests = list_manifests(spool_root);
+    manifests.sort_by_key(|m| std::cmp::Reverse(m.start));
+    let used = spool_bytes(spool_root);
+    let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.used_bytes = used;
+    guard.queue = guard.snapshot(manifests);
+    guard.queue.clone()
+}
+
 impl SharedVenue {
-    fn snapshot(&self, spool_root: &Path) -> VenueStatus {
-        let mut manifests = list_manifests(spool_root);
-        if let Some((ref active_key, _, _, _, _, _)) = self.active_reel {
-            manifests.retain(|m| &m.reel_key != active_key);
+    fn current(&self) -> VenueStatus {
+        let mut result = self.snapshot(Vec::new());
+        result.queued_segments = self.queue.queued_segments;
+        result.queued_bytes = self.queue.queued_bytes;
+        result.transfers.retain(|row| row.state == VenueTransferState::Recording);
+        for row in &self.queue.transfers {
+            if let Some(active) =
+                result.transfers.first_mut().filter(|a| a.reel_key == row.reel_key)
+            {
+                active.parts_done = row.parts_done;
+                active.bytes_queued = row.bytes_queued;
+            } else if row.state != VenueTransferState::Recording
+                && result.transfers.len() < VENUE_RECENT_TRANSFERS_ROWS
+            {
+                result.transfers.push(row.clone());
+            }
         }
+        result
+    }
+
+    fn snapshot(&self, mut manifests: Vec<ReelManifest>) -> VenueStatus {
+        manifests.retain(|m| self.me.as_ref().is_some_and(|me| m.by.as_ref() == Some(&me.did)));
         let mut queued_segments = 0u32;
         let mut queued_bytes = 0u64;
         let mut transfers = Vec::with_capacity(VENUE_RECENT_TRANSFERS_ROWS);
@@ -764,7 +947,10 @@ impl SharedVenue {
         if let Some((ref key, ref space, ref space_name, start, end, parts_done_disk)) =
             self.active_reel
         {
-            let manifest = load_manifest(&spool_root.join(key)).ok(); // dropped: transient missing manifest reports 0 uploaded until flushed
+            let manifest = manifests
+                .iter()
+                .position(|m| &m.reel_key == key)
+                .map(|index| manifests.remove(index));
             let uploaded = manifest.as_ref().map_or(0, ReelManifest::parts_uploaded);
             let pending_bytes = manifest.as_ref().map_or(0, ReelManifest::queued_bytes);
             let unuploaded = parts_done_disk.saturating_sub(uploaded);
@@ -784,7 +970,6 @@ impl SharedVenue {
             });
         }
 
-        manifests.sort_by_key(|b| std::cmp::Reverse(b.start));
         for m in manifests {
             let total = m.parts.len() as u32;
             let done = m.parts_uploaded();
@@ -851,7 +1036,7 @@ fn list_manifests(spool_root: &Path) -> Vec<ReelManifest> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir()
+        if entry.file_type().is_ok_and(|t| t.is_dir())
             && let Ok(manifest) = load_manifest(&path)
         {
             out.push(manifest);
@@ -876,6 +1061,7 @@ pub struct VenueConfigure {
 pub enum VenueCmd {
     Configure(Box<VenueConfigure>),
     SetIdentity { me: Option<Me>, keys: Arc<Chain> },
+    RestartCaptions,
     SetSpaces { city_did: String, clock_offset_ms: i64, spaces: Vec<CitySpace> },
     SwitchSpace { space: String, space_name: String },
     Pause { minutes: u32 },
@@ -903,10 +1089,13 @@ pub struct VenueHandle {
     upload_wake: Arc<Notify>,
     clock_offset_ms: Arc<AtomicI64>,
     shared: Arc<Mutex<SharedVenue>>,
-    spool_root: PathBuf,
 }
 
 struct LiveBridge {
+    billing_run: u64,
+    parent: Tree,
+    keys: Arc<Chain>,
+    _kick: watch::Sender<u64>,
     tree: Tree,
     audio_bus: Fanout<Arc<Block>>,
     mode_tx: watch::Sender<LaneMode>,
@@ -916,12 +1105,17 @@ impl VenueHandle {
     /// Recovers `<data>/venue-spool/` on boot and starts `venue.capture` + `venue.upload` on `tree`.
     pub fn start(tree: &Tree, ports: VenuePorts) -> Self {
         let spool_root = ports.data.join(VENUE_SPOOL_DIR);
-        let _recovered = recover_spool(&spool_root);
+        let (ready, recovered) = tokio::sync::oneshot::channel();
+        let recovery_notice = ports.on_notice.clone();
         let stats = tree.stats();
         let (cmds, cmd_rx) = queue::bounded(stats, "venue.cmd", VENUE_CMD_QUEUE_MSGS, Full::Wait);
         let upload_wake = Arc::new(Notify::new());
         let clock_offset_ms = Arc::new(AtomicI64::new(0));
         let shared = Arc::new(Mutex::new(SharedVenue {
+            upload_session: tokio_util::sync::CancellationToken::new(),
+            retry_owned: false,
+            used_bytes: 0,
+            queue: VenueStatus::default(),
             active: false,
             setup: VenueSetup::default(),
             me: None,
@@ -954,7 +1148,6 @@ impl VenueHandle {
             upload_wake: upload_wake.clone(),
             clock_offset_ms: clock_offset_ms.clone(),
             shared: shared.clone(),
-            spool_root: spool_root.clone(),
         };
 
         let cap_tree = tree.clone();
@@ -969,6 +1162,22 @@ impl VenueHandle {
         let cap_dial = ports.dial.clone();
         let cap_frame = ports.frame.clone();
         tree.spawn("venue.capture", async move {
+            let root = cap_spool.clone();
+            let recovered_shared = cap_shared.clone();
+            let result = cap_tree
+                .blocking("venue.recover", move || {
+                    recover_all(&root, || recovery_notice("venue.recovery"));
+                    if list_manifests(&root).iter().any(|m| m.by.is_none()) {
+                        recovery_notice("venue.recovery");
+                    }
+                    venue_snapshot(&recovered_shared, &root)
+                })
+                .await;
+            if result.is_err() {
+                cap_notice("venue.recovery");
+                return;
+            }
+            let _ = ready.send(()); // dropped: uploader has shut down
             run_capture_loop(
                 cap_tree, cmd_rx, cap_shared, cap_spool, cap_wake, cap_offset, cap_hear, cap_dial,
                 cap_frame, cap_status, cap_level, cap_notice,
@@ -984,6 +1193,9 @@ impl VenueHandle {
         let up_http = ports.http;
         let up_status = ports.on_status;
         tree.spawn("venue.upload", async move {
+            if recovered.await.is_err() {
+                return;
+            }
             run_upload_loop(up_tree, up_http, up_shared, up_spool, up_wake, up_offset, up_status)
                 .await;
         });
@@ -1016,8 +1228,7 @@ impl VenueHandle {
 
     /// Immediate bounded snapshot of [`VenueStatus`].
     pub fn status(&self) -> VenueStatus {
-        let guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.snapshot(&self.spool_root)
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).current()
     }
 
     /// Wakes `venue.upload` immediately (used in tests or on manual retry).
@@ -1095,6 +1306,7 @@ async fn run_capture_loop(
                             lane_setup,
                         } = *cfg;
                         let setup = setup.normalized();
+                        let (restart, source_changed, space_changed) = {
                         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
                         let space_changed = guard.setup.space != setup.space && !setup.space.is_empty();
                         let city_changed = guard.setup.city != setup.city;
@@ -1110,15 +1322,17 @@ async fn run_capture_loop(
                         guard.shown = shown;
                         guard.terms = terms;
                         guard.sound_source = source;
+                        let identity_changed = !Arc::ptr_eq(&guard.keys, &keys);
                         guard.keys = keys;
                         guard.lane_setup = lane_setup;
                         if city_changed {
                             guard.city_did = None;
                             reset_fatal = true;
                         }
-                        drop(guard);
-                        if (captions_off || langs_changed) && let Some(bridge) = live_bridge.take() {
-                            stop_live_bridge(bridge, &frame_reg);
+                        (captions_off || langs_changed || space_changed || city_changed || identity_changed, source_changed, space_changed)
+                        };
+                        if restart && let Some(bridge) = live_bridge.take() {
+                            stop_live_bridge(bridge, &frame_reg).await;
                         }
                         if source_changed && hearing.is_some() {
                             hearing = None;
@@ -1139,13 +1353,40 @@ async fn run_capture_loop(
                             );
                         }
                     }
-                    VenueCmd::SetIdentity { me, keys } => {
-                        let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                        if me.is_some() {
-                            reset_fatal = true;
+                    VenueCmd::RestartCaptions => {
+                        if let Some(bridge) = live_bridge.take() {
+                            stop_live_bridge(bridge, &frame_reg).await;
                         }
-                        guard.me = me;
-                        guard.keys = keys;
+                    }
+                    VenueCmd::SetIdentity { me, keys } => {
+                        let changed = {
+                            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                            if guard.me.as_ref().map(|m| &m.did) == me.as_ref().map(|m| &m.did) && Arc::ptr_eq(&guard.keys, &keys) {
+                                false
+                            } else {
+                                guard.upload_session.cancel();
+                                guard.upload_session = tokio_util::sync::CancellationToken::new();
+                                guard.active = false;
+                                guard.me = me;
+                                guard.keys = keys;
+                                guard.queue = VenueStatus::default();
+                                guard.recent_synced.clear();
+                                guard.synced_reels = 0;
+                                guard.uploading_key = None;
+                                guard.active_reel = None;
+                                guard.offline = false;
+                                guard.last_error = None;
+                                reset_fatal = guard.me.is_some();
+                                true
+                            }
+                        };
+                        if !changed { continue; }
+                        let out = vad.manual_seal();
+                        apply_vad_ops(out.ops, &spool_root, &shared, &mut writer, &mut encoder, format, delay, &upload_wake, &on_notice);
+                        upload_wake.notify_one();
+                        if let Some(bridge) = live_bridge.take() {
+                            stop_live_bridge(bridge, &frame_reg).await;
+                        }
                     }
                     VenueCmd::SetSpaces { city_did, clock_offset_ms: off, spaces } => {
                         clock_offset_ms.store(off, Ordering::Relaxed);
@@ -1164,6 +1405,9 @@ async fn run_capture_loop(
                         reset_fatal = true;
                     }
                     VenueCmd::SwitchSpace { space, space_name } => {
+                        if let Some(bridge) = live_bridge.take() {
+                            stop_live_bridge(bridge, &frame_reg).await;
+                        }
                         {
                             let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
                             guard.setup.space = space.trim().to_owned();
@@ -1208,7 +1452,7 @@ async fn run_capture_loop(
                     }
                 }
                 if reset_fatal {
-                    clear_fatal_errors(&spool_root);
+                    shared.lock().unwrap_or_else(PoisonError::into_inner).retry_owned = true;
                     upload_wake.notify_one();
                 }
                 reconcile_gate_and_device(
@@ -1230,7 +1474,7 @@ async fn run_capture_loop(
                     &on_level,
                     &on_notice,
                     aligned_now(),
-                );
+                ).await;
             }
             maybe_block = async {
                 match audio_rx.as_mut() {
@@ -1298,7 +1542,7 @@ async fn run_capture_loop(
                     now_ms,
                     gate.1,
                 );
-                let had_ops = !out.ops.is_empty();
+                let boundary = out.ops.iter().any(|op| !matches!(op, VadOp::Append(_)));
                 apply_vad_ops(
                     out.ops,
                     &spool_root,
@@ -1327,7 +1571,7 @@ async fn run_capture_loop(
                         let _readers = bridge.audio_bus.send(Arc::new(block));
                     }
                 } else if let Some(bridge) = live_bridge.take() {
-                    stop_live_bridge(bridge, &frame_reg);
+                    stop_live_bridge(bridge, &frame_reg).await;
                 }
 
                 let phase_changed = sync_shared_phase(&shared, &vad, &writer, hearing.is_some());
@@ -1336,11 +1580,8 @@ async fn run_capture_loop(
                     audio_rx = None;
                     on_level(0, 0);
                 }
-                if had_ops || phase_changed {
-                    let snap = shared
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .snapshot(&spool_root);
+                if boundary || phase_changed {
+                    let snap = shared.lock().unwrap_or_else(PoisonError::into_inner).current();
                     on_status(snap);
                 }
             }
@@ -1370,24 +1611,26 @@ async fn run_capture_loop(
                     &on_level,
                     &on_notice,
                     aligned_now(),
-                );
+                ).await;
             }
         }
     }
 
     if let Some(bridge) = live_bridge.take() {
-        stop_live_bridge(bridge, &frame_reg);
+        stop_live_bridge(bridge, &frame_reg).await;
     }
     drop(hearing);
     if let Some(active) = writer.take() {
         let end_ms = aligned_now();
-        let _ = active.seal(end_ms, "shutdown"); // dropped: best-effort seal on shutdown; boot recovery covers power loss
+        if active.seal(end_ms, "shutdown").is_err() {
+            on_notice("tape");
+        }
         upload_wake.notify_one();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reconcile_gate_and_device(
+async fn reconcile_gate_and_device(
     tree: &Tree,
     shared: &Arc<Mutex<SharedVenue>>,
     spool_root: &Path,
@@ -1443,7 +1686,7 @@ fn reconcile_gate_and_device(
             on_level(0, 0);
         }
         if let Some(bridge) = live_bridge.take() {
-            stop_live_bridge(bridge, frame_reg);
+            stop_live_bridge(bridge, frame_reg).await;
         }
     } else if hearing.is_none() {
         let (tx, rx) =
@@ -1474,7 +1717,7 @@ fn reconcile_gate_and_device(
     }
 
     let _changed = sync_shared_phase(shared, vad, writer, hearing.is_some());
-    let snap = shared.lock().unwrap_or_else(PoisonError::into_inner).snapshot(spool_root);
+    let snap = shared.lock().unwrap_or_else(PoisonError::into_inner).current();
     on_status(snap);
 }
 
@@ -1494,10 +1737,12 @@ fn apply_vad_ops(
         match op {
             VadOp::OpenReel { start_ms, preroll } => {
                 if let Some(prev) = writer.take() {
-                    let _ = prev.seal(start_ms, "rotate"); // dropped: sealed manifest written before opening next reel
+                    if prev.seal(start_ms, "rotate").is_err() {
+                        on_notice("tape");
+                    }
                     upload_wake.notify_one();
                 }
-                let used = spool_bytes(spool_root);
+                let used = shared.lock().unwrap_or_else(PoisonError::into_inner).used_bytes;
                 if used >= VENUE_SPOOL_MAX_BYTES {
                     warn!("venue.reel", op = "full", why = "spool_cap", parts = 0u32, ms = 0u64);
                     on_notice("city.full");
@@ -1508,7 +1753,12 @@ fn apply_vad_ops(
                 };
                 let meta = {
                     let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    let Some(owner) = guard.me.as_ref() else {
+                        on_notice("sign_in.first");
+                        continue;
+                    };
                     ReelCreateMeta {
+                        by: owner.did.clone(),
                         reel_key,
                         city: guard.setup.city.clone(),
                         city_did: guard.city_did.clone().unwrap_or_default(),
@@ -1523,14 +1773,22 @@ fn apply_vad_ops(
                     continue;
                 }
                 *encoder = Encoder::new(format).ok(); // dropped: capture loop skips encode if libopus open fails
-                if let Ok(mut active) =
+                let Ok(mut active) =
                     ActiveReelWriter::create(spool_root, meta, start_ms, format, delay)
+                else {
+                    on_notice("tape");
+                    continue;
+                };
                 {
                     info!("venue.reel", op = "open", why = "speech", parts = 0u32, ms = 0u64);
                     let mut checkpointed = false;
                     for frame in &preroll {
-                        if let Ok(true) = active.push_frame(frame) {
-                            checkpointed = true;
+                        match active.push_frame(frame) {
+                            Ok(done) => checkpointed |= done,
+                            Err(_) => {
+                                on_notice("tape");
+                                return;
+                            }
                         }
                     }
                     if checkpointed {
@@ -1543,8 +1801,13 @@ fn apply_vad_ops(
                 if let Some(active) = writer.as_mut() {
                     let mut checkpointed = false;
                     for frame in &frames {
-                        if let Ok(true) = active.push_frame(frame) {
-                            checkpointed = true;
+                        match active.push_frame(frame) {
+                            Ok(done) => checkpointed |= done,
+                            Err(_) => {
+                                *writer = None;
+                                on_notice("tape");
+                                return;
+                            }
                         }
                     }
                     if checkpointed {
@@ -1554,7 +1817,9 @@ fn apply_vad_ops(
             }
             VadOp::SealReel { end_ms, reason } => {
                 if let Some(active) = writer.take() {
-                    let _ = active.seal(end_ms, reason.code()); // dropped: seal logs and leaves `.ogg` for recovery if IO fails
+                    if active.seal(end_ms, reason.code()).is_err() {
+                        on_notice("tape");
+                    }
                     upload_wake.notify_one();
                 }
             }
@@ -1596,25 +1861,33 @@ fn sync_shared_phase(
     changed
 }
 
-fn clear_fatal_errors(spool_root: &Path) {
+fn clear_fatal_errors(spool_root: &Path, did: &str) {
     let Ok(entries) = fs::read_dir(spool_root) else {
         return;
     };
     for entry in entries.flatten() {
         let dir = entry.path();
         if dir.is_dir()
-            && let Ok(mut manifest) = load_manifest(&dir)
+            && let Ok(manifest) = load_manifest(&dir)
+            && manifest.by.as_deref() == Some(did)
             && manifest.fatal_error.is_some()
+            && update_manifest(&dir, |m| m.fatal_error = None).is_err()
         {
-            manifest.fatal_error = None;
-            let _ = save_manifest(&dir, &manifest); // dropped: best-effort retry reset
+            warn!("venue.reel", op = "retry", why = "disk", parts = 0u32, ms = 0u64);
         }
     }
 }
 
-fn stop_live_bridge(bridge: LiveBridge, frame_reg: &Register<Frame>) {
+async fn stop_live_bridge(bridge: LiveBridge, frame_reg: &Register<Frame>) {
     bridge.mode_tx.send_replace(LaneMode::Stopped);
     bridge.tree.cancel();
+    bridge.tree.wait().await;
+    let keys = bridge.keys;
+    if keys.retire_live(bridge.billing_run) {
+        bridge.parent.spawn("venue.settle", async move {
+            keys.flush_pending_settle().await;
+        });
+    }
     frame_reg.set(Frame::default());
 }
 
@@ -1629,12 +1902,14 @@ fn start_live_bridge(
 ) -> Option<LiveBridge> {
     let has_key = keys.from(Service::Soniox) != keys::From::Nowhere;
     let streams = lane::captions_for(false, spoken, shown, has_key).ok()?;
+    let billing_run = keys.begin_live(streams.len());
     let live_tree = parent.child("venue.live");
     let stats = live_tree.stats();
     let audio_bus = queue::fanout(stats, "venue.audio", VENUE_LIVE_FANOUT_BLOCKS);
     let (events_tx, mut events_rx) =
         queue::bounded(stats, "venue.lane_events", VENUE_LIVE_EVENTS, Full::Wait);
     let (mode_tx, mode_rx) = watch::channel(LaneMode::Recording);
+    lane::checkpoint_usage(&live_tree, keys.clone(), billing_run, mode_rx.clone());
     let (_kick_tx, kick_rx) = watch::channel(0u64);
 
     for (idx, stream_spec) in streams.iter().cloned().enumerate() {
@@ -1692,7 +1967,15 @@ fn start_live_bridge(
         }
     });
 
-    Some(LiveBridge { tree: live_tree, audio_bus, mode_tx })
+    Some(LiveBridge {
+        billing_run,
+        parent: parent.clone(),
+        keys: keys.clone(),
+        _kick: _kick_tx,
+        tree: live_tree,
+        audio_bus,
+        mode_tx,
+    })
 }
 
 async fn run_upload_loop(
@@ -1710,14 +1993,31 @@ async fn run_upload_loop(
         if tree.is_cancelled() {
             break;
         }
-        let outcome =
-            upload_pass(&tree, &http, &shared, &spool_root, &clock_offset_ms, &on_status).await;
+        let (session, retry) = {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let retry = std::mem::take(&mut guard.retry_owned)
+                .then(|| guard.me.as_ref().map(|m| m.did.clone()))
+                .flatten();
+            (guard.upload_session.clone(), retry)
+        };
+        if let Some(did) = retry {
+            clear_fatal_errors(&spool_root, &did);
+        }
+        let outcome = tokio::select! {
+            biased;
+            () = session.cancelled() => continue,
+            result = upload_pass(&tree, &http, &shared, &spool_root, &clock_offset_ms, &on_status, &session) => result,
+        };
+        if session.is_cancelled() {
+            continue;
+        }
         match outcome {
             Ok(true) => {
                 backoff_ms = VENUE_UPLOAD_RETRY_MS;
                 continue;
             }
             Ok(false) => {
+                on_status(venue_snapshot(&shared, &spool_root));
                 backoff_ms = VENUE_UPLOAD_RETRY_MS;
                 tokio::select! {
                     biased;
@@ -1732,8 +2032,7 @@ async fn run_upload_loop(
                     guard.offline = wait_code == "city.unreachable";
                     guard.last_error = Some(wait_code.into());
                 }
-                let snap =
-                    shared.lock().unwrap_or_else(PoisonError::into_inner).snapshot(&spool_root);
+                let snap = venue_snapshot(&shared, &spool_root);
                 on_status(snap);
                 let sleep_ms = backoff_ms;
                 backoff_ms = (backoff_ms * 2).min(VENUE_UPLOAD_RETRY_MAX_MS);
@@ -1755,6 +2054,7 @@ async fn upload_pass(
     spool_root: &Path,
     clock_offset_ms: &Arc<AtomicI64>,
     on_status: &Arc<dyn Fn(VenueStatus) + Send + Sync>,
+    session: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, &'static str> {
     let (me, fallback_city, cached_did, active_key) = {
         let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1773,31 +2073,83 @@ async fn upload_pass(
     manifests.sort_by_key(|m| m.start);
 
     for mut manifest in manifests {
-        if manifest.fatal_error.is_some() {
+        if session.is_cancelled() {
+            return Ok(false);
+        }
+        if manifest.by.as_ref() != Some(&me.did) || manifest.fatal_error.is_some() {
             continue;
         }
         let is_active = active_key.as_deref() == Some(manifest.reel_key.as_str());
+        let reel_dir = spool_root.join(&manifest.reel_key);
+        if manifest.parts.is_empty() {
+            if !is_active && manifest.state == ReelState::Sealed {
+                if remove_empty(&reel_dir).is_ok() {
+                    return Ok(true);
+                }
+                mark_manifest_fatal(
+                    shared,
+                    spool_root,
+                    &reel_dir,
+                    &mut manifest,
+                    "venue.recovery",
+                    on_status,
+                );
+            }
+            continue;
+        }
         let needs_part_upload = !manifest.all_parts_uploaded();
         let needs_seal_delivery =
             !is_active && manifest.state == ReelState::Sealed && !manifest.sealed_delivered;
         if !needs_part_upload && !needs_seal_delivery {
             if !is_active && manifest.state == ReelState::Sealed {
-                let reel_dir = spool_root.join(&manifest.reel_key);
-                let _ = fs::remove_dir_all(&reel_dir); // dropped: fully uploaded sealed directory removed
+                if remove_synced(&reel_dir, &manifest).is_err() {
+                    mark_manifest_fatal(
+                        shared,
+                        spool_root,
+                        &reel_dir,
+                        &mut manifest,
+                        "venue.recovery",
+                        on_status,
+                    );
+                    continue;
+                }
                 record_synced_reel(shared, &manifest);
-                let snap =
-                    shared.lock().unwrap_or_else(PoisonError::into_inner).snapshot(spool_root);
+                let snap = venue_snapshot(shared, spool_root);
                 on_status(snap);
                 return Ok(true);
             }
             continue;
         }
-        if manifest.parts.is_empty() {
-            if !is_active && manifest.state == ReelState::Sealed {
-                let _ = fs::remove_dir_all(spool_root.join(&manifest.reel_key)); // dropped: empty sealed directory cleaned
-                return Ok(true);
+        if needs_part_upload {
+            let dir = reel_dir.clone();
+            let pending: Vec<_> = manifest
+                .parts
+                .iter()
+                .filter(|p| manifest.uploaded_mask & (1u64 << p.n) == 0)
+                .cloned()
+                .collect();
+            let verified = tree
+                .blocking("venue.verify", move || {
+                    pending.iter().all(|part| {
+                        read_part(&dir.join(&part.file_name), false).is_ok_and(|bytes| {
+                            bytes.len() as u64 == part.size
+                                && Cid::of(Codec::Raw, &bytes).to_string() == part.cid
+                        })
+                    })
+                })
+                .await
+                .map_err(|_| "venue.recovery")?;
+            if !verified {
+                mark_manifest_fatal(
+                    shared,
+                    spool_root,
+                    &reel_dir,
+                    &mut manifest,
+                    "venue.recovery",
+                    on_status,
+                );
+                continue;
             }
-            continue;
         }
 
         let city_addr = if !manifest.city.trim().is_empty() {
@@ -1811,13 +2163,15 @@ async fn upload_pass(
 
         {
             let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if session.is_cancelled() {
+                return Ok(false);
+            }
             guard.uploading_key = Some(manifest.reel_key.clone());
         }
-        let snap = shared.lock().unwrap_or_else(PoisonError::into_inner).snapshot(spool_root);
+        let snap = venue_snapshot(shared, spool_root);
         on_status(snap);
 
         let started_req = std::time::Instant::now();
-        let reel_dir = spool_root.join(&manifest.reel_key);
 
         let origin = match city::origin(&city_addr) {
             Ok(o) => o,
@@ -1829,7 +2183,9 @@ async fn upload_pass(
 
         let city_did = if !manifest.city_did.is_empty() {
             manifest.city_did.clone()
-        } else if let Some(ref did) = cached_did {
+        } else if city_addr == fallback_city
+            && let Some(ref did) = cached_did
+        {
             did.clone()
         } else {
             match city::resolve_city_did(http, &origin).await {
@@ -1838,7 +2194,12 @@ async fn upload_pass(
                         clock_offset_ms.store(off, Ordering::Relaxed);
                     }
                     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.city_did = Some(did.clone());
+                    if session.is_cancelled() {
+                        return Ok(false);
+                    }
+                    if guard.setup.city == city_addr {
+                        guard.city_did = Some(did.clone());
+                    }
                     did
                 }
                 Err(End::Retry(c)) => {
@@ -1906,7 +2267,14 @@ async fn upload_pass(
             }
         };
 
-        if let Err(end) = city::deliver_records(http, &origin, &held).await {
+        if session.is_cancelled() {
+            return Ok(false);
+        }
+        let delivery = city::deliver_records(http, &origin, &held).await;
+        if session.is_cancelled() {
+            return Ok(false);
+        }
+        if let Err(end) = delivery {
             let ms = started_req.elapsed().as_millis() as u64;
             match end {
                 End::Retry(c) => {
@@ -1922,9 +2290,8 @@ async fn upload_pass(
             }
         }
 
-        merge_latest_parts(&reel_dir, &mut manifest);
-        manifest.last_at = at;
-        let _ = save_manifest(&reel_dir, &manifest); // dropped: best-effort checkpoint of monotonic `last_at`
+        manifest = update_manifest(&reel_dir, |m| m.last_at = m.last_at.max(at))
+            .map_err(|_| "venue.recovery")?;
 
         let mut uploaded_bytes = 0u64;
         let mut uploaded_parts = 0u32;
@@ -1937,7 +2304,18 @@ async fn upload_pass(
                 break;
             }
             let part_file = reel_dir.join(&part.file_name);
-            if part_file.is_file() {
+            if !part_file.is_file() {
+                mark_manifest_fatal(
+                    shared,
+                    spool_root,
+                    &reel_dir,
+                    &mut manifest,
+                    "venue.recovery",
+                    on_status,
+                );
+                break;
+            }
+            {
                 let cid: Cid = match part.cid.parse() {
                     Ok(c) => c,
                     Err(_) => {
@@ -1952,9 +2330,19 @@ async fn upload_pass(
                         break;
                     }
                 };
-                match stream_blob_put(tree, http, &origin, &cid, &part_file, part.size).await {
+                if session.is_cancelled() {
+                    return Ok(false);
+                }
+                let delivery =
+                    verified_blob_put(tree, http, &origin, &cid, &part_file, part.size).await;
+                if session.is_cancelled() {
+                    return Ok(false);
+                }
+                match delivery {
                     Ok(()) => {
-                        let _ = fs::remove_file(&part_file); // dropped: immediate cleanup once city stores `.ogg`
+                        manifest = update_manifest(&reel_dir, |m| m.uploaded_mask |= 1u64 << idx)
+                            .map_err(|_| "venue.recovery")?;
+                        fs::remove_file(&part_file).map_err(|_| "venue.recovery")?;
                         uploaded_bytes = uploaded_bytes.saturating_add(part.size);
                         uploaded_parts += 1;
                     }
@@ -1991,25 +2379,32 @@ async fn upload_pass(
                     Err(End::Done) => return Ok(false),
                 }
             }
-            merge_latest_parts(&reel_dir, &mut manifest);
-            manifest.uploaded_mask |= 1u64 << idx;
-            let _ = save_manifest(&reel_dir, &manifest); // dropped: persisted bitmask avoids re-uploading deleted segment
         }
 
         if manifest.fatal_error.is_some() {
             continue;
         }
 
-        merge_latest_parts(&reel_dir, &mut manifest);
+        manifest = load_manifest(&reel_dir).map_err(|_| "venue.recovery")?;
         if sending_sealed
             && manifest.parts.len() == spec.parts.len()
             && manifest.all_parts_uploaded()
         {
-            manifest.sealed_delivered = true;
-            let _ = fs::remove_dir_all(&reel_dir); // dropped: sealed and completely uploaded reel removed from disk
+            manifest = update_manifest(&reel_dir, |m| m.sealed_delivered = true)
+                .map_err(|_| "venue.recovery")?;
+            if remove_synced(&reel_dir, &manifest).is_err() {
+                mark_manifest_fatal(
+                    shared,
+                    spool_root,
+                    &reel_dir,
+                    &mut manifest,
+                    "venue.recovery",
+                    on_status,
+                );
+                continue;
+            }
             record_synced_reel(shared, &manifest);
         } else {
-            let _ = save_manifest(&reel_dir, &manifest); // dropped: updated upload bitmask saved for next pass
             let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.uploading_key = None;
             guard.offline = false;
@@ -2018,7 +2413,7 @@ async fn upload_pass(
 
         let ms = started_req.elapsed().as_millis() as u64;
         info!("venue.upload", code = "ok", parts = uploaded_parts, bytes = uploaded_bytes, ms = ms,);
-        let snap = shared.lock().unwrap_or_else(PoisonError::into_inner).snapshot(spool_root);
+        let snap = venue_snapshot(shared, spool_root);
         on_status(snap);
         return Ok(true);
     }
@@ -2030,18 +2425,6 @@ async fn upload_pass(
     Ok(false)
 }
 
-fn merge_latest_parts(reel_dir: &Path, manifest: &mut ReelManifest) {
-    if let Ok(disk) = load_manifest(reel_dir) {
-        if disk.parts.len() > manifest.parts.len() {
-            manifest.parts = disk.parts;
-        }
-        manifest.end = manifest.end.max(disk.end);
-        if disk.state == ReelState::Sealed {
-            manifest.state = ReelState::Sealed;
-        }
-    }
-}
-
 fn mark_manifest_fatal(
     shared: &Arc<Mutex<SharedVenue>>,
     spool_root: &Path,
@@ -2050,21 +2433,27 @@ fn mark_manifest_fatal(
     code: &'static str,
     on_status: &Arc<dyn Fn(VenueStatus) + Send + Sync>,
 ) {
-    merge_latest_parts(reel_dir, manifest);
     manifest.fatal_error = Some(code.into());
-    let _ = save_manifest(reel_dir, manifest); // dropped: fatal status persisted on manifest
+    if let Ok(latest) = update_manifest(reel_dir, |m| m.fatal_error = Some(code.into())) {
+        *manifest = latest;
+    } else {
+        warn!("venue.reel", op = "failed", why = "disk", parts = 0u32, ms = 0u64);
+    }
     {
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.uploading_key = None;
         guard.offline = false;
         guard.last_error = Some(code.into());
     }
-    let snap = shared.lock().unwrap_or_else(PoisonError::into_inner).snapshot(spool_root);
+    let snap = venue_snapshot(shared, spool_root);
     on_status(snap);
 }
 
 fn record_synced_reel(shared: &Arc<Mutex<SharedVenue>>, manifest: &ReelManifest) {
     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.me.as_ref().map(|me| &me.did) != manifest.by.as_ref() {
+        return;
+    }
     guard.uploading_key = None;
     guard.offline = false;
     guard.last_error = None;
@@ -2087,7 +2476,7 @@ fn record_synced_reel(shared: &Arc<Mutex<SharedVenue>>, manifest: &ReelManifest)
     });
 }
 
-async fn stream_blob_put(
+async fn verified_blob_put(
     tree: &Tree,
     http: &Client,
     origin: &str,
@@ -2096,53 +2485,22 @@ async fn stream_blob_put(
     expected_size: u64,
 ) -> Result<(), End> {
     let url = zu::blob::upload(origin, cid).map_err(|_| End::Fatal("id.sign"))?;
-    let actual_size = fs::metadata(path).map(|m| m.len()).unwrap_or(expected_size);
-    let file_path = path.to_path_buf();
-    let (tx, mut rx) = queue::bounded::<io::Result<Vec<u8>>>(
-        tree.stats(),
-        "venue.blob",
-        VENUE_BLOB_QUEUE_CHUNKS,
-        Full::Wait,
-    );
-    let blocking_tree = tree.clone();
-    tree.spawn("venue.blob", async move {
-        let tx_block = tx.clone();
-        let outcome = blocking_tree
-            .blocking("venue.blob", move || {
-                let mut file = match File::open(&file_path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = tx_block.send_blocking(Err(e)); // dropped: receiver already closed on abort
-                        return;
-                    }
-                };
-                let mut buf = vec![0u8; VENUE_STREAM_CHUNK_BYTES];
-                loop {
-                    match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx_block.send_blocking(Ok(buf[..n].to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx_block.send_blocking(Err(e)); // dropped: receiver already closed on abort
-                            break;
-                        }
-                    }
-                }
-            })
-            .await;
-        if outcome.is_err() {
-            let _ = tx.send(Err(io::Error::other("venue blob stream broke"))).await; // dropped: receiver already closed on abort
-        }
-    });
-
-    let body = Body::wrap_stream(stream::poll_fn(move |cx| rx.poll_recv(cx)));
+    let file = path.to_path_buf();
+    let expected = *cid;
+    let body = tree
+        .blocking("venue.blob", move || {
+            let bytes = read_part(&file, false).map_err(|_| End::Fatal("venue.recovery"))?;
+            if bytes.len() as u64 != expected_size || Cid::of(Codec::Raw, &bytes) != expected {
+                return Err(End::Fatal("venue.recovery"));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| End::Retry("venue.recovery"))??;
     let put = http
         .put(url)
         .header(CONTENT_TYPE, "application/octet-stream")
-        .header(CONTENT_LENGTH, actual_size)
+        .header(CONTENT_LENGTH, expected_size)
         .body(body);
     let reply = put.send().await.map_err(|_| End::Retry("city.unreachable"))?;
     city::check_status(reply).map(|_| ())

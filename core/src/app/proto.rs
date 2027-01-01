@@ -38,6 +38,7 @@ use ts_rs::TS;
 #[ts(export)]
 #[serde(tag = "is")]
 pub enum UpdateStatus {
+    Disabled,
     #[default]
     Idle,
     Checking,
@@ -47,6 +48,7 @@ pub enum UpdateStatus {
     Ready {
         version: String,
     },
+    Installing,
     UpToDate,
     Failed,
 }
@@ -56,12 +58,22 @@ pub enum UpdateStatus {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub first_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mic_check: Option<String>,
     pub version: String,        // running app version (`CARGO_PKG_VERSION`)
     pub me: Option<String>,     // the DID signed in on this device
     pub auth: AuthFlow,         // explicit sign-in / create / recover state machine
     pub handle: Option<String>, // primary Zu handle for `me`, cached offline and refreshed on sign-in
     pub rotation_unsaved: bool, // the identity made here has a rotation key not saved elsewhere
     pub update: Option<String>, // a newer version of the app, downloaded and ready to install
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_notes: Option<String>,
+    pub restart_busy: bool,
     pub diagnostics: crate::app::diagnostics::Diagnostics,
     pub title_model: TitleModelStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -408,6 +420,10 @@ fn legacy_setup_version() -> u8 {
 pub struct Setup {
     pub spoken: Vec<String>,
     pub shown: Vec<String>, // each a caption column
+    pub record_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error_reporting: Option<bool>,
     pub sound: Sound,
     pub device: Option<String>,
     pub mode: Mode,
@@ -433,6 +449,8 @@ impl Default for Setup {
         Self {
             spoken: Vec::new(),
             shown: Vec::new(),
+            record_only: false,
+            error_reporting: None,
             sound: Sound::default(),
             device: None,
             mode: Mode::default(),
@@ -632,6 +650,10 @@ where
 #[ts(export)]
 #[serde(tag = "do")]
 pub enum Command {
+    MicCheck {
+        on: bool,
+        device: Option<String>,
+    },
     Start,
     Import {
         #[serde(alias = "path", deserialize_with = "deserialize_import_paths")]
@@ -776,6 +798,7 @@ pub enum Command {
 impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Command::MicCheck { .. } => f.write_str("MicCheck"),
             Command::Start => f.write_str("Start"),
             Command::Import { paths } => {
                 f.debug_struct("Import").field("count", &paths.len()).finish()
@@ -905,6 +928,7 @@ impl Command {
     /// Never carries any argument of the command.
     pub fn kind(&self) -> &'static str {
         match self {
+            Command::MicCheck { .. } => "MicCheck",
             Command::Start => "Start",
             Command::Import { .. } => "Import",
             Command::Pause => "Pause",
@@ -974,6 +998,7 @@ impl Command {
             | Command::DiscardLocal
             | Command::VenueStart => true,
             Command::Start
+            | Command::MicCheck { .. }
             | Command::Import { .. }
             | Command::Pause
             | Command::Resume

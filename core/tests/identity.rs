@@ -201,6 +201,8 @@ fn quota_parsing_and_midnight_reset_rules() {
                 ServiceQuota { service: "openrouter".into(), used: 5, limit: 30, remaining: 25 },
             ],
             max_async_per_user: None,
+            micros_per_second: None,
+            ..Quota::default()
         }
     );
 
@@ -1154,7 +1156,7 @@ fn command_debug_redacts_recovery_and_own_keys() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn auth_flow_refuses_overlapping_commands_while_creating_and_allows_cancel() {
+async fn auth_flow_refuses_overlapping_commands_and_cancel_during_creation() {
     let _store = STORE.lock().await;
     store(false);
     let directory = MockServer::start().await;
@@ -1196,14 +1198,9 @@ async fn auth_flow_refuses_overlapping_commands_while_creating_and_allows_cancel
             .any(|l| l.text("kind") == Some("SignIn") && l.text("code") == Some("busy"))
     );
 
-    // Explicit CancelSignIn cancels the in-flight creation and restores Idle so a new SignIn works.
     app.send(Command::CancelSignIn);
-    app.until(|s| s.auth == AuthFlow::Idle).await;
-
-    app.send(Command::SignIn);
-    app.until(|s| matches!(s.auth, AuthFlow::Scanning { .. })).await;
-    app.send(Command::CancelSignIn);
-    app.until(|s| s.auth == AuthFlow::Idle).await;
+    app.notice("busy").await;
+    assert_eq!(app.outlet.state.now().1.auth, AuthFlow::Creating);
     assert_eq!(app.seen.refused(), 0);
 }
 

@@ -141,7 +141,6 @@ export type LiveViewProps = {
   elapsedMs: number;
   captionsOpen: boolean;
   host: HostState;
-  update: string | null;
   transcriptLines?: readonly [string, Said][];
   shownLangs?: readonly string[];
   signedIn?: boolean;
@@ -160,7 +159,6 @@ export type LiveViewProps = {
   onToggleCaptions: () => void;
   onAddNote: (at_ms: number, text: string) => void;
   onRemoveNote: (key: string) => void;
-  onUpdate: () => void;
   onStopOutbound?: () => void;
   onCopyHostLink?: (link: string) => void;
   onOpenCaptionSettings?: () => void;
@@ -181,7 +179,6 @@ export function LiveView({
   elapsedMs,
   captionsOpen,
   host,
-  update,
   transcriptLines = [],
   shownLangs,
   signedIn = false,
@@ -200,7 +197,6 @@ export function LiveView({
   onToggleCaptions,
   onAddNote,
   onRemoveNote,
-  onUpdate,
   onStopOutbound,
   onCopyHostLink,
   onOpenCaptionSettings,
@@ -390,10 +386,7 @@ export function LiveView({
       <TopBar
         host={host}
         session={session}
-        update={update}
-        recording
         lowQuotaMinutes={audioOnly || paused || audioProblem ? null : lowQuotaMins}
-        onUpdate={onUpdate}
         onStopOutbound={onStopOutbound}
         onCopyHostLink={onCopyHostLink}
         onShowHostQr={hostLink ? () => setQrOpen(true) : undefined}
@@ -893,15 +886,14 @@ export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefre
       elapsedMs={elapsedMs}
       captionsOpen={state?.captions ?? false}
       host={state?.host ?? { is: 'Idle' }}
-      update={state?.update ?? null}
       transcriptLines={transcriptLines}
       shownLangs={shown}
       signedIn={Boolean(state?.me)}
       water={water}
       lowQuotaMins={lowQuotaMinutes(state, nowMs, shown)}
       quotaRefreshed={quotaRefreshed}
-      dailyBlocked={state?.quota && nowMs != null ? captionLimit(state, nowMs) === 'daily' : undefined}
-      quotaMs={state?.left != null && shown?.length ? quotaRemainingMs(state.left, shown) : null}
+      dailyBlocked={state?.quota && nowMs != null && (quotaRefreshed || nowMs >= state.quota.resets_at || captionLimit(state, nowMs) === 'daily') ? captionLimit(state, nowMs) === 'daily' : undefined}
+      quotaMs={state?.left != null && shown?.length ? quotaRemainingMs(state.left, shown, state.quota?.micros_per_second) : null}
       onRefreshQuota={usesCaptionQuota(state) ? () => void send({ do: 'RefreshQuota' }) : undefined}
       hasMoreHistory={earliestLoadedChunk > 0}
       onLoadMoreHistory={() =>
@@ -927,7 +919,6 @@ export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefre
       onRemoveNote={(key) =>
         void send({ do: 'Note', id: session.id, op: { op: 'Remove', key } })
       }
-      onUpdate={() => void send({ do: 'Update' })}
       onStopOutbound={() => void send({ do: 'StopOutbound' })}
       onOpenCaptionSettings={() => go({ page: 'captions' })}
       onCopyHostLink={(link) => {

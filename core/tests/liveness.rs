@@ -2063,7 +2063,7 @@ async fn a_stop_keeps_everything_said_and_recorded() {
         .seen()
         .of("task.end")
         .into_iter()
-        .filter(|l| l.text("tree") == Some("recording"))
+        .filter(|l| matches!(l.text("tree"), Some("recording" | "captions")))
         .collect();
     assert_eq!(rec_ends.len(), 5, "expected 5 recording task.end events, got {rec_ends:?}");
     let mut task_names: Vec<&str> = rec_ends.iter().filter_map(|l| l.text("task")).collect();
@@ -2191,7 +2191,7 @@ async fn a_recording_without_a_key_has_no_lanes_and_stops_the_same_way() {
         .seen()
         .of("task.end")
         .into_iter()
-        .filter(|l| l.text("tree") == Some("recording"))
+        .filter(|l| matches!(l.text("tree"), Some("recording" | "captions")))
         .collect();
     let mut task_names: Vec<&str> = rec_ends.iter().filter_map(|l| l.text("task")).collect();
     task_names.sort_unstable();

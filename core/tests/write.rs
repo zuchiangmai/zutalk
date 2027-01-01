@@ -606,7 +606,7 @@ impl Keys for Keyring {
             Service::OpenRouter => self.openrouter,
         };
         let key = key.ok_or(End::Fatal("no-key"))?;
-        Ok(Lease { key: Secret::new(key), session_cap: None })
+        Ok(Lease { meter: None, key: Secret::new(key), session_cap: None })
     }
 
     fn refused(&self, service: Service) {

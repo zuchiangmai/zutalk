@@ -234,7 +234,7 @@ pub(super) enum DeskOut {
         deferred_adopt: Option<DeferredAdopt>,
     },
     Signed {
-        out: SignedOut,
+        out: Box<SignedOut>,
         start_claim: Option<Secret>,
         recover_host: Option<String>,
         deferred_adopt: Option<DeferredAdopt>,
@@ -352,7 +352,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 None
             };
             let recover_host = if has_person { host::read_lock(&config.data) } else { None };
-            Ok(DeskOut::Signed { out, start_claim, recover_host, deferred_adopt })
+            Ok(DeskOut::Signed { out: Box::new(out), start_claim, recover_host, deferred_adopt })
         }
         Job::ConfirmSignIn { auth_gen, keep, busy } => {
             env.confirm_gen.store(auth_gen, Ordering::Release);
@@ -367,7 +367,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 run_sign(env, Who::Person(me), "sign_in", false, keep, &busy, Some(handle))?;
             let start_claim = env.invite.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let recover_host = host::read_lock(&config.data);
-            Ok(DeskOut::Signed { out, start_claim, recover_host, deferred_adopt })
+            Ok(DeskOut::Signed { out: Box::new(out), start_claim, recover_host, deferred_adopt })
         }
         Job::SignOut { keep, busy } => {
             cancel_signing(&env.signing, &env.pending_signin);
@@ -375,7 +375,12 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             let local = keys::local().map(|(me, _)| me);
             let (out, deferred_adopt) =
                 run_sign(env, Who::of(None, local), "sign_out", false, keep, &busy, None)?;
-            Ok(DeskOut::Signed { out, start_claim: None, recover_host: None, deferred_adopt })
+            Ok(DeskOut::Signed {
+                out: Box::new(out),
+                start_claim: None,
+                recover_host: None,
+                deferred_adopt,
+            })
         }
         Job::DiscardLocal => {
             let _local_guard = env.local_shelf_lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -983,7 +988,12 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             } else {
                 None
             };
-            Ok(DeskOut::OwnKey(OwnKeyOut { keys: keys_from, left, survey }))
+            Ok(DeskOut::OwnKey(OwnKeyOut {
+                restart_captions: service == Service::Soniox,
+                keys: keys_from,
+                left,
+                survey,
+            }))
         }
         Job::Diagnose { spoken, shown, sound, captions } => {
             run_diagnose(env, spoken, shown, sound, captions)
@@ -1395,7 +1405,9 @@ fn run_boot(env: &DeskEnv) -> Result<DeskOut, &'static str> {
 
     // Step 1: settings.json
     let t = std::time::Instant::now();
-    let setup = match fs::read(env.config.data.join("settings.json")) {
+    let settings = fs::read(env.config.data.join("settings.json"));
+    let first_run = settings.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let setup = match settings {
         Ok(json) => match serde_json::from_slice::<Setup>(&json) {
             Ok(mut setup) => {
                 if setup.defaults_v < SETUP_DEFAULTS_VERSION {
@@ -1496,7 +1508,7 @@ fn run_boot(env: &DeskEnv) -> Result<DeskOut, &'static str> {
 
     let recover_host = if has_person { host::read_lock(&env.config.data) } else { None };
     Ok(DeskOut::Booted {
-        out: Box::new(BootOut { setup, signed, diagnostics }),
+        out: Box::new(BootOut { setup, signed, diagnostics, first_run }),
         start_create,
         start_claim,
         recover_host,
@@ -1670,7 +1682,17 @@ fn run_sign(
 
     let shelf_by = snap.shelf.as_ref().ok().map(|s| s.by().to_owned());
     Ok((
-        SignedOut { me, shelf_by, handle, rotation_unsaved, local_shelf, refreshed, survey, say },
+        SignedOut {
+            epoch: snap.keys.epoch.clone(),
+            me,
+            shelf_by,
+            handle,
+            rotation_unsaved,
+            local_shelf,
+            refreshed,
+            survey,
+            say,
+        },
         deferred_adopt,
     ))
 }

@@ -7616,6 +7616,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
  "zutalk-core",
  "zutalk-log",
 ]

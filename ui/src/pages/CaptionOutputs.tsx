@@ -1,3 +1,4 @@
+import { Choice } from '../ds/Choice';
 import { useState } from 'react';
 import type { CaptionScene } from '$proto/CaptionScene';
 import { langName, t } from '../bus';
@@ -44,17 +45,12 @@ function DisplayPicker({ native, scene, onScene }: ControlsProps & { scene: 'Ban
         />
       </div>
       <div className="output-actions">
-        <select
-          className="field"
-          aria-label={t('captions.display')}
-          value={selected ? choice : ''}
-          onChange={event => setChoice(event.currentTarget.value)}
-        >
-          <option value="" disabled>{t('captions.choose_display')}</option>
-          {outputs.screens.map((display, index) => (
-            <option key={display.id} value={display.id}>{index + 1} · {display.name}</option>
-          ))}
-        </select>
+        <Choice label={t('captions.display')} value={selected ? choice : ''}
+          onChange={setChoice} placeholder={t('captions.choose_display')}
+          items={outputs.screens.map((display, index) => ({
+            value: String(display.id), label: (index + 1) + ' · ' + display.name,
+          }))}
+        />
         <Button
           disabled={!selected || !allowed.length}
           onClick={() => {

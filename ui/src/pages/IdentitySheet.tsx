@@ -112,8 +112,9 @@ export function IdentitySheetView({
     }
   }, [step, state.me]);
 
+  const submitting = ['Confirming', 'Creating', 'Recovering'].includes(state.auth.is);
   const dismiss = () => {
-    if (state.auth.is === 'Confirming') return;
+    if (submitting) return;
     if (state.auth.is !== 'Idle') {
       onCancelScan();
     }
@@ -123,9 +124,9 @@ export function IdentitySheetView({
   useEffect(() => {
     if (step === 'closed') return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
         e.preventDefault();
-        if (state.auth.is === 'Confirming') return;
+        if (submitting) return;
         if (state.auth.is !== 'Idle') {
           onCancelScan();
         }
@@ -134,7 +135,7 @@ export function IdentitySheetView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [step, state.auth.is, onCancelScan, onClose]);
+  }, [step, state.auth.is, submitting, onCancelScan, onClose]);
 
   if (step === 'closed') return null;
 
@@ -161,6 +162,7 @@ export function IdentitySheetView({
           type="button"
           className="icon-btn dialog-x"
           aria-label={t('close')}
+          disabled={submitting}
           onClick={dismiss}
         >
           <Icon name="x" />
@@ -256,7 +258,7 @@ export function IdentitySheetView({
               })()
             ) : (
               <>
-                <p className="dialog-d">{t('signin.tip')}</p>
+                <p className="dialog-d">{t('identity.ask.desc')}</p>
                 <div className="dialog-a between">
                   <Button variant="ghost" onClick={() => onStep('recover')}>
                     {t('identity.login.use_recovery')}
@@ -521,6 +523,7 @@ export function IdentitySheet() {
   }, [scanning]);
 
   useEffect(() => {
+    if (step === 'login' && state?.auth.is === 'Confirm') return;
     const prev = prevStepRef.current;
     prevStepRef.current = step;
     if (step === 'login' && prev !== 'login' && state && state.auth.is === 'Idle' && !state.me) {

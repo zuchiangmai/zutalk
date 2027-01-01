@@ -197,6 +197,7 @@ export function toggleOverlay(): void {
 
 let activeBus: Bus | null = null;
 let lastLiveHostEvent: HostEvent | null = null;
+let detachedSession: string | null = null;
 const seenSeq: Partial<Record<Signal['of'], number>> = {};
 const pendingSignals: Partial<Record<Signal['of'], Signal>> = {};
 let flushRaf = 0;
@@ -220,6 +221,7 @@ export function getBus(): Bus | null {
 function applySignal(signal: Signal): void {
   switch (signal.of) {
     case 'Frame':
+      if (detachedSession) break;
       if (signal.is && monitor) monitor.frame(signal.is);
       frameCell.set(signal.is);
       break;
@@ -248,7 +250,13 @@ function applySignal(signal: Signal): void {
         const hostEvent =
           (host && host.is === 'Live' ? host.event : null) ?? lastLiveHostEvent ?? undefined;
         lastLiveHostEvent = null;
-        navigate({ is: 'SessionStopped', id: prev.id, hostEvent });
+        if (detachedSession === prev.id) {
+          detachedSession = null;
+          overviewCell.set(null);
+          resetRoute();
+        } else {
+          navigate({ is: 'SessionStopped', id: prev.id, hostEvent });
+        }
       }
       break;
     }
@@ -317,6 +325,15 @@ function scheduleSignalFlush(): void {
 /** Processes one core Event: State/Invalidate/Notice apply immediately; Signals coalesce per rAF. */
 export function take(event: Event): void {
   if (event.kind === 'State') {
+    const owner = stateCell.getSnapshot()?.me;
+    if (owner && owner !== event.is.me) {
+      lastLiveHostEvent = null;
+      overviewCell.set(null);
+      frameCell.set(null);
+      detachedSession = sessionCell.getSnapshot()?.id ?? null;
+      resetRoute();
+      if (detachedSession) navigate({ is: 'SessionStarted' });
+    }
     stateCell.set(event.is);
     queryCache.retryPending();
     if (event.is.captions) {
@@ -509,6 +526,7 @@ export function resetChannel(): void {
   for (const k of Object.keys(seenSeq) as Signal['of'][]) delete seenSeq[k];
   for (const k of Object.keys(pendingSignals) as Signal['of'][]) delete pendingSignals[k];
   lastLiveHostEvent = null;
+  detachedSession = null;
   stateCell.set(null);
   frameCell.set(null);
   sessionCell.set(null);

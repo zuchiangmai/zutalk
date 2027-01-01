@@ -21,8 +21,8 @@ use zutalk_core::record::shelf::{
 use zutalk_core::rt::stats::Stats;
 use zutalk_core::rt::supervise::Tree;
 
-const CITY: &str = "did:zu:4seascity4seascity4seas";
-const ORGANIZER: &str = "did:zu:organizer";
+const CITY: &str = "did:zu:citycitycitycitycitycity";
+const ORGANIZER: &str = "did:zu:hosthosthosthosthosthost";
 const NOW: i64 = 1_800_000_000_000;
 
 fn key(by: &str) -> SecretKey {
@@ -160,6 +160,7 @@ impl Respond for City {
             }
         }
         let mut hold = self.0.lock().unwrap();
+        crate::common::capture_archive_request(request);
         let (method, path) = (request.method.as_str(), request.url.path());
         let param = |name: &str| {
             request.url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned())

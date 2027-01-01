@@ -22,13 +22,16 @@ tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-dialog = "2.8.4"
 # Without its system proxy, which would reach the core's own requests through the shared reqwest.
 tauri-plugin-updater = { version = "=2.13.2", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1.54.1", features = ["macros", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "process", "sync", "time"] }
 zutalk-core = { path = "../core" }
 zutalk-log = { path = "../log" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWindow", "NSScreen", "NSView", "objc2-core-foundation"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
 
 [dev-dependencies]
 base64 = "0.23.1"

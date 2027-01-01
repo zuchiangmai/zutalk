@@ -51,7 +51,11 @@ def manifest(folder: pathlib.Path) -> dict:
         platforms |= {target: {"url": url, "signature": signature} for target in targets}
     if not platforms:
         sys.exit(f"nothing in {folder} is an update")
-    return {"version": version, "platforms": platforms}
+    release = {"version": version, "platforms": platforms}
+    notes = folder / "release-notes.txt"
+    if notes.is_file() and (body := notes.read_text(encoding="utf-8").strip()):
+        release["notes"] = body
+    return release
 
 
 folder = pathlib.Path(sys.argv[1])

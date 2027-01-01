@@ -76,20 +76,33 @@ pub fn note_look(look: Look) {
 }
 
 /// Starts the `updates` task on `shell`. When `check_enabled` is false (dev builds), no automatic
-/// check is made; manual checks report up-to-date and install requests reply immediately.
+/// check is made. The UI reports that updates are disabled.
 pub fn start(shell: &Tree, app: AppHandle, rx: Rx<UpdateReq>, check_enabled: bool) {
-    shell.spawn("updates", run(app, rx, check_enabled));
+    shell.spawn("updates", run(shell.clone(), app, rx, check_enabled));
 }
 
-async fn run(app: AppHandle, mut rx: Rx<UpdateReq>, check_enabled: bool) {
+/// Limit the plain-text release summary carried on each state snapshot to a short changelog.
+const UPDATE_NOTES_CHARS: usize = 2048;
+
+fn ready_report(update: &Update) -> UpdateReport {
+    let notes = update
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(UPDATE_NOTES_CHARS).collect());
+    UpdateReport::Ready { version: update.version.clone(), notes }
+}
+
+async fn run(shell: Tree, app: AppHandle, mut rx: Rx<UpdateReq>, check_enabled: bool) {
     let mut ready: Option<(Update, Vec<u8>)> = None;
 
     if !check_enabled {
+        app.state::<Core>().report_update(UpdateReport::Disabled).await;
         while let Some(req) = rx.recv().await {
             match req {
                 UpdateReq::Check => {
-                    note_look(Look::None);
-                    app.state::<Core>().report_update(UpdateReport::UpToDate).await;
+                    app.state::<Core>().report_update(UpdateReport::Disabled).await;
                 }
                 UpdateReq::Install(reply) => {
                     let _ = reply.send(()); // dropped: caller was cancelled
@@ -105,11 +118,13 @@ async fn run(app: AppHandle, mut rx: Rx<UpdateReq>, check_enabled: bool) {
         }
 
         if let Some((ref update, _)) = ready {
-            let version = update.version.clone();
+            let report = ready_report(update);
             match rx.recv().await {
-                Some(UpdateReq::Install(reply)) => try_install(&app, ready.as_ref(), reply),
+                Some(UpdateReq::Install(reply)) => {
+                    try_install(&shell, &app, &mut ready, reply).await
+                }
                 Some(UpdateReq::Check) => {
-                    app.state::<Core>().report_update(UpdateReport::Ready(version)).await;
+                    app.state::<Core>().report_update(report).await;
                 }
                 None => return,
             }
@@ -121,7 +136,7 @@ async fn run(app: AppHandle, mut rx: Rx<UpdateReq>, check_enabled: bool) {
                     () = &mut sleep => break,
                     req = rx.recv() => match req {
                         Some(UpdateReq::Check) => break,
-                        Some(UpdateReq::Install(reply)) => try_install(&app, ready.as_ref(), reply),
+                        Some(UpdateReq::Install(reply)) => try_install(&shell, &app, &mut ready, reply).await,
                         None => return,
                     },
                 }
@@ -130,11 +145,24 @@ async fn run(app: AppHandle, mut rx: Rx<UpdateReq>, check_enabled: bool) {
     }
 }
 
-fn try_install(app: &AppHandle, ready: Option<&(Update, Vec<u8>)>, reply: oneshot::Sender<()>) {
-    if let Some((update, bytes)) = ready
-        && update.install(bytes).is_ok()
+async fn try_install(
+    shell: &Tree,
+    app: &AppHandle,
+    ready: &mut Option<(Update, Vec<u8>)>,
+    reply: oneshot::Sender<()>,
+) {
+    if let Some(package) = ready.take()
+        && let Ok((installed, package)) = shell
+            .blocking("update.apply", move || {
+                let installed = package.0.install(&package.1).is_ok();
+                (installed, package)
+            })
+            .await
     {
-        app.restart();
+        if installed {
+            app.restart();
+        }
+        *ready = Some(package);
     }
     let _ = reply.send(()); // dropped: caller was cancelled
 }
@@ -160,11 +188,11 @@ async fn check_and_download(app: &AppHandle) -> Option<(Update, Vec<u8>)> {
     };
 
     let version = update.version.clone();
-    app.state::<Core>().report_update(UpdateReport::Downloading(version.clone())).await;
+    app.state::<Core>().report_update(UpdateReport::Downloading(version)).await;
     match update.download(|_, _| {}, || {}).await.map_err(|_| "update") {
         Ok(bytes) => {
             note_look(Look::Ready);
-            app.state::<Core>().report_update(UpdateReport::Ready(version)).await;
+            app.state::<Core>().report_update(ready_report(&update)).await;
             Some((update, bytes))
         }
         Err(code) => {

@@ -112,6 +112,7 @@ pub(crate) enum Msg {
     Do(Command),
     Booted(Box<BootOut>),
     Devices(Vec<Device>),
+    MicEnded(Arc<()>, Option<&'static str>),
     Ended(String),
     Wrote { id: String, epoch: u64, ok: bool },
     ImportSealed { id: String, epoch: u64 },
@@ -121,10 +122,10 @@ pub(crate) enum Msg {
     SignInPending { auth_gen: u64, did: String, handle: Option<String>, code: Option<String> },
     SignInFailed { auth_gen: u64, code: &'static str },
     Signed(Result<SignedOut, &'static str>),
-    QuotaUpdated { left: u64, quota: Quota, notify: bool },
-    QuotaMerged,
-    QuotaFailed(&'static str),
-    HandleResolved(Option<String>),
+    QuotaUpdated { epoch: Arc<()>, left: u64, quota: Quota, notify: bool },
+    QuotaMerged(Arc<()>),
+    QuotaFailed(Arc<()>, &'static str),
+    HandleResolved(Arc<()>, Option<String>),
     LocalShelf(LocalShelf),
     LocalDiscarded(Result<LocalShelf, &'static str>),
     Copied,
@@ -147,7 +148,7 @@ pub(crate) enum Msg {
     City { job: u64, result: Result<Calendar, End> },
     FilingReady(String, Filing),
     Filed { id: String, epoch: u64, said: Option<&'static str> },
-    Claimed(Result<(), &'static str>),
+    Claimed(Arc<()>, Result<(), &'static str>),
     Moved(String, Result<Vec<(String, String)>, &'static str>),
     OwnKeyDone(Result<OwnKeyOut, &'static str>),
     VenueSpaces(Result<(String, i64, Vec<CitySpace>), End>),
@@ -160,6 +161,7 @@ impl Msg {
             Msg::Do(command) => command.kind(),
             Msg::Booted(_) => "Booted",
             Msg::Devices(_) => "Devices",
+            Msg::MicEnded(..) => "MicEnded",
             Msg::Ended(_) => "Ended",
             Msg::Wrote { .. } => "Wrote",
             Msg::ImportSealed { .. } => "ImportSealed",
@@ -170,9 +172,9 @@ impl Msg {
             Msg::SignInFailed { .. } => "SignInFailed",
             Msg::Signed(_) => "Signed",
             Msg::QuotaUpdated { .. } => "QuotaUpdated",
-            Msg::QuotaMerged => "QuotaMerged",
-            Msg::QuotaFailed(_) => "QuotaFailed",
-            Msg::HandleResolved(_) => "HandleResolved",
+            Msg::QuotaMerged(_) => "QuotaMerged",
+            Msg::QuotaFailed(..) => "QuotaFailed",
+            Msg::HandleResolved(..) => "HandleResolved",
             Msg::LocalShelf(_) => "LocalShelf",
             Msg::LocalDiscarded(_) => "LocalDiscarded",
             Msg::Copied => "Copied",
@@ -195,7 +197,7 @@ impl Msg {
             Msg::City { .. } => "City",
             Msg::FilingReady(_, _) => "FilingReady",
             Msg::Filed { .. } => "Filed",
-            Msg::Claimed(_) => "Claimed",
+            Msg::Claimed(..) => "Claimed",
             Msg::Moved(_, _) => "Moved",
             Msg::OwnKeyDone(_) => "OwnKeyDone",
             Msg::VenueSpaces(_) => "VenueSpaces",
@@ -251,6 +253,10 @@ pub(crate) struct Hub {
     refresh_in_flight: Option<u64>,
     refresh_synced: u64,
     need_retain: bool,
+    account_epoch: Arc<()>,
+    caption_tree: Option<Tree>,
+    key_writes: usize,
+    reconnect_after_key: bool,
     auth_gen: u64,
     host_gen: u64,
     calendar_job: u64,
@@ -319,6 +325,10 @@ impl Hub {
             refresh_in_flight: None,
             refresh_synced: 0,
             need_retain: false,
+            account_epoch: Arc::new(()),
+            caption_tree: None,
+            key_writes: 0,
+            reconnect_after_key: false,
             auth_gen: 0,
             host_gen: 0,
             calendar_job: 0,
@@ -464,10 +474,33 @@ impl Hub {
         }
     }
 
+    fn restart_busy(&self) -> bool {
+        self.recording.is_some()
+            || !self.importing.is_empty()
+            || self.venue_running()
+            || self.state.host != HostState::Idle
+            || !self.filing.is_empty()
+            || !self.refining.is_empty()
+            || !self.pending_filings.is_empty()
+            || self
+                .state
+                .venue
+                .transfers
+                .iter()
+                .any(|t| t.state == super::proto::VenueTransferState::Uploading)
+    }
+
     fn publish(&mut self) {
         if self.boot == Boot::Starting {
             return;
         }
+        if self.state.me.is_some()
+            && let Some((left, quota)) = self.work.live_balance(&self.account_epoch)
+        {
+            self.state.left = Some(left);
+            self.state.quota = Some(quota);
+        }
+        self.state.restart_busy = self.state.update.is_some() && self.restart_busy();
         if self.sent.as_ref() != Some(&self.state) {
             self.sent = Some(self.state.clone());
             self.state_reg.set(self.state.clone());
@@ -521,7 +554,32 @@ impl Hub {
         }
     }
 
+    fn disconnect_captions(&mut self) {
+        self.reconnect_after_key = false;
+        if let Some(tree) = self.caption_tree.take() {
+            tree.cancel();
+            self.state.captions = false;
+            self.frame_reg.set(Frame::default());
+            self.session_reg.change(|cur| {
+                let s = cur.as_ref()?;
+                if s.status == Status::Paused {
+                    return None;
+                }
+                Some(Some(Session {
+                    status: Status::AudioOnly { why: "captions.off".into() },
+                    ..s.clone()
+                }))
+            });
+        }
+    }
+
     fn apply_signed(&mut self, out: SignedOut) {
+        if self.state.me.is_some() && self.state.me != out.me {
+            self.disconnect_captions();
+            self.state.setup.topics.clear();
+        }
+        self.account_epoch = out.epoch;
+        self.state.quota = None;
         self.state.unmoved.clear();
         for c in out.say {
             self.said.say(c);
@@ -530,9 +588,6 @@ impl Hub {
         self.state.me = out.me;
         self.shelf_by = out.shelf_by;
         self.state.handle = out.handle;
-        if self.state.me.is_none() {
-            self.state.quota = None;
-        }
         self.state.rotation_unsaved = out.rotation_unsaved;
         self.state.local_shelf = out.local_shelf;
         self.apply_refreshed(out.refreshed);
@@ -543,6 +598,7 @@ impl Hub {
     fn maybe_warm_live(&self) {
         if self.boot != Boot::Ready
             || self.recording.is_some()
+            || (self.venue_active && !self.state.setup.venue.live_captions)
             || self.state.me.is_none()
             || self.state.left == Some(0)
         {
@@ -557,7 +613,18 @@ impl Hub {
         match msg {
             Msg::Do(command) => self.command(command)?,
             Msg::Booted(out) => {
-                let BootOut { mut setup, signed, diagnostics } = *out;
+                let BootOut { mut setup, signed, diagnostics, first_run } = *out;
+                let unconfigured =
+                    first_run
+                        && signed.me.is_none()
+                        && signed.local_shelf.recordings == 0
+                        && !signed.refreshed.keys.iter().any(|(service, source)| {
+                            service == "soniox" && *source != From::Nowhere
+                        });
+                self.state.first_run = unconfigured.then_some(true);
+                if unconfigured {
+                    setup.record_only = true;
+                }
                 self.state.diagnostics = diagnostics;
                 setup.topics = topic::normalize_selected_topics(setup.topics);
                 setup.venue = setup.venue.normalized();
@@ -571,6 +638,11 @@ impl Hub {
                 self.maybe_warm_live();
             }
             Msg::Devices(devices) => self.state.devices = devices,
+            Msg::MicEnded(id, error) => {
+                if self.work.end_mic_check(Some(&id)) {
+                    self.state.mic_check = error.map(str::to_owned);
+                }
+            }
             Msg::Ended(id) if self.under_way(&id) => {
                 self.stop();
             }
@@ -653,14 +725,18 @@ impl Hub {
             Msg::Signed(res) => match res {
                 Ok(out) => self.apply_signed(out),
                 Err(c) => {
-                    if matches!(self.state.auth, AuthFlow::Confirming { .. }) {
+                    if matches!(
+                        self.state.auth,
+                        AuthFlow::Confirming { .. } | AuthFlow::Creating | AuthFlow::Recovering
+                    ) {
                         self.set_auth(AuthEvent::Failed, c);
                     }
                     return Err(c);
                 }
             },
-            Msg::QuotaUpdated { left, quota, notify } => {
-                if self.state.me.is_some() {
+            Msg::QuotaUpdated { epoch, left, quota, notify } => {
+                if Arc::ptr_eq(&epoch, &self.account_epoch) {
+                    self.work.sync_current_limit(&epoch);
                     self.state.left = Some(left);
                     self.state.quota = Some(quota);
                     if notify {
@@ -670,10 +746,19 @@ impl Hub {
                     }
                 }
             }
-            Msg::QuotaMerged => self.mark_dirty(),
-            Msg::QuotaFailed(c) => return Err(c),
-            Msg::HandleResolved(handle) => {
-                if self.state.me.is_some() {
+            Msg::QuotaMerged(epoch) => {
+                if Arc::ptr_eq(&epoch, &self.account_epoch) {
+                    self.work.sync_current_limit(&epoch);
+                    self.mark_dirty();
+                }
+            }
+            Msg::QuotaFailed(epoch, c) => {
+                if Arc::ptr_eq(&epoch, &self.account_epoch) {
+                    return Err(c);
+                }
+            }
+            Msg::HandleResolved(epoch, handle) => {
+                if Arc::ptr_eq(&epoch, &self.account_epoch) {
                     self.state.handle = handle;
                 }
             }
@@ -713,6 +798,11 @@ impl Hub {
             }
             Msg::InstallFailed(c) => {
                 self.set_boot(BootEvent::InstallFailed, "update.install");
+                self.state.update_status = self
+                    .state
+                    .update
+                    .clone()
+                    .map_or(UpdateStatus::Failed, |version| UpdateStatus::Ready { version });
                 return Err(c);
             }
             Msg::Refreshed(res) => {
@@ -804,6 +894,10 @@ impl Hub {
                 self.state.title_download_bytes = None;
             }
             Msg::UpdateReported(report) => match report {
+                UpdateReport::Disabled => {
+                    self.update_manual = false;
+                    self.state.update_status = UpdateStatus::Disabled;
+                }
                 UpdateReport::Checking => {
                     if self.state.update.is_none() {
                         self.state.update_status = UpdateStatus::Checking;
@@ -814,7 +908,8 @@ impl Hub {
                         self.state.update_status = UpdateStatus::Downloading { version };
                     }
                 }
-                UpdateReport::Ready(version) => {
+                UpdateReport::Ready { version, notes } => {
+                    self.state.update_notes = notes;
                     self.update_told_fail = false;
                     self.state.update = Some(version.clone());
                     self.state.update_status = UpdateStatus::Ready { version };
@@ -868,9 +963,12 @@ impl Hub {
                     }
                 }
             }
-            Msg::Claimed(done) => {
-                done?;
-                self.mark_dirty();
+            Msg::Claimed(epoch, done) => {
+                if Arc::ptr_eq(&epoch, &self.account_epoch) {
+                    done?;
+                    self.work.sync_current_limit(&epoch);
+                    self.mark_dirty();
+                }
             }
             Msg::Moved(by, skipped) => {
                 self.moving = false;
@@ -881,20 +979,27 @@ impl Hub {
                     self.state.unmoved = migrate::cap_unmoved(skipped?);
                 }
             }
-            Msg::OwnKeyDone(res) => match res {
-                Ok(out) => {
-                    self.state.keys = out.keys;
-                    self.state.left = out.left;
-                    if let Some(survey) = out.survey {
-                        self.apply_survey(survey);
+            Msg::OwnKeyDone(res) => {
+                self.key_writes = self.key_writes.saturating_sub(1);
+                match res {
+                    Ok(out) => {
+                        self.state.keys = out.keys;
+                        self.state.left = out.left;
+                        if let Some(survey) = out.survey {
+                            self.apply_survey(survey);
+                        }
+                        self.maybe_warm_live();
+                        if self.key_writes == 0 && std::mem::take(&mut self.reconnect_after_key) {
+                            self.reconnect()?;
+                        }
                     }
-                    self.maybe_warm_live();
+                    Err(c) => {
+                        self.reconnect_after_key = false;
+                        self.mark_dirty();
+                        return Err(c);
+                    }
                 }
-                Err(c) => {
-                    self.mark_dirty();
-                    return Err(c);
-                }
-            },
+            }
             Msg::VenueSpaces(res) => match res {
                 Ok((city_did, clock_offset_ms, spaces)) => {
                     self.work.venue_set_spaces(city_did, clock_offset_ms, spaces)?;
@@ -920,6 +1025,20 @@ impl Hub {
             return Err("sign_in.first");
         }
         match command {
+            Command::MicCheck { on, device } => {
+                if on
+                    && (self.recording.is_some()
+                        || self.venue_running()
+                        || self.boot != Boot::Ready)
+                {
+                    return Err("recording.under_way");
+                }
+                self.stop_mic_check();
+                if on {
+                    self.work.check_mic(device);
+                    self.state.mic_check = Some("checking".into());
+                }
+            }
             Command::Start => {
                 if self.venue_running() {
                     return Err("recording.under_way");
@@ -1090,7 +1209,10 @@ impl Hub {
                 self.set_auth(AuthEvent::BeginConfirm, "confirm");
             }
             Command::CancelSignIn => {
-                if matches!(self.state.auth, AuthFlow::Confirming { .. }) {
+                if matches!(
+                    self.state.auth,
+                    AuthFlow::Confirming { .. } | AuthFlow::Creating | AuthFlow::Recovering
+                ) {
                     return Err("busy");
                 }
                 self.bump_auth_gen();
@@ -1138,6 +1260,9 @@ impl Hub {
                 self.work.discard_local()?;
             }
             Command::SignOut => {
+                self.work.sign_out(self.state.setup.keep, self.busy_ids())?;
+                self.account_epoch = Arc::new(());
+                self.disconnect_captions();
                 if self.venue_running() {
                     self.venue_active = false;
                     self.state.captions = false;
@@ -1160,7 +1285,6 @@ impl Hub {
                 self.state.handle = None;
                 self.state.quota = None;
                 self.state.unmoved.clear();
-                self.work.sign_out(self.state.setup.keep, self.busy_ids())?;
             }
             Command::CopyRotation => self.work.copy_rotation()?,
             Command::RotationSaved => self.work.rotation_saved()?,
@@ -1168,6 +1292,8 @@ impl Hub {
                 let service = Service::ALL.into_iter().find(|s| s.name() == service);
                 let service = service.ok_or("keys.which")?;
                 let next_from = From::of(key.is_some(), self.state.me.is_some());
+                self.work.own_key(service, key, self.busy_ids())?;
+                self.key_writes += 1;
                 if let Some((_, from)) =
                     self.state.keys.iter_mut().find(|(name, _)| name == service.name())
                 {
@@ -1175,7 +1301,6 @@ impl Hub {
                 } else {
                     self.state.keys.push((service.name().into(), next_from));
                 }
-                self.work.own_key(service, key, self.busy_ids())?;
             }
             Command::Captions { show } => self.state.captions = show,
             Command::CaptionLock { locked } => {
@@ -1227,6 +1352,7 @@ impl Hub {
             Command::SetAutoTitles { enabled } => {
                 self.work.manage_titles(ModelAction::Automatic(enabled))?
             }
+            Command::CheckUpdate if self.state.update_status == UpdateStatus::Disabled => {}
             Command::CheckUpdate => {
                 if let Some(version) = self.state.update.clone() {
                     self.state.update_status = UpdateStatus::Ready { version };
@@ -1245,13 +1371,15 @@ impl Hub {
             Command::Update
                 if self.recording.is_some()
                     || !self.importing.is_empty()
-                    || self.state.venue.phase == VenuePhase::Capturing =>
+                    || self.venue_running() =>
             {
                 return Err("update.recording");
             }
             Command::Update if self.boot == Boot::Installing => return Err("update.installing"),
+            Command::Update if self.restart_busy() => return Err("update.busy"),
             Command::Update => {
                 self.set_boot(BootEvent::Install, "update");
+                self.state.update_status = UpdateStatus::Installing;
                 self.work.install();
             }
             Command::City { address } => self.calendar_job = self.work.city(address),
@@ -1272,6 +1400,7 @@ impl Hub {
                 self.work.venue_switch_space(trimmed_space, trimmed_name)?;
             }
             Command::VenueStart => {
+                self.stop_mic_check();
                 if self.recording.is_some() {
                     return Err("recording.under_way");
                 }
@@ -1392,6 +1521,9 @@ impl Hub {
 
     fn caption_streams(&self, file: bool) -> Result<Vec<lane::Stream>, &'static str> {
         let setup = &self.state.setup;
+        if !file && setup.record_only {
+            return Err("captions.off");
+        }
         let service = Service::Soniox;
         let from = self
             .state
@@ -1401,7 +1533,9 @@ impl Hub {
             .map_or(From::Nowhere, |(_, from)| *from);
         let streams = lane::captions_for(file, &setup.spoken, &setup.shown, from != From::Nowhere)?;
         if from == From::Granted {
-            if self.state.left == Some(0) {
+            if self.state.left == Some(0)
+                && self.state.quota.as_ref().is_none_or(|q| q.held_micros.unwrap_or_default() <= 0)
+            {
                 return Err("captions.quota");
             }
             if self.state.quota.as_ref().is_some_and(|q| quota::is_exhausted(q, service, now())) {
@@ -1471,7 +1605,13 @@ impl Hub {
 
     /// A recording from the sound the person chose, or from a file: a file has no live
     /// captions, and its name is the recording's title.
+    fn stop_mic_check(&mut self) {
+        self.work.end_mic_check(None);
+        self.state.mic_check = None;
+    }
+
     fn start(&mut self, source: Source) -> Result<(), &'static str> {
+        self.stop_mic_check();
         if self.recording.is_some() {
             return Err("recording.under_way");
         }
@@ -1507,6 +1647,7 @@ impl Hub {
             title_candidates,
             spoken,
             shown,
+            record_only: !file && setup.record_only,
             source: source_name,
             topics,
             ..About::default()
@@ -1514,6 +1655,7 @@ impl Hub {
         let (mode, watching) = watch::channel(Mode::Recording);
         let (reconnect, reconnect_rx) = watch::channel(0u64);
         let refine_gen = self.bump_job_gen();
+        let caption_tree = self.tree.child("captions");
         self.work.start_recording(
             id.clone(),
             refine_gen,
@@ -1523,6 +1665,7 @@ impl Hub {
             captions,
             watching,
             reconnect_rx,
+            caption_tree.clone(),
             self.frame_reg.clone(),
             self.session_reg.clone(),
             self.level_reg.clone(),
@@ -1553,6 +1696,7 @@ impl Hub {
             viewers,
             event_title,
         }));
+        self.caption_tree = Some(caption_tree);
         self.recording = Some((id, refine_gen, mode, reconnect));
         Ok(())
     }
@@ -1562,13 +1706,23 @@ impl Hub {
         Ok(())
     }
 
-    fn reconnect(&self) -> Result<(), &'static str> {
-        self.recording.as_ref().ok_or("recording.none")?.3.send_modify(|n| *n += 1);
+    fn reconnect(&mut self) -> Result<(), &'static str> {
+        if self.recording.is_some() && self.caption_tree.is_none() {
+            return Err("captions.off");
+        }
+        let recording = self.recording.as_ref().ok_or("recording.none")?;
+        if self.key_writes > 0 {
+            self.reconnect_after_key = true;
+        } else {
+            recording.3.send_modify(|n| *n += 1);
+        }
         Ok(())
     }
 
     fn stop(&mut self) {
+        self.reconnect_after_key = false;
         if let Some((id, refine_gen, mode, _)) = self.recording.take() {
+            self.caption_tree = None;
             mode.send_replace(Mode::Stopped);
             self.state.captions = false;
             self.session_reg.set(None);

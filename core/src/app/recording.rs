@@ -328,6 +328,7 @@ pub(crate) struct Start {
     pub captions: Result<Vec<Stream>, &'static str>,
     pub mode: watch::Receiver<Mode>,
     pub reconnect: watch::Receiver<u64>,
+    pub caption_tree: Tree,
     pub shelf: Arc<Shelf>,
     pub keys: Arc<Chain>,
     pub config: Arc<Config>,
@@ -370,7 +371,8 @@ fn report_status(
     session: &Register<Option<Session>>,
     id: &str,
     told: &mut Option<Status>,
-    next: Status,
+    mut next: Status,
+    captions: &Tree,
 ) {
     if told.as_ref() == Some(&next) {
         return;
@@ -378,6 +380,9 @@ fn report_status(
     let mut active = false;
     session.change(|current| {
         let current_session = current.as_ref().filter(|s| s.id == id)?;
+        if captions.is_cancelled() && next != Status::Paused {
+            next = Status::AudioOnly { why: "captions.off".into() };
+        }
         active = true;
         (current_session.status != next)
             .then(|| Some(Session { status: next.clone(), ..current_session.clone() }))
@@ -567,6 +572,7 @@ struct ColumnHealth {
 }
 
 struct FrameShared {
+    captions: Tree,
     id: String,
     shown: Vec<String>,
     streams: Vec<Stream>,
@@ -832,7 +838,9 @@ impl FramePart {
         }
         if *self.mode.borrow() != Mode::Stopped && is_active(&self.shared.session, &self.shared.id)
         {
-            self.shared.frame_reg.set(frame);
+            self.shared
+                .frame_reg
+                .change(|_| (!self.shared.captions.is_cancelled()).then_some(frame));
             self.shared.frame_gauge.set(self.shared.frame_reg.seq());
         }
         let next = status(
@@ -842,7 +850,13 @@ impl FramePart {
             self.shared.quiet,
         );
         let mut relay = self.shared.relay.lock().await;
-        report_status(&self.shared.session, &self.shared.id, &mut relay.told, next);
+        report_status(
+            &self.shared.session,
+            &self.shared.id,
+            &mut relay.told,
+            next,
+            &self.shared.captions,
+        );
     }
 }
 
@@ -1241,6 +1255,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
         kick_tx: Arc<watch::Sender<u64>>,
         kick_rx: watch::Receiver<u64>,
     }
+    let mut billing_run = None;
     let mut lane_specs: Vec<LaneSpec> = Vec::new();
     let mut lane_dones: Vec<oneshot::Receiver<()>> = Vec::new();
     let mut tape_done: Option<Kept> = None;
@@ -1426,7 +1441,14 @@ pub(crate) async fn run(mut start: Start) -> Done {
 
                 let mut kicks = Vec::with_capacity(streams.len());
                 if !streams.is_empty() {
-                    start.keys.begin_live(streams.len());
+                    let run = start.keys.begin_live(streams.len());
+                    billing_run = Some(run);
+                    lane::checkpoint_usage(
+                        &start.root,
+                        start.keys.clone(),
+                        run,
+                        start.mode.clone(),
+                    );
                     info!(
                         "topic.context",
                         rec = Id(&start.id),
@@ -1465,7 +1487,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     );
                     let (done_tx, done_rx) = oneshot::channel();
                     lane_dones.push(done_rx);
-                    recording.spawn(LANE_NAMES[n], async move {
+                    start.caption_tree.spawn(LANE_NAMES[n], async move {
                         let running = lane::run(
                             n,
                             stream,
@@ -1492,6 +1514,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                 });
                 let watch_streams = streams.clone();
                 let frame_shared = Arc::new(FrameShared {
+                    captions: start.caption_tree.clone(),
                     id: start.id.clone(),
                     shown: start.about.shown.clone(),
                     streams,
@@ -1558,6 +1581,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
 
     // Main recording state-machine loop.
     let mut reconnect_open = true;
+    let mut detached = false;
     loop {
         // Carry out any effects produced by the latest transition.
         let mut step_done = false;
@@ -1630,7 +1654,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
                             let origin = lane::Origin { edge, why };
                             let (done_tx, done_rx) = oneshot::channel();
                             lane_dones[n] = done_rx;
-                            recording.spawn(LANE_NAMES[n], async move {
+                            start.caption_tree.spawn(LANE_NAMES[n], async move {
                                 let running = lane::run_from(
                                     n,
                                     stream,
@@ -1689,6 +1713,10 @@ pub(crate) async fn run(mut start: Start) -> Done {
                 Effect::Close(Step::Lanes) => {
                     for done in std::mem::take(&mut lane_dones) {
                         let _ = done.await; // dropped: lane task cancelled or already ended
+                    }
+                    start.caption_tree.wait().await;
+                    if let Some(run) = billing_run.take() {
+                        start.keys.retire_live(run);
                     }
                     // Dropping our clone closes `lane.events`, telling `frame` no more events will come.
                     drop(lane_tx_hold.take());
@@ -1761,6 +1789,21 @@ pub(crate) async fn run(mut start: Start) -> Done {
 
         // Active recording/paused wait: mode changes, reconnects, capture end, or fatal tape writer.
         tokio::select! {
+            biased;
+            () = start.caption_tree.cancelled(), if !detached => {
+                detached = true;
+                reconnect_open = false;
+                start.caption_tree.wait().await;
+                for lane in &gauges.lanes {
+                    lane.sent.ended("done");
+                }
+                let keys = start.keys.clone();
+                if billing_run.take().is_some_and(|run| keys.retire_live(run)) {
+                    start.root.spawn("recording.settle", async move {
+                        keys.flush_pending_settle().await;
+                    });
+                }
+            }
             changed = start.mode.changed() => {
                 let next_mode = changed.map_or(Mode::Stopped, |()| *start.mode.borrow_and_update());
                 pending_effects = transition(

@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { IconLayoutSidebarLeftCollapse } from '@tabler/icons-react';
+import { type ReactNode, useState } from 'react';
 import type { LibraryRow } from '$proto/LibraryRow';
 import type { LibrarySummary } from '$proto/LibrarySummary';
 import type { Progress } from '$proto/Progress';
@@ -70,11 +71,13 @@ export type SidebarProps = {
   route: Route;
   me: string | null;
   handle?: string | null;
-  hasUpdate?: boolean;
+  updateMenu?: ReactNode;
   nowMs?: number;
   onGo: (route: Route) => void;
   onImport?: () => void;
   onOpenSearch: () => void;
+  collapsed?: boolean;
+  onCollapse?: () => void;
   onOpenIdentity?: () => void;
 };
 
@@ -88,11 +91,13 @@ export function Sidebar({
   route,
   me,
   handle = null,
-  hasUpdate = false,
+  updateMenu,
   nowMs = Date.now(),
   onGo,
   onImport,
   onOpenSearch,
+  collapsed = false,
+  onCollapse,
   onOpenIdentity,
 }: SidebarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -120,9 +125,12 @@ export function Sidebar({
   };
 
   return (
-    <aside className={`side${mobileOpen ? ' open' : ''}`}>
+    <aside className={`side${mobileOpen ? ' open' : ''}`} inert={collapsed} aria-hidden={collapsed || undefined}>
       <div className="side-top">
-        <span className="word">ZuTalk</span>
+          {onCollapse && <button type="button" className="icon-btn" aria-label={t('nav.collapse')} title={t('nav.collapse') + ' (⌘B / Ctrl+B)'} onClick={onCollapse}>
+            <IconLayoutSidebarLeftCollapse size={18} />
+          </button>}
+        <span className="word"><span className="brand-mark" aria-hidden="true" />ZuTalk</span>
         <div className="side-top-acts">
           <button
             type="button"
@@ -172,6 +180,16 @@ export function Sidebar({
       </button>
 
       <nav className="list" aria-label={t('nav.home')}>
+        <button
+          type="button"
+          className={`fold${route.page === 'library' && !route.month ? ' on' : ''}`}
+          style={{ marginTop: 8 }}
+          onClick={() => goAndCloseDrawer({ page: 'library', month: null })}
+        >
+          <Icon name="folder" />
+          <span>{t('nav.all')}</span>
+          <span className="n">{totalCount}</span>
+        </button>
         {session && (
           <>
             <div className="day">{t('group.today')}</div>
@@ -236,8 +254,9 @@ export function Sidebar({
           </div>
         ))}
 
-        {!session && groups.length === 0 && (
-          <div className="day" style={{ marginTop: 8 }}>
+        {!session && totalCount === 0 && groups.length === 0 && (
+          <div className="side-empty">
+            <Icon name="waveform" size="lg" />
             {t('empty')}
           </div>
         )}
@@ -263,16 +282,6 @@ export function Sidebar({
           </div>
         )}
 
-        <button
-          type="button"
-          className={`fold${route.page === 'library' && !route.month ? ' on' : ''}`}
-          style={{ marginTop: 8 }}
-          onClick={() => goAndCloseDrawer({ page: 'library', month: null })}
-        >
-          <Icon name="folder" size="s" />
-          <span>{t('nav.all')}</span>
-          <span className="n">{totalCount}</span>
-        </button>
       </nav>
 
       {hasLaneActivity && (
@@ -305,6 +314,7 @@ export function Sidebar({
       )}
 
       <div className="side-foot">
+        {updateMenu}
         <div className="side-foot-nav">
           <button
             type="button"
@@ -315,7 +325,6 @@ export function Sidebar({
           >
             <Icon name="settings" size="s" />
             <span className="side-foot-label">{t('nav.settings')}</span>
-            {hasUpdate && <span className="side-update-dot" aria-hidden="true" />}
           </button>
         </div>
 
@@ -324,7 +333,7 @@ export function Sidebar({
             type="button"
             className={`side-account${route.page === 'settings' ? ' on' : ''}`}
             title={identityLabel}
-            onClick={() => goAndCloseDrawer({ page: 'settings' })}
+            onClick={() => goAndCloseDrawer({ page: 'settings', section: 'account' })}
           >
             <span className="avatar" aria-hidden="true">
               {avatarChar}
@@ -336,17 +345,18 @@ export function Sidebar({
           <button
             type="button"
             className="side-account local"
-            aria-label={t('identity.local')}
+            aria-label={t('signin')}
+            title={t('identity.ask.login')}
             onClick={() => {
               setMobileOpen(false);
               onOpenIdentity?.();
             }}
           >
             <span className="avatar local" aria-hidden="true">
-              {avatarChar}
+              <Icon name="lock" size="s" />
             </span>
-            <span className="me">{identityLabel}</span>
-            <span className="side-signin-chip">{t('identity.ask.login')}</span>
+            <span className="me">{t('signin')}</span>
+            <Icon name="chevron-right" size="s" />
           </button>
         )}
       </div>

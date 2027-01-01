@@ -4,8 +4,10 @@
 
 ## 1. 应用怎么更新自己
 
-- 外壳用 Tauri 官方的更新插件 `tauri-plugin-updater`，版本锁在 `=2.13.2`。启动时看一次，之后每 6 小时（`LOOK_MS`）看一次，直到下到一个比自己新的版本、并用配置里的公钥核对过签名；这时界面顶栏出现一个按钮「更新」。
-- 按下去：有录音在进行就不装，说 `update.recording`；没有才装，装好就重启。装不上说 `update.install`，下好的版本留着，可以再按。录音的转写如果正写到一半，重启后照崩溃恢复的路重写，不丢字。
+生成 `latest.json` 前，可以在发布文件夹内放入 UTF-8 纯文本 `release-notes.txt`。生成脚本将说明写入 `notes`，客户端下载并验证更新后最多展示前 2048 个字符。不提供说明时只展示版本和状态。本地开发版不连接更新服务。
+
+- 外壳用 Tauri 官方的更新插件 `tauri-plugin-updater`，版本锁在 `=2.13.2`。启动时看一次，之后每 6 小时（`LOOK_MS`）看一次，直到下到一个比自己新的版本、并用配置里的公钥核对过签名；首页右下角的「版本与更新」会显示已就绪的版本。打开后可以查看版本说明。
+- 点「重启并更新」后才安装。录音、导入、主持、驻地模式及后台任务进行时暂停安装。装好后重启。装不上说 `update.install`，下好的版本留着，可以再按。录音的转写如果正写到一半，重启后照崩溃恢复的路重写，不丢字。
 - 找不到、下不来、签名不对，都说一次 `update`，直到某次看得顺利；每次检查都写结构化事件 `update.look`（`none` / `ready` / `update`）。
 - 页面没有更新插件和剪贴板插件的权限：`app/capabilities/default.json` 仅授予 `main`、`captions` 两个窗口 `core:default`、`core:window:allow-start-dragging`、`dialog:default`，且 CSP 锁在 `default-src 'self'`；看、下、装都在外壳里。开发构建（`tauri dev`）不看，它没有装好的应用可替换。
 - 去哪里看只有一个值：`app/tauri.conf.json` 的 `plugins.updater.endpoints`，现在是 GitHub 上最新一个 Release 里的 `latest.json`：
@@ -64,7 +66,7 @@ rm -P "$K"
 
    `target/universal-apple-darwin/release/bundle/` 下面：`macos/ZuTalk.app.tar.gz` 和它的 `.sig` 给更新用；`dmg/ZuTalk_<版本>_universal.dmg` 给新装的人，也给 Sparkle 那一跳（§4）。`codesign --verify --deep --strict` 核一下 `macos/ZuTalk.app`：整包是 ad-hoc 签名（配置里 `signingIdentity: "-"`），和旧版一样。后续如切到 Apple Developer ID 签名与公证，将 `signingIdentity` 改为证书名并在构建后跑 `xcrun notarytool submit ... --wait` + `xcrun stapler staple`，再核对 `spctl --assess --type execute`。
 4. **Windows、Linux（三平台打包与图标补齐）。**
-   - 当前 `app/icons/` 只含 `32x32.png`、`128x128.png`、`icon.png`。首次打 Windows / Linux 包前，在 `app/` 下执行 `cargo tauri icon icons/icon.png` 生成 `icons/icon.ico` 与 `icons/icon.icns` 并加入 `app/tauri.conf.json` 的 `bundle.icon`。
+   - 仓库附带各平台图标。在 macOS 上修改图标后，从仓库根目录运行 `swift scripts/icons.swift`，同时生成桌面图标和小尺寸单色模板。打包时将 `ui/src/ds/zutalk.svg` 作为 `Contents/Resources/ZuTalkTemplate.svg` 放入 macOS 应用。
    - 在 Windows / Linux 机器上构建时不签（同样显式传 `ZUTALK_SERVER` 与 `ZUTALK_ROOMS`）：
      `ZUTALK_SERVER="https://zuchiangmai.com" ZUTALK_ROOMS="https://zutalk.exe.xyz" cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'`
    - 把产物 `bundle/nsis/ZuTalk_<版本>_x64-setup.exe` 或 `bundle/appimage/ZuTalk_<版本>_amd64.AppImage` 拷回本机 Mac 上签名，私钥不离开本机 Mac：

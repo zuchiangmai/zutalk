@@ -42,9 +42,10 @@ pub type Install = Arc<dyn Fn() + Send + Sync>;
 /// Progress or outcome reported by the shell's update task to the hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateReport {
+    Disabled,
     Checking,
     Downloading(String),
-    Ready(String),
+    Ready { version: String, notes: Option<String> },
     UpToDate,
     Failed(&'static str),
 }
@@ -238,6 +239,14 @@ impl Core {
         let state_reading = state_reg.read();
         let host_busy = host_busy_reg.read();
         let recording_busy = recording_busy_reg.read();
+        if !cfg!(debug_assertions) && config.rooms.starts_with("https://") {
+            super::reporting::start(
+                &work_tree,
+                &config.rooms,
+                state_reading.clone(),
+                said_reading.clone(),
+            );
+        }
         let outlet = Outlet {
             state: state_reading.clone(),
             frame: frame_reg.read(),
@@ -325,7 +334,7 @@ impl Core {
     /// ready to install, or what kept it from being had.
     pub async fn looked(&self, found: Result<String, &'static str>) {
         let report = match found {
-            Ok(version) => UpdateReport::Ready(version),
+            Ok(version) => UpdateReport::Ready { version, notes: None },
             Err(code) => UpdateReport::Failed(code),
         };
         self.report_update(report).await;

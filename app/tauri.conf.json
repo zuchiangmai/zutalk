@@ -13,6 +13,8 @@
     "windows": [
       {
         "label": "main",
+        "titleBarStyle": "Transparent",
+        "hiddenTitle": true,
         "title": "ZuTalk",
         "url": "index.html",
         "width": 1000,
@@ -47,7 +49,10 @@
     ],
     "macOS": {
       "bundleVersion": "109",
-      "files": { "Helpers/zutalk-title": "../target/title-helper/zutalk-title" },
+      "files": {
+        "Helpers/zutalk-title": "../target/title-helper/zutalk-title",
+        "Resources/ZuTalkTemplate.svg": "../ui/src/ds/zutalk.svg"
+      },
       "entitlements": "Entitlements.plist",
       "minimumSystemVersion": "12.5",
       "signingIdentity": "-"

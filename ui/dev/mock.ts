@@ -97,6 +97,7 @@ export const DEFAULT_CAPTION_PREFS = {
 
 export const EMPTY: State = {
   version: '0.9.5',
+  restart_busy: false,
   me: null,
   auth: { is: 'Idle' },
   handle: null,
@@ -114,6 +115,7 @@ export const EMPTY: State = {
   setup: {
     spoken: [],
     shown: [],
+    record_only: false,
     sound: 'Mic',
     device: null,
     mode: 'Audience',
@@ -263,6 +265,7 @@ export function mockBus(recording = false, preview = false): Bus {
     setup: {
       spoken: ['zh', 'th'],
       shown: ['zh', 'th', 'en'],
+      record_only: false,
       sound: 'Mic',
       device: null,
       mode: 'Audience',
@@ -748,6 +751,10 @@ export function mockBus(recording = false, preview = false): Bus {
 
   let titleDownload = 0;
   const handlers: { [D in Command['do']]: (c: Extract<Command, { do: D }>) => void } = {
+    MicCheck: ({ on }) => {
+      s.mic_check = on ? 'checking' : undefined;
+      emit();
+    },
     Start: () => {
       if (session || s.venue.phase !== 'Off') {
         on({ kind: 'Notice', is: 'recording.under_way' });
@@ -769,7 +776,7 @@ export function mockBus(recording = false, preview = false): Bus {
       session = {
         id,
         started: Date.now(),
-        status: { is: 'Connecting' },
+        status: s.setup.record_only ? { is: 'AudioOnly', why: 'captions.off' } : { is: 'Connecting' },
         outbound,
         viewers,
         event_title: eventTitle,
@@ -782,7 +789,7 @@ export function mockBus(recording = false, preview = false): Bus {
       emitSession();
       emitInvalidate('Library');
       emitInvalidate('Recording', id);
-      laterSession(800, () => session && (session.status = { is: 'Recording' }));
+      if (!s.setup.record_only) laterSession(800, () => session && (session.status = { is: 'Recording' }));
     },
     Import: ({ paths }) => {
       if (paths.length === 0) return;
@@ -1651,7 +1658,7 @@ export function mockBus(recording = false, preview = false): Bus {
             ? Date.now() - session!.started
             : Date.now() - (s.venue.reel_started_ms ?? Date.now());
           const langs = s.setup.shown.filter((l) => l in SCRIPT);
-          if (live || s.setup.venue.live_captions) {
+          if (live ? session?.status.is !== 'AudioOnly' : s.setup.venue.live_captions) {
             emitFrame(talk(elapsed, langs.length ? langs : ['zh', 'en']));
           }
           const wave = 0.25 + 0.55 * Math.abs(Math.sin(tick * 0.45));

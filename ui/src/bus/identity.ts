@@ -74,6 +74,7 @@ export function identitySheetStep(
 
   // event.is === 'AuthChanged'
   if (event.auth.is === 'Confirm' || event.auth.is === 'Confirming') return 'check';
+  if (!event.signedIn && current === 'check' && event.auth.is === 'Idle') return 'ask';
   if (event.signedIn) {
     if (event.rotationUnsaved && current === 'create') return 'create';
     if (current !== 'closed') return 'closed';

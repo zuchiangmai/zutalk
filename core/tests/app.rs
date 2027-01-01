@@ -1081,8 +1081,10 @@ async fn an_update_is_installed_only_while_nothing_is_recording() {
     app.send(Command::Update);
     app.notice("update.recording").await;
     assert_eq!(installs.load(SeqCst), 0, "the recording was not interrupted");
+    app.until(|s| s.restart_busy).await;
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
+    app.until(|s| !s.restart_busy).await;
     app.send(Command::Update);
     app.notice("update.install").await; // this port returns, as one that could not install
     assert_eq!(installs.load(SeqCst), 1);
@@ -1132,8 +1134,14 @@ async fn manual_update_check_wakes_shell_and_tracks_download_and_ready_states() 
         .await;
     assert!(dl.update.is_none());
 
-    app.core.report_update(UpdateReport::Ready("0.9.9".into())).await;
+    app.core
+        .report_update(UpdateReport::Ready {
+            version: "0.9.9".into(),
+            notes: Some("Improved captions".into()),
+        })
+        .await;
     let ready = app.until(|s| s.update.as_deref() == Some("0.9.9")).await;
+    assert_eq!(ready.update_notes.as_deref(), Some("Improved captions"));
     assert_eq!(ready.update_status, UpdateStatus::Ready { version: "0.9.9".into() });
     app.notice("update.ready").await;
 
@@ -2622,7 +2630,9 @@ async fn a_setting_takes_effect_at_once_and_is_kept() {
     });
 
     let mut app = App::with(Config { dial, ..config(dir.path(), NOWHERE) });
-    app.until(|_| true).await;
+    let fresh = app.until(|_| true).await;
+    assert!(fresh.first_run.is_none(), "an existing service key skips onboarding");
+    assert!(!fresh.setup.record_only);
 
     let setup = Setup {
         spoken: vec!["en".into(), "zh".into()],
@@ -2654,6 +2664,7 @@ async fn a_setting_takes_effect_at_once_and_is_kept() {
     let mut again = App::start(dir.path());
     let restored = again.until(|_| true).await;
     assert_eq!(restored.setup, setup);
+    assert!(restored.first_run.is_none());
 }
 
 #[tokio::test]
@@ -2722,6 +2733,7 @@ async fn nothing_is_recorded_while_an_update_is_being_put_in_place() {
     app.until(|_| true).await;
 
     app.send(Command::Update);
+    app.until(|s| s.update_status == zutalk_core::app::proto::UpdateStatus::Installing).await;
     // Wait until installer blocking call has entered.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !gate.0.lock().expect("install gate").0 {
@@ -3349,14 +3361,19 @@ async fn manual_reconnect_uses_heard_watermark_not_sent_for_gap_origin() {
     let ws_addr = ws_listener.local_addr().expect("ws addr");
     let healthy = Arc::new(AtomicBool::new(false));
     let healthy_srv = healthy.clone();
+    let fresh_key_used = Arc::new(AtomicBool::new(false));
+    let observed = fresh_key_used.clone();
 
     tokio::spawn(async move {
         let mut conn_num = 0usize;
         while let Ok((stream, _)) = ws_listener.accept().await {
             let Ok(mut ws) = accept_async(stream).await else { continue };
             conn_num += 1;
-            // Read initial config frame.
-            let _ = ws.next().await;
+            let Some(Ok(Message::Text(config))) = ws.next().await else { continue };
+            if conn_num > 1 && healthy_srv.load(Ordering::Acquire) {
+                let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+                observed.store(config["api_key"] == "sk-fresh", Ordering::Release);
+            }
             if conn_num == 1 {
                 // Read 12 binary blocks (`sent >= 1_200`), acknowledge only 400 ms (`heard = 400`),
                 // then return a fatal key error so lane 0 stops with `ended = Some("key")`.
@@ -3447,6 +3464,7 @@ async fn manual_reconnect_uses_heard_watermark_not_sent_for_gap_origin() {
         assert!(tokio::time::Instant::now() < gap_deadline, "expected lane.gap after Reconnect");
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
+    assert!(fresh_key_used.load(Ordering::Acquire));
     assert_eq!(gap_t0, 400, "manual Reconnect must start gap at heard_at (400), got {gap_t0}");
 
     app.send(Command::Captions { show: true });
@@ -3770,4 +3788,89 @@ async fn three_language_draft_merges_secondary_translations_and_fails_over_on_la
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
     ws_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mic_check_denial_clears_on_exit_without_opening_a_recording() {
+    let _store = STORE.lock().await;
+    hub::nobody();
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut cfg = config(dir.path(), NOWHERE);
+    cfg.hear =
+        Arc::new(|_, _, _, _, _| Err(zutalk_core::rt::supervise::End::Fatal("audio.mic.denied")));
+    let mut app = App::with(cfg);
+    app.until(|_| true).await;
+    app.send(Command::MicCheck { on: true, device: None });
+    app.until(|s| s.mic_check.as_deref() == Some("audio.mic.denied")).await;
+    assert!(app.outlet.session.now().1.is_none());
+    assert_eq!(app.seen.count("lane.open"), 0);
+    app.send(Command::MicCheck { on: false, device: None });
+    app.until(|s| s.mic_check.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mic_check_reports_only_levels_then_releases_the_device_for_recording() {
+    let _store = STORE.lock().await;
+    hub::nobody();
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut app = App::with(config(dir.path(), NOWHERE));
+    app.until(|_| true).await;
+    app.send(Command::MicCheck { on: true, device: None });
+    app.until(|s| s.mic_check.as_deref() == Some("checking")).await;
+    let mut level = app.outlet.level.clone();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while level.now().1.rms == 0 {
+            level.next().await.expect("meter");
+        }
+    })
+    .await
+    .expect("microphone level");
+    assert!(level.now().1.at_ms.is_none());
+    assert!(app.outlet.session.now().1.is_none());
+    assert_eq!(app.seen.count("lane.open"), 0);
+    app.send(Command::MicCheck { on: false, device: None });
+    app.until(|s| s.mic_check.is_none()).await;
+    assert_eq!(level.now().1.rms, 0);
+    app.send(Command::MicCheck { on: true, device: None });
+    app.until(|s| s.mic_check.as_deref() == Some("checking")).await;
+    app.send(Command::Start);
+    app.session(|s| s.is_some()).await;
+    app.until(|s| s.mic_check.is_none()).await;
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_empty_launch_defaults_to_audio_only_even_when_the_guide_is_skipped() {
+    let _store = STORE.lock().await;
+    hub::nobody();
+    keys::set("soniox", None).expect("key cleared");
+    let dir = tempfile::tempdir().expect("a folder");
+    let mut app = App::with(config(dir.path(), NOWHERE));
+    let fresh = app.until(|_| true).await;
+    assert_eq!(fresh.first_run, Some(true));
+    assert!(fresh.setup.record_only);
+    assert_eq!(fresh.setup.shown, ["zh", "en"]);
+    assert!(!dir.path().join("settings.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_only_preserves_languages_and_never_opens_a_lane_with_an_own_key() {
+    let _store = STORE.lock().await;
+    crate::hub::signed_in();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::with(config(dir.path(), NOWHERE));
+    app.until(|s| s.keys.iter().any(|(svc, from)| svc == "soniox" && *from == keys::From::Own))
+        .await;
+    let setup = Setup { record_only: true, ..Setup::initial() };
+    app.send(Command::Setup { setup: setup.clone() });
+    app.until(|s| s.setup == setup).await;
+    app.send(Command::Start);
+    app.session(|s| {
+        s.is_some_and(|s| matches!(&s.status, Status::AudioOnly { why } if why == "captions.off"))
+    })
+    .await;
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    assert_eq!(app.seen.count("lane.open"), 0);
 }

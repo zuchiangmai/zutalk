@@ -247,7 +247,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     );
 
     onSetup.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Always on top' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Always on top' }));
     expect(onSetup).toHaveBeenCalledWith(
       expect.objectContaining({
         caption: expect.objectContaining({
@@ -259,7 +259,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     );
 
     onSetup.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Lock (click-through)' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Lock (click-through)' }));
     expect(onSetup).toHaveBeenCalledWith(
       expect.objectContaining({
         caption: expect.objectContaining({
@@ -271,7 +271,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     );
 
     onSetup.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Stage fullscreen' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Stage fullscreen' }));
     expect(onSetup).toHaveBeenCalledWith(
       expect.objectContaining({
         caption: expect.objectContaining({
@@ -294,7 +294,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
         onToggleWindow={onToggleWindow}
       />,
     );
-    expect(screen.queryByRole('button', { name: 'Lock (click-through)' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: 'Lock (click-through)' })).toBeNull();
   });
 
   it('CaptionsWindow_supports_recording_controls_font_pin_more_menu_shortcuts_and_zero_queries', () => {
@@ -414,9 +414,9 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
       }),
     });
 
-    // ⌃⌘F switches to Stage fullscreen; ⌃⌘B switches to Band with top-edge banner geometry.
+    const modifiers = navigator.platform.startsWith('Mac') ? { metaKey: true } : { shiftKey: true };
     sent.length = 0;
-    fireEvent.keyDown(window, { key: 'f', ctrlKey: true, metaKey: true });
+    fireEvent.keyDown(window, { key: 'f', ctrlKey: true, ...modifiers });
     expect(sent).toContainEqual({
       do: 'Setup',
       setup: expect.objectContaining({
@@ -425,7 +425,7 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
     });
 
     sent.length = 0;
-    fireEvent.keyDown(window, { key: 'b', ctrlKey: true, metaKey: true });
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true, ...modifiers });
     expect(sent).toContainEqual({
       do: 'Setup',
       setup: expect.objectContaining({
@@ -770,9 +770,9 @@ describe('Caption scenes, 0.8-parity CaptionsWindow, and mobile ViewerPage', () 
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: 'Add to Language' }));
-    const searchInput = screen.getByRole('searchbox', { name: 'Language' });
+    const searchInput = screen.getByRole('combobox', { name: 'Language' });
     fireEvent.change(searchInput, { target: { value: 'viet' } });
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Tiếng Việt' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Tiếng Việt' }));
     expect(onSetup).toHaveBeenCalled();
   });
 

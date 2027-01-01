@@ -1714,12 +1714,20 @@ fn shift_segment_tokens(tokens: &mut [Token], seg: &SegmentState, total_segments
     }
 }
 
+fn save_translation_progress(dir: &Path, said: &mut [Said], retry: &[usize]) -> Result<(), End> {
+    for &index in retry {
+        said[index].via.retain(|_, by| by != UNCLEAR);
+    }
+    save_json_atomic(&said_checkpoint_path(dir), &said)
+}
+
 async fn translate_via_city(
     ours: &Ours,
     backend: &AtomicU8,
     plan: &Plan,
     said: &mut [Said],
     ids: &[usize],
+    repair: bool,
 ) -> Result<Option<Vec<usize>>, End> {
     let first = ids.first().copied().unwrap_or(0);
     let before: Vec<zu::Value> = said[first.saturating_sub(CONTEXT)..first]
@@ -1795,6 +1803,20 @@ async fn translate_via_city(
     args.insert("before".into(), zu::Value::List(before));
     args.insert("lines".into(), zu::Value::List(lines));
 
+    use sha2::{Digest, Sha256};
+    let payload = zu::Value::Map(args);
+    let digest = Sha256::new()
+        .chain_update([u8::from(repair)])
+        .chain_update(plan.id.as_bytes())
+        .chain_update(payload.encode())
+        .finalize();
+    let zu::Value::Map(mut args) = payload else { return Err(BAD_REPLY) };
+    use std::fmt::Write as _;
+    let mut request_id = String::new();
+    for byte in digest {
+        write!(&mut request_id, "{byte:02x}").map_err(|_| BAD_REPLY)?;
+    }
+    args.insert("requestId".into(), zu::Value::Str(request_id));
     let Some(reply) = ours.call_zu_svc("translate", zu::Value::Map(args), backend).await? else {
         return Ok(None);
     };
@@ -2109,13 +2131,14 @@ where
                     let mut legacy_fallback = false;
                     for (n, batch) in todo.chunks(BATCH).enumerate() {
                         progress("translating", done_before + n * BATCH, total_foreign);
-                        match translate_via_city(&ours, &backend, plan, &mut said, batch).await? {
+                        match translate_via_city(&ours, &backend, plan, &mut said, batch, false).await? {
                             Some(rem) => {
-                                for i in rem {
-                                    let _ = translate_via_city(&ours, &backend, plan, &mut said, &[i]) // dropped: single-line retry judges directly into said
-                                        .await?;
+                                save_translation_progress(dir, &mut said, &rem)?;
+                                if !rem.is_empty() {
+                                    translate_via_city(&ours, &backend, plan, &mut said, &rem, true)
+                                        .await?.ok_or(BAD_REPLY)?;
+                                    save_json_atomic(&said_checkpoint_path(dir), &said)?;
                                 }
-                                save_json_atomic(&said_checkpoint_path(dir), &said)?;
                             }
                             None => {
                                 legacy_fallback = true;
@@ -2136,10 +2159,12 @@ where
                     if let Some(port) = &translator {
                         for (n, batch) in todo.chunks(BATCH).enumerate() {
                             progress("translating", done_before + n * BATCH, total_foreign);
-                            for i in port.translate(plan, &mut said, batch).await? {
+                            let retry = port.translate(plan, &mut said, batch).await?;
+                            save_translation_progress(dir, &mut said, &retry)?;
+                            for i in retry {
                                 port.translate(plan, &mut said, &[i]).await?;
+                                save_json_atomic(&said_checkpoint_path(dir), &said)?;
                             }
-                            save_json_atomic(&said_checkpoint_path(dir), &said)?;
                         }
                     }
                 }

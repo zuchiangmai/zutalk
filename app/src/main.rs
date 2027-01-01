@@ -70,6 +70,31 @@ async fn dispatch(
     core.send(command).map_err(str::to_owned)
 }
 
+/// Only the main window can open this fixed OS privacy panel. No caller-supplied URL or command.
+#[tauri::command]
+async fn microphone_settings(window: WebviewWindow) -> bool {
+    if window.label() != "main" {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let target = (
+        "/usr/bin/open",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+    );
+    #[cfg(target_os = "windows")]
+    let target = ("explorer.exe", "ms-settings:privacy-microphone");
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        tokio::process::Command::new(target.0)
+            .arg(target.1)
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    false
+}
+
 #[tauri::command]
 async fn caption_output(
     window: WebviewWindow,
@@ -342,6 +367,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             dispatch,
+            microphone_settings,
             caption_output,
             subscribe,
             drawn,

@@ -3,4 +3,4 @@
 /**
  * Lifecycle of checking for and downloading a newer app version (`SettingsPage`).
  */
-export type UpdateStatus = { "is": "Idle" } | { "is": "Checking" } | { "is": "Downloading", version: string, } | { "is": "Ready", version: string, } | { "is": "UpToDate" } | { "is": "Failed" };
+export type UpdateStatus = { "is": "Disabled" } | { "is": "Idle" } | { "is": "Checking" } | { "is": "Downloading", version: string, } | { "is": "Ready", version: string, } | { "is": "Installing" } | { "is": "UpToDate" } | { "is": "Failed" };

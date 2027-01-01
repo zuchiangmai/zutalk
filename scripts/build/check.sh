@@ -38,7 +38,12 @@ else
     rm -f "$log"
     exit 1
   fi
-  grep -E '^test result' "$log" | awk '{p+=$4; f+=$6; i+=$8} END {print "passed " p ", failed " f ", ignored " i}'
+  perl -ne 'if (/test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; 0 filtered out/) {
+    $passed += $1; $failed += $2; $ignored += $3; $suites++
+  } END {
+    die "missing cargo test summary\n" unless $suites;
+    print "passed $passed, failed $failed, ignored $ignored\n"
+  }' "$log"
 fi
 rm -f "$log"
 

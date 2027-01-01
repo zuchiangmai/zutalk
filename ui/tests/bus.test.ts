@@ -112,6 +112,31 @@ describe('bus channel and state semantics', () => {
     expect(sessionSource.getSnapshot()).toBe(session);
   });
 
+  it('keeps recording controls but drops old captions and the result when the owner changes', () => {
+    const session: Session = {
+      id: 'a-recording', started: 100, status: { is: 'Recording' }, outbound: false,
+      viewers: 0, event_title: null,
+    };
+    const frame = (seq: number) => take({ kind: 'Signal', is: {
+      seq, signal: { of: 'Frame', is: { t_audio: 500, columns: [] } },
+    } });
+    take({ kind: 'State', is: { ...EMPTY, me: 'did:zu:a' } });
+    take({ kind: 'Signal', is: { seq: 1, signal: { of: 'Session', is: session } } });
+    frame(1);
+    expect(frameSource.getSnapshot()).not.toBeNull();
+    take({ kind: 'State', is: EMPTY });
+    take({ kind: 'State', is: { ...EMPTY, me: 'did:zu:b' } });
+    frame(2);
+    expect(frameSource.getSnapshot()).toBeNull();
+    expect(routeSource.getSnapshot()).toEqual({ page: 'live' });
+    take({ kind: 'Signal', is: { seq: 2, signal: { of: 'Session', is: null } } });
+    expect(overviewSource.getSnapshot()).toBeNull();
+    expect(routeSource.getSnapshot()).toEqual({ page: 'home' });
+    take({ kind: 'Signal', is: { seq: 3, signal: { of: 'Session', is: { ...session, id: 'b-recording' } } } });
+    frame(3);
+    expect(frameSource.getSnapshot()).not.toBeNull();
+  });
+
   it('uses the capture clock and releases the previous overview at the next session', () => {
     const session: Session = {
       id: 'first', started: 100, status: { is: 'Recording' }, outbound: false,

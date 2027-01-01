@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 export const VENUE_UI_SUITE = true;
 
+import userEvent from '@testing-library/user-event';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Command } from '$proto/Command';
@@ -12,6 +13,7 @@ import { EMPTY } from '../dev/mock';
 import { type Bus, resetChannel, startBus } from '../src/bus/channel';
 import { go, resetRoute, routeSource } from '../src/bus/route';
 import { ui } from '../src/bus/words';
+import { cloudCaptions, setCloudCaptions } from '../src/bus/captionSetup';
 import { CaptionsWindowView } from '../src/captions/CaptionsWindow';
 import { VenueView } from '../src/pages/VenuePage';
 import { Shell } from '../src/shell/Shell';
@@ -176,6 +178,13 @@ afterEach(() => {
 });
 
 describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
+  it('restores venue columns without enabling personal recognition on a legacy audio-only profile', () => {
+    const enabled = setCloudCaptions({ ...EMPTY.setup, spoken: ['th'], shown: [] }, true, true);
+    expect(enabled.shown).toEqual(['th']);
+    expect(cloudCaptions(enabled, true)).toBe(true);
+    expect(cloudCaptions(enabled)).toBe(false);
+  });
+
   it('keeps personal HomePage and Sidebar completely free of Venue UI when disabled', () => {
     const { bus } = createVenueTestBus(EMPTY);
     stopBus = startBus(bus);
@@ -206,10 +215,9 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Load spaces' }));
     expect(sent).toContainEqual({ do: 'VenueSpaces', address: 'chiangmai.zuzalu.ink' });
 
-    const spaceSelect = screen.getByLabelText('Assigned space') as HTMLSelectElement;
-    fireEvent.change(spaceSelect, {
-      target: { value: 'zu://did:zu:org/space/item/workshop-b' },
-    });
+    const user = userEvent.setup();
+    fireEvent.click(screen.getByRole('combobox', { name: 'Assigned space' }));
+    await user.click(screen.getByRole('option', { name: /Workshop B/ }));
     expect(sent).toContainEqual({
       do: 'VenueSwitchSpace',
       space: 'zu://did:zu:org/space/item/workshop-b',
@@ -217,7 +225,7 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     });
   });
 
-  it('toggles Venue Mode in-place on HomePage, switches spaces, auto-enables live captions, and dispatches VenueStart', () => {
+  it('toggles Venue Mode in-place on HomePage, switches spaces, preserves disabled cloud captions, and dispatches VenueStart', () => {
     const homeVenueReady: State = {
       ...EMPTY,
       me: 'did:zu:operator',
@@ -265,7 +273,7 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
 
     render(<Shell />);
     expect(screen.getByRole('button', { name: 'Start recording' })).toBeTruthy();
-    expect(screen.getByText('On this device only')).toBeTruthy();
+    expect(screen.getByText('Not shared with viewers')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Venue' }));
     expect(screen.getByRole('button', { name: 'Start Venue' })).toBeTruthy();
@@ -281,7 +289,7 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start Venue' }));
     expect(
       sent.some((c) => c.do === 'Setup' && c.setup.venue.live_captions === true),
-    ).toBe(true);
+    ).toBe(false);
     expect(sent).toContainEqual({ do: 'VenueStart' });
     expect(routeSource.getSnapshot()).toEqual({ page: 'venue' });
   });
@@ -352,6 +360,9 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     expect(screen.queryByText('New recording')).toBeNull();
     expect(screen.getByText('Server transfers')).toBeTruthy();
     expect(screen.getByText(/Offline · 2 queued/)).toBeTruthy();
+    act(() => pushState({ ...venueState, venue: { ...venueState.venue, offline: false, last_error: 'venue.recovery' } }));
+    expect(screen.queryByText(/Offline · 2 queued/)).toBeNull();
+    expect(screen.getByText(/A venue recording needs recovery/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Live screen captions' })).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Main Stage/i }));
@@ -366,6 +377,10 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Seal segment' }));
     expect(sent).toContainEqual({ do: 'VenueSeal' });
 
+    expect((screen.getByRole('button', { name: 'Caption window' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Share QR' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/send audio and selected context to Soniox/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Live screen captions' }));
     fireEvent.click(screen.getByRole('button', { name: 'Caption window' }));
     expect(
       sent.some((c) => c.do === 'Setup' && c.setup.venue.live_captions === true),

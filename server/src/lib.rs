@@ -8,6 +8,7 @@
 mod city;
 mod ledger;
 mod relay;
+mod reports;
 mod room;
 mod tasks;
 
@@ -240,7 +241,10 @@ type Route = fn() -> MethodRouter<Arc<Server>>;
 
 /// Every route: its path, the code the log says for it (a path has `{id}` in it, which is no
 /// plain text, and a request's own path may hold a room's id), and what answers it.
-const ROUTES: [(&str, &str, Route); 8] = [
+const ROUTES: [(&str, &str, Route); 9] = [
+    ("/v1/errors", "errors", || {
+        post(reports::receive).layer(DefaultBodyLimit::max(reports::MAX_BYTES))
+    }),
     ("/healthz", "healthz", || get(|| async { "ok" })),
     ("/grants", "grants", || post(ledger::grant)),
     ("/quota", "quota", || post(ledger::quota)),

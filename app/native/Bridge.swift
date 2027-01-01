@@ -171,6 +171,17 @@ private final class CaptionController: NSObject, NSMenuDelegate {
         refresh()
     }
 
+    private static let menuIcon: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "ZuTalkTemplate", withExtension: "svg"),
+              let icon = NSImage(contentsOf: url) else {
+            return NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: "ZuTalk")
+        }
+        icon.size = NSSize(width: 18, height: 18)
+        icon.isTemplate = true
+        icon.accessibilityDescription = "ZuTalk"
+        return icon
+    }()
+
     private func menuVisible(_ enabled: Bool) {
         if !enabled {
             if let status { NSStatusBar.system.removeStatusItem(status) }
@@ -182,7 +193,7 @@ private final class CaptionController: NSObject, NSMenuDelegate {
             return
         }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: "ZuTalk")
+        item.button?.image = Self.menuIcon
         item.button?.toolTip = "ZuTalk"
         let menu = NSMenu()
         menu.delegate = self

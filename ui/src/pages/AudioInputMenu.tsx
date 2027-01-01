@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useState } from 'react';
 import type { Device } from '$proto/Device';
 import type { Setup } from '$proto/Setup';
-import { t } from '../bus';
+import { t, t as translate } from '../bus';
+import { moveMenuFocus, useAnchoredMenu } from '../ds/useAnchoredMenu';
 import { Icon } from '../ds/icons';
 
 export type AudioInputChoice =
@@ -45,6 +46,7 @@ export function resolveAudioInputTrigger(
 export function buildAudioInputChoices(
   setup: Setup,
   devices: readonly Device[],
+  t: typeof import('../bus').t = translate,
 ): { microphones: AudioInputChoice[]; computerModes: AudioInputChoice[] } {
   const defaultDevice = devices.find((dev) => dev.default) ?? null;
   const connected = resolveConnectedDevice(setup, devices);
@@ -105,6 +107,9 @@ export type AudioInputMenuProps = {
   setup: Setup;
   devices: readonly Device[];
   disabled?: boolean;
+  showLabel?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onSetup: (setup: Setup) => void;
   onRefreshDevices?: () => void;
   onOpen?: () => void;
@@ -115,32 +120,28 @@ export function AudioInputMenu({
   setup,
   devices,
   disabled = false,
+  showLabel = false,
+  open: controlledOpen,
+  onOpenChange,
   onSetup,
   onRefreshDevices,
   onOpen,
 }: AudioInputMenuProps) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
+  const valueId = useId();
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = onOpenChange ?? setLocalOpen;
+  const wrapRef = useAnchoredMenu(open, () => setOpen(false));
+  const close = () => {
+    setOpen(false);
+    wrapRef.current?.querySelector('button')?.focus({ preventScroll: true });
+  };
+  useLayoutEffect(() => {
     if (!open) return;
-    const onMouseDown = (event: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
+    const active = wrapRef.current?.querySelector<HTMLButtonElement>('[aria-checked=true]');
+    active?.focus({ preventScroll: true });
+    active?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, wrapRef]);
 
   const { label, micMuted } = resolveAudioInputTrigger(setup, devices);
   const { microphones, computerModes } = buildAudioInputChoices(setup, devices);
@@ -156,27 +157,39 @@ export function AudioInputMenu({
 
   const selectChoice = (choice: AudioInputChoice) => {
     onSetup(applyAudioInputChoice(setup, choice));
-    setOpen(false);
+    close();
   };
 
   return (
-    <div ref={wrapRef} className="audio-select-wrap">
+    <div ref={wrapRef} className="audio-select-wrap" onKeyDown={event => {
+      if (disabled || event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+        event.preventDefault();
+        toggleOpen();
+      } else if (open && event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      } else if (open) moveMenuFocus(event);
+    }}>
       <button
         type="button"
         className={`audio-select${micMuted ? ' warn' : ''}${open ? ' open' : ''}`}
         aria-label={t('device')}
+        aria-describedby={valueId}
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-controls={open ? valueId + '-menu' : undefined}
         disabled={disabled}
         onClick={toggleOpen}
       >
-        <Icon name={micMuted ? 'mic-off' : 'mic'} size="s" />
-        <span className="audio-select-label">{label}</span>
+        <Icon name={micMuted ? 'mic-off' : 'mic'} />
+        {showLabel && <span className="home-choice-label">{t('device')}</span>}
+        <span id={valueId} className="audio-select-label" title={label}>{label}</span>
         <Icon name="chevron-down" size="s" className="audio-select-caret" />
       </button>
 
       {open && (
-        <div className="pop menu audio-menu" role="menu" aria-label={t('device')}>
+        <div id={valueId + '-menu'} className="pop menu audio-menu anchored-menu" role="menu" aria-label={t('device')}>
           {microphones.map((choice) => (
             <button
               key={choice.id}

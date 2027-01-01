@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import userEvent from '@testing-library/user-event';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DiagnosticFile } from '$proto/DiagnosticFile';
@@ -17,7 +18,6 @@ import {
   EMPTY_PROGRESS,
   flushPendingSignals,
   noticesSource,
-  overlaySource,
   resetChannel,
   resolvedThemeSource,
   setTheme,
@@ -470,7 +470,7 @@ describe('SettingsPage', () => {
     expect(screen.getByRole('button', { name: 'Try Again' })).toBeTruthy();
   });
 
-  it('submits and clears OwnKey immediately, sets 30-day retention, switches theme/language, exports diagnostics, and toggles overlay', async () => {
+  it('submits and clears OwnKey immediately, sets 30-day retention, switches theme/language, exports diagnostics, and opts out of error reporting', async () => {
     const sent: Command[] = [];
     const state: State = {
       ...EMPTY,
@@ -553,8 +553,22 @@ describe('SettingsPage', () => {
     expect(resolvedThemeSource.getSnapshot()).toBe('dark');
 
     // Switch UI language -> Command::Setup with language: 'zh-Hans'
-    const langSelect = screen.getByRole('combobox', { name: 'Language' });
-    fireEvent.change(langSelect, { target: { value: 'zh-Hans' } });
+    const langSelect = screen.getByRole('combobox', { name: 'App language' });
+    const user = userEvent.setup();
+    langSelect.focus();
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    await user.keyboard('{End}{Escape}');
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(langSelect));
+    await user.keyboard('{Enter}');
+    await screen.findByRole('listbox');
+    await waitFor(() => expect(document.activeElement?.getAttribute('role')).toBe('option'));
+    await user.keyboard('{Home}');
+    await waitFor(() => expect(document.activeElement?.textContent).toContain('System language'));
+    await user.keyboard('{End}');
+    await waitFor(() => expect(document.activeElement?.textContent).toContain('中文'));
+    await user.keyboard('{Enter}');
     expect(sent).toContainEqual({
       do: 'Setup',
       setup: expect.objectContaining({ language: 'zh-Hans' }),
@@ -564,10 +578,11 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Export diagnostics' }));
     expect(sent).toContainEqual({ do: 'Diagnose' });
 
-    // Runtime health overlay toggle -> updates overlaySource
-    expect(overlaySource.getSnapshot()).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: 'Hidden' }));
-    expect(overlaySource.getSnapshot()).toBe(true);
+    expect(screen.queryByText('Runtime health overlay')).toBeNull();
+    const reporting = screen.getByRole('switch', { name: 'Share anonymous errors' });
+    expect(reporting.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(reporting);
+    expect(sent).toContainEqual({ do: 'Setup', setup: expect.objectContaining({ error_reporting: false }) });
 
     // Knowledge base entry card shows topic count and navigates to Knowledge page
     await waitFor(() => expect(screen.getByText('2 topics')).toBeTruthy());
@@ -575,7 +590,7 @@ describe('SettingsPage', () => {
     expect(routeSource.getSnapshot()).toEqual({ page: 'knowledge' });
   });
 
-  it('settings_shows_unified_remaining_duration_pool_without_daily_bars_and_refreshes', () => {
+  it('settings_shows_balance_and_daily_service_counts_and_refreshes', () => {
     const sent: Command[] = [];
     const state: State = {
       ...EMPTY,
@@ -584,9 +599,10 @@ describe('SettingsPage', () => {
       left: 3_600_000,
       setup: { ...EMPTY.setup, shown: ['zh', 'en'] },
       quota: {
-        resets_at: Date.UTC(2026, 10, 27, 0, 0, 0),
+        resets_at: Date.UTC(2036, 10, 27, 0, 0, 0),
         services: [
           { service: 'soniox', used: 6, limit: 40, remaining: 34 },
+          { service: 'soniox', used: 1, limit: 1_000_001, remaining: 1_000_000 },
           { service: 'openrouter', used: 4, limit: 30, remaining: 26 },
         ],
       },
@@ -613,13 +629,35 @@ describe('SettingsPage', () => {
     expect(screen.getByText('1 caption stream')).toBeTruthy();
     expect(screen.getByText('20:00:00 left')).toBeTruthy();
     expect(container.querySelector('.quota-grid')).toBeNull();
-    expect(screen.queryByText(/left today/i)).toBeNull();
+    expect(screen.getByText('Used today: 6 · Remaining: 34')).toBeTruthy();
+    expect(screen.getByText('Used today: 4 · Remaining: 26')).toBeTruthy();
+    expect(screen.queryByText(/Remaining: 1000000/)).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(sent).toContainEqual({ do: 'RefreshQuota' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(sent).not.toContainEqual({ do: 'SignOut' });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out?' }));
     expect(sent).toContainEqual({ do: 'SignOut' });
+  });
+
+  it('distinguishes a timed grant and a temporary hold from the monthly balance', () => {
+    const state: State = {
+      ...EMPTY, me: 'did:zu:test', left: 360_000,
+      setup: { ...EMPTY.setup, shown: ['en'] },
+      quota: { resets_at: 1, services: [], monthly_left: 180_000, grant_left: 180_000, held_micros: 90_000, grant_expires_at: Date.UTC(2036, 1, 1) },
+    };
+    stopBus = startBus({
+      async send() {},
+      async query(): Promise<QueryReply> { return { version: 1, value: { view: 'Glossary', data: [] } }; },
+      listen(on) { on({ kind: 'State', is: state }); return () => {}; },
+    });
+    render(<SettingsPage />);
+    expect(screen.getByText(/Monthly.*1:00:00.*Extra.*1:00:00/)).toBeTruthy();
+    expect(screen.getByText(/Next grant expiry/)).toBeTruthy();
+    expect(screen.getByText(/Reserved.*30:00/)).toBeTruthy();
+    expect(screen.queryByText('Resets monthly')).toBeNull();
   });
 
   it('settings_shows_loading_when_balance_is_null_even_if_quota_snapshot_arrives', () => {
@@ -722,9 +760,9 @@ describe('SettingsPage', () => {
     const sonioxRow = screen.getByLabelText('Soniox key').closest('form')!;
     const openRouterRow = screen.getByLabelText('OpenRouter key').closest('form')!;
     expect(screen.queryByText('Granted')).toBeNull();
-    expect(within(sonioxRow).getByText('Not set')).toBeTruthy();
-    expect(within(openRouterRow).getByText('Not set')).toBeTruthy();
-    expect(screen.getAllByText('Not set')).toHaveLength(2);
+    expect(within(sonioxRow).getByText('Waiting for quota')).toBeTruthy();
+    expect(within(openRouterRow).getByText('Waiting for quota')).toBeTruthy();
+    expect(screen.queryByText('Not set')).toBeNull();
 
     act(() => {
       take({
@@ -959,7 +997,7 @@ describe('SettingsPage', () => {
     });
     expect(screen.getByText('Current version v0.9.5')).toBeTruthy();
     expect(screen.getByText('Version 0.9.6 is ready — finish recording to update')).toBeTruthy();
-    const updateWhileRec = screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement;
+    const updateWhileRec = screen.getByRole('button', { name: 'Restart to update to 0.9.6' }) as HTMLButtonElement;
     expect(updateWhileRec.disabled).toBe(true);
 
     // Once recording stops -> Update button enables and dispatches Command::Update
@@ -971,7 +1009,7 @@ describe('SettingsPage', () => {
       flushPendingSignals();
     });
     expect(screen.getByText('Version 0.9.6 is ready')).toBeTruthy();
-    const updateReady = screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement;
+    const updateReady = screen.getByRole('button', { name: 'Restart to update to 0.9.6' }) as HTMLButtonElement;
     expect(updateReady.disabled).toBe(false);
 
     act(() => {
@@ -991,7 +1029,7 @@ describe('SettingsPage', () => {
       flushPendingSignals();
     });
     expect(screen.getByText('Version 0.9.6 is ready — finish importing to update')).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Restart to update to 0.9.6' }) as HTMLButtonElement).disabled).toBe(true);
 
     act(() => {
       emit({
@@ -1000,10 +1038,20 @@ describe('SettingsPage', () => {
       });
       flushPendingSignals();
     });
-    const updateUnblocked = screen.getByRole('button', { name: 'Update' }) as HTMLButtonElement;
+    const ready = { ...initial, update: '0.9.6', update_status: { is: 'Ready' as const, version: '0.9.6' } };
+    act(() => emit({ kind: 'State', is: { ...ready, restart_busy: true } }));
+    expect(screen.getByText('Finish hosting and background tasks before updating.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Restart to update to 0.9.6' }) as HTMLButtonElement).disabled).toBe(true);
+    act(() => emit({ kind: 'State', is: ready }));
+    const updateUnblocked = screen.getByRole('button', { name: 'Restart to update to 0.9.6' }) as HTMLButtonElement;
     expect(updateUnblocked.disabled).toBe(false);
     fireEvent.click(updateUnblocked);
     expect(sent).toContainEqual({ do: 'Update' });
+    act(() => emit({ kind: 'State', is: { ...ready, update_status: { is: 'Installing' } } }));
+    const installing = screen.getByRole('button', { name: 'Installing an update' }) as HTMLButtonElement;
+    expect(installing.disabled).toBe(true);
+    fireEvent.click(installing);
+    expect(sent.filter(c => c.do === 'Update')).toHaveLength(1);
   });
 
   it('library_renders_import_pill_and_multi_slot_importing_refining_row_tags', async () => {
@@ -1059,6 +1107,9 @@ describe('SettingsPage', () => {
     expect(captionLanesFor(['zh', 'en', 'th'])).toBe(3);
     expect(captionLanesFor(['zh', 'en', 'th', 'ja'])).toBe(3);
     expect(quotaRemainingMs(3_600_000, ['zh', 'en'])).toBe(72_000_000);
+    expect(quotaRemainingMs(3_600_000, ['zh', 'en'], 125)).toBe(28_800_000);
+    expect(quotaRemainingMs(3_600_000, ['zh', 'en', 'th'], 125)).toBe(9_600_000);
+    expect(quotaRemainingMs(374, ['zh', 'en', 'th', 'de'], 125)).toBe(0);
     expect(quotaRemainingMs(3_600_000, ['zh', 'en', 'th'])).toBe(24_000_000);
     let emit: (e: Event) => void = () => {};
     const initial: State = {
@@ -1154,18 +1205,26 @@ describe('SettingsPage', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Add to Language' }));
-    const searchInput = screen.getByRole('searchbox', { name: 'Language' });
+    const searchInput = screen.getByRole('combobox', { name: 'Language' });
     expect(document.activeElement).toBe(searchInput);
 
+    fireEvent.keyDown(searchInput, { key: 'Escape', isComposing: true });
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: 'zzzzzz' } });
+    expect(screen.getByText('No matching languages')).toBeTruthy();
+    expect(searchInput.hasAttribute('aria-activedescendant')).toBe(false);
+    fireEvent.change(searchInput, { target: { value: '' } });
     fireEvent.keyDown(searchInput, { key: 'ArrowDown' });
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[1]!.id);
     fireEvent.change(searchInput, { target: { value: 'ja' } });
     fireEvent.keyDown(searchInput, { key: 'Enter' });
     expect(onFilterChange).toHaveBeenCalledWith(expect.objectContaining({ language: 'ja' }));
 
     fireEvent.click(screen.getByRole('button', { name: 'Add to Language' }));
-    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(screen.getByRole('listbox')).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Add to Language' }));
   });
 });
 

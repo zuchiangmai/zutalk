@@ -1,3 +1,5 @@
+import { lowQuotaMinutes, captionLimit } from '../bus/quota';
+import { cloudCaptions, setCloudCaptions } from '../bus/captionSetup';
 import { useEffect, useRef, useState } from 'react';
 import type { Frame } from '$proto/Frame';
 import type { Level } from '$proto/Level';
@@ -15,6 +17,7 @@ import {
   send,
   stateSource,
   t,
+  word,
   useSource,
 } from '../bus';
 import { Icon } from '../ds/icons';
@@ -116,6 +119,9 @@ export function VenueView({
   }, [spaceMenuOpen]);
 
   const venueSetup = state.setup.venue;
+  const cloudEnabled = cloudCaptions(state.setup, true);
+  const limit = cloudEnabled && captionLimit(state, nowMs);
+  const minutes = cloudEnabled && lowQuotaMinutes(state, nowMs);
   const venue = state.venue;
   const stageView = venueSetup.stage_view;
   const isMicOff = venue.phase === 'Paused' || venue.phase === 'Quiet' || venue.phase === 'Off';
@@ -249,15 +255,8 @@ export function VenueView({
               stageView ? (state.captions ? t('captions.close') : t('captions.open')) : undefined
             }
             title={state.captions ? t('captions.close') : t('captions.open')}
-            onClick={() => {
-              if (!state.captions && !venueSetup.live_captions) {
-                onSetup({
-                  ...state.setup,
-                  venue: { ...venueSetup, live_captions: true },
-                });
-              }
-              onToggleCaptions?.();
-            }}
+            disabled={!state.captions && !cloudEnabled}
+            onClick={onToggleCaptions}
           >
             <Icon name="captions" size="s" />
             {!stageView && <span>{t('captions')}</span>}
@@ -279,6 +278,11 @@ export function VenueView({
             </Pill>
           )}
         </header>
+        {(limit || minutes) && (
+          <div role="status" className="venue-quota">
+            <Tag tone="warn">{limit ? t(limit === 'daily' ? 'code.captions.quota.daily' : 'code.captions.quota') : t('quota.low_minutes', Number(minutes))}</Tag>
+          </div>
+        )}
 
         <div className={`venue-canvas${stageView ? ' is-podium' : ''}`}>
           {venue.phase === 'Paused' ? (
@@ -309,7 +313,7 @@ export function VenueView({
                 )}
               </p>
             </div>
-          ) : venueSetup.live_captions ? (
+          ) : cloudEnabled ? (
             <div className="venue-captions-wrap">
               <LiveCaptions
                 columns={frame?.columns ?? []}
@@ -330,13 +334,9 @@ export function VenueView({
               </div>
               <h2 className="venue-state-title">{activeSpaceName}</h2>
               <p className="k">{t(`venue.phase.${venue.phase}`)}</p>
+              <p className="k">{t('privacy.soniox')}</p>
               <Pill
-                onClick={() =>
-                  onSetup({
-                    ...state.setup,
-                    venue: { ...venueSetup, live_captions: true },
-                  })
-                }
+                onClick={() => onSetup(setCloudCaptions(state.setup, true, true))}
               >
                 <Icon name="captions" size="s" />
                 <span>{t('venue.live_captions')}</span>
@@ -405,11 +405,12 @@ export function VenueView({
             )}
           </div>
 
-          {(venue.offline || (venue.queued_segments > 0 && venue.last_error !== null)) && (
+          {(venue.offline || venue.last_error) && (
             <div className="venue-offline-banner" role="status">
               <Icon name="info" size="s" />
               <span className="num">
-                {t('venue.offline_queue', venue.queued_segments, formatBytes(venue.queued_bytes))}
+                {venue.offline ? t('venue.offline_queue', venue.queued_segments, formatBytes(venue.queued_bytes))
+                  : word('code', venue.last_error ?? 'venue.recovery')}
               </span>
             </div>
           )}
@@ -436,6 +437,7 @@ export function VenueView({
                       </span>
                       <span>{t('venue.parts_progress', tr.parts_done, tr.parts_total)}</span>
                     </div>
+                    {tr.error && (venue.offline || tr.error !== venue.last_error) && <div className="k">{word('code', tr.error)}</div>}
                     <div className="venue-transfer-track" aria-hidden="true">
                       <div className="venue-transfer-fill" style={{ width: `${pct}%` }} />
                     </div>
@@ -457,22 +459,15 @@ export function VenueView({
                 </Pill>
               ) : (
                 <Pill
-                  disabled={host.is === 'Arming'}
-                  onClick={() => {
-                    if (!venueSetup.live_captions) {
-                      onSetup({
-                        ...state.setup,
-                        venue: { ...venueSetup, live_captions: true },
-                      });
-                    }
-                    onShareQr();
-                  }}
+                  disabled={host.is === 'Arming' || !cloudEnabled}
+                  onClick={onShareQr}
                 >
                   <Icon name="qrcode" size="s" />
                   <span>{t('venue.share_qr')}</span>
                 </Pill>
               )}
             </div>
+            {!cloudEnabled && !hostLink && <p className="k">{t('privacy.share_requires_cloud')}</p>}
             {hostLink && (
               <div className="venue-qr-body">
                 <QrCode value={hostLink} size={132} label={t('qr')} />

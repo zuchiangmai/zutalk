@@ -64,7 +64,7 @@ export function LiveDisclosure({ label, trigger, placement, onOpen, children }: 
 
 type Notice =
   | RecordingProblem
-  | { kind: 'quota'; message: string; canResume: boolean }
+  | { kind: 'quota'; message: string; canResume: boolean; hideEstimate: boolean }
   | { kind: 'review' | 'retrying' | 'reconnect' | 'settings' | 'signin' | 'off'; message: string };
 
 type RecordingProblem = { kind: 'audio' | 'delayed'; message: string; inputStopped: boolean };
@@ -121,8 +121,10 @@ function noticeFor(props: NoticeProps): Notice | null {
     const message = dailyReset ? t('live.captions_paused')
       : dailyBlocked || limit === 'daily' ? t('code.captions.quota.daily')
       : canResume ? t('live.quota') : t('code.captions.quota');
-    return signedIn && onRefreshQuota ? { kind: 'quota', message, canResume: canResume && !dailyBlocked }
-      : { kind: canResume ? 'reconnect' : 'settings', message };
+    const hideEstimate = dailyBlocked === true || (limit === 'daily' && !dailyReset);
+    const allowResume = canResume && !hideEstimate;
+    return signedIn && onRefreshQuota ? { kind: 'quota', message, canResume: allowResume, hideEstimate }
+      : { kind: allowResume ? 'reconnect' : 'settings', message };
   }
   if (why === 'keys.none' || why === 'id.refused' || why === 'keys.refused' || why === 'key') {
     return { kind: !signedIn && why === 'id.refused' ? 'signin' : 'reconnect', message: word('code', why) };
@@ -161,7 +163,7 @@ export function RecordingNotice(props: NoticeProps) {
               <div className="live-quota-summary">
                 <div>
                   <strong>{t(props.quotaRefreshed ? 'code.quota.refreshed' : 'settings.quota_community')}</strong>
-                  {!props.dailyBlocked && (
+                  {!notice.hideEstimate && (
                     <span aria-live="polite" className="num">
                       {quotaMs == null ? '—' : t('quota.estimate', clock(quotaMs))}
                     </span>

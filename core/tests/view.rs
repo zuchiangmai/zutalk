@@ -1604,6 +1604,7 @@ fn review_sample(shelf: &Shelf, tapes: &Path, id: &str, sound: i16, source: &str
         started: NOW,
         length_ms: 20_000,
         spoken: vec!["en".into()],
+        record_only: id == "only",
         shown: if show { vec!["en".into()] } else { Vec::new() },
         source: source.into(),
         ..About::default()
@@ -1728,6 +1729,7 @@ async fn overview_flags_sustained_sound_even_when_the_live_draft_is_entirely_emp
     let tapes = dir.path().join("tapes");
     let db = dir.path().join("index.sqlite");
     review_sample(&shelf, &tapes, "empty", 900, "system", true);
+    review_sample(&shelf, &tapes, "only", 900, "mic", true);
     review_sample(&shelf, &tapes, "off", 900, "mic", false);
     review_sample(&shelf, &tapes, "import", 900, "file", true);
     review_sample(&shelf, &tapes, "quiet", 159, "both", true);
@@ -1736,7 +1738,7 @@ async fn overview_flags_sustained_sound_even_when_the_live_draft_is_entirely_emp
     let tree = Tree::root("core", stats);
     let (engine, mut changes) = ViewEngine::new(tree.clone(), tapes);
     engine.set_source(Some(shelf), Some(db), false, true);
-    for id in ["off", "import", "quiet", "empty"] {
+    for id in ["only", "off", "import", "quiet", "empty"] {
         let result = scan(&engine, &mut changes, id).await;
         assert_eq!(result.last_text_ms, None);
         assert!(!result.tail_needs_review);

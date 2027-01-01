@@ -607,6 +607,62 @@ pub fn hide_captions(app: &AppHandle) -> CaptionWindow {
     apply_captions(app, FORCE_HIDE_OPS)
 }
 
+/// Positions the default window inside the monitor work area, including negative origins.
+pub fn caption_default_rect(
+    area: WindowRect,
+    dpi: u32,
+    scene: CaptionScene,
+    top: bool,
+) -> WindowRect {
+    /// Windows logical pixels are defined at 96 DPI.
+    const BASE_DPI: f64 = 96.0;
+    let scale = f64::from(dpi) / BASE_DPI;
+    let width = if scene == CaptionScene::Band {
+        area.width
+    } else {
+        area.width.min((DEFAULT_SELF_VIEW_WIDTH_PT * scale).round() as u32)
+    };
+    let height = area.height.min((DEFAULT_SELF_VIEW_HEIGHT_PT * scale).round() as u32);
+    let y_offset = if scene == CaptionScene::Band {
+        if top { 0 } else { area.height - height }
+    } else {
+        (area.height - height) / 2
+    };
+    WindowRect {
+        x: area.x.saturating_add_unsigned((area.width - width) / 2),
+        y: area.y.saturating_add_unsigned(y_offset),
+        width,
+        height,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn place_default(win: &tauri::WebviewWindow, scene: CaptionScene, top: bool) -> tauri::Result<()> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+
+    let hwnd = win.hwnd()?.0;
+    let mut info =
+        MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return win.center();
+    }
+    let work = info.rcWork;
+    let area = WindowRect {
+        x: work.left,
+        y: work.top,
+        width: work.right.abs_diff(work.left),
+        height: work.bottom.abs_diff(work.top),
+    };
+    let rect = caption_default_rect(area, dpi, scene, top);
+    win.set_size(tauri::PhysicalSize::new(rect.width, rect.height))?;
+    win.set_position(tauri::PhysicalPosition::new(rect.x, rect.y))
+}
+
 /// Applies ordered [`CaptionWindowOp`]s to the `captions` window asynchronously on the OS main
 /// thread so the Tokio pump task never blocks on WindowServer or AppKit animations.
 #[cfg(not(target_os = "macos"))]
@@ -626,11 +682,15 @@ pub fn apply_captions(app: &AppHandle, ops: &[CaptionWindowOp]) -> CaptionWindow
         for op in ops {
             let result = match op {
                 CaptionWindowOp::SetFullscreen(full) => win.set_fullscreen(full),
+                #[cfg(target_os = "windows")]
+                CaptionWindowOp::PlaceDefault { scene, top } => place_default(&win, scene, top),
+                #[cfg(not(target_os = "windows"))]
                 CaptionWindowOp::PlaceDefault { scene: CaptionScene::SelfView, .. } => win
                     .set_size(tauri::LogicalSize::new(
                         DEFAULT_SELF_VIEW_WIDTH_PT,
                         DEFAULT_SELF_VIEW_HEIGHT_PT,
                     )),
+                #[cfg(not(target_os = "windows"))]
                 CaptionWindowOp::PlaceDefault { .. } => Ok(()),
                 CaptionWindowOp::SetSize { width, height } => {
                     win.set_size(tauri::PhysicalSize::new(width, height))
@@ -715,11 +775,41 @@ unsafe extern "system" {
     fn SetThreadExecutionState(es_flags: u32) -> u32;
 }
 
-/// Applies Win32 `EXECUTION_STATE` bitmask on the calling worker thread (`SetThreadExecutionState`
-/// accepts a plain `u32` flag value with no pointers).
+/// One policy may wait while the power thread applies the previous change.
 #[cfg(target_os = "windows")]
-fn apply_windows_execution_state(flags: u32) {
-    let _ = unsafe { SetThreadExecutionState(flags) }; // dropped: Win32 returns previous execution flags
+const POWER_POLICY_MSGS: usize = 1;
+
+/// Keeps continuous requests and their reset on the same OS thread.
+#[cfg(target_os = "windows")]
+struct PowerThread {
+    tx: zutalk_core::rt::queue::ThreadTx<PowerPolicy>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+#[cfg(target_os = "windows")]
+impl PowerThread {
+    fn start(stats: &zutalk_core::rt::stats::Stats) -> Self {
+        use zutalk_core::rt::queue;
+        let (tx, rx) = queue::threads(stats, "shell.power", POWER_POLICY_MSGS, queue::Full::Wait);
+        let handle = zutalk_core::rt::supervise::thread("shell.power", move || {
+            while let Some(policy) = rx.recv() {
+                if unsafe { SetThreadExecutionState(windows_execution_flags(policy)) } == 0 {
+                    zutalk_log::warn!("shell.power", code = "failed");
+                }
+            }
+            if unsafe { SetThreadExecutionState(WIN_ES_CONTINUOUS) } == 0 {
+                zutalk_log::warn!("shell.power", code = "reset");
+            }
+        });
+        Self { tx, handle }
+    }
+
+    fn stop(self) {
+        drop(self.tx);
+        if self.handle.join().is_err() {
+            zutalk_log::warn!("shell.power", code = "join");
+        }
+    }
 }
 
 /// Dual-tier system and display sleep guard owned by a single supervised shell task: zero locks,
@@ -727,6 +817,10 @@ fn apply_windows_execution_state(flags: u32) {
 #[derive(Default)]
 pub struct PowerGuard {
     applied: PowerPolicy,
+    #[cfg(target_os = "windows")]
+    worker: Option<PowerThread>,
+    #[cfg(target_os = "windows")]
+    stats: zutalk_core::rt::stats::Stats,
     #[cfg(target_os = "macos")]
     child: Option<std::process::Child>,
 }
@@ -734,6 +828,20 @@ pub struct PowerGuard {
 impl PowerGuard {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn supervised(tree: &Tree) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let mut guard = Self::new();
+            guard.stats = tree.stats().clone();
+            guard
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _tree = tree;
+            Self::new()
+        }
     }
 
     pub const fn applied(&self) -> PowerPolicy {
@@ -768,7 +876,29 @@ impl PowerGuard {
         #[cfg(target_os = "windows")]
         {
             if policy != self.applied {
-                apply_windows_execution_state(windows_execution_flags(policy));
+                if policy == PowerPolicy::default() {
+                    if let Some(worker) = self.worker.take() {
+                        worker.stop();
+                    }
+                } else if self
+                    .worker
+                    .get_or_insert_with(|| PowerThread::start(&self.stats))
+                    .tx
+                    .send_blocking(policy)
+                    .is_err()
+                {
+                    zutalk_log::warn!("shell.power", code = "closed");
+                    if let Some(worker) = self.worker.take() {
+                        worker.stop();
+                    }
+                    let replacement = PowerThread::start(&self.stats);
+                    if replacement.tx.send_blocking(policy).is_err() {
+                        replacement.stop();
+                        self.applied = PowerPolicy::default();
+                        return;
+                    }
+                    self.worker = Some(replacement);
+                }
                 self.applied = policy;
             }
         }
@@ -842,7 +972,7 @@ pub async fn run_power_guard_with<F>(
 
 /// Watches `state` and `session` and updates the OS [`PowerGuard`] on `tree`'s blocking pool.
 pub async fn run_power_guard(tree: Tree, state: Reading<State>, session: Reading<Option<Session>>) {
-    let mut guard = Some(PowerGuard::new());
+    let mut guard = Some(PowerGuard::supervised(&tree));
     run_power_guard_with(state, session, async move |policy| {
         if let Some(mut g) = guard.take()
             && let Ok(returned) = tree
@@ -861,7 +991,7 @@ pub async fn run_power_guard(tree: Tree, state: Reading<State>, session: Reading
 /// Watches `state.captions` and toggles display-sleep prevention on the blocking pool without
 /// holding any lock or stalling Tokio async workers on process spawn/wait syscalls.
 pub async fn run_display_sleep(tree: Tree, mut state: Reading<State>) {
-    let mut guard = Some(DisplaySleep::new());
+    let mut guard = Some(DisplaySleep { guard: PowerGuard::supervised(&tree) });
     let mut active = false;
 
     let initial = state.now().1.captions;

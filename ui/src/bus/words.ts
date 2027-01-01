@@ -38,10 +38,12 @@ export const ui = {
   },
 };
 
-export const t = (key: Key, ...args: (string | number)[]) => {
-  const dict = dicts[langCell.getSnapshot()] ?? en;
+export const wordsIn = (language: string, key: Key, ...args: (string | number)[]) => {
+  const dict = dicts[language] ?? en;
   return args.reduce<string>((s, a, i) => s.replace(`{${i}}`, String(a)), dict[key] ?? en[key]);
 };
+
+export const t = (key: Key, ...args: (string | number)[]) => wordsIn(langCell.getSnapshot(), key, ...args);
 
 /** Words for a code, from the first kind that has them; a code with none is shown as it is. */
 export const word = (kinds: string, code: string) => {

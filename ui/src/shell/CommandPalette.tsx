@@ -138,7 +138,7 @@ export function CommandPaletteView({
 
   return (
     <div
-      className="scrim"
+      className="scrim search-scrim"
       role="dialog"
       aria-modal="true"
       aria-label={t('search')}

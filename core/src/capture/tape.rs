@@ -6,6 +6,7 @@
 //! leave a short tail on the file that was being written.
 
 pub mod coded;
+pub(crate) mod venue;
 
 use crate::capture::clock::{BLOCK, Block};
 use crate::capture::codec::Format;

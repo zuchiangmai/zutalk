@@ -995,10 +995,15 @@ export function ReaderPage({ id, tab, take, lineKey, justSaved, hostEvent }: Rea
   const recQuery = useQuery({ view: 'Recording', id });
 
   const recording = recQuery.data;
+  const emptyResult = justSaved && recQuery.status === 'ready' && !recording?.row;
+  useEffect(() => {
+    if (emptyResult) go({ page: 'home' });
+  }, [emptyResult]);
   const model = state?.title_model ?? 'Unsupported';
   const installed = titleModelInstalled(model);
   const overview = useQuery(recording?.row?.length_ms && session?.id !== id
     ? { view: 'Overview', id, take: take ?? recording.take } : null);
+  if (emptyResult) return null;
   if (!recording || !recording.row) {
     if (recQuery.status === 'error') {
       return (

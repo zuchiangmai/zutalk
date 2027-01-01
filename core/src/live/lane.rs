@@ -4,13 +4,13 @@
 //! lost is told as a gap, and the lane carries on from the live edge.
 
 use crate::capture::clock::{BLOCK, Block, RATE};
-use crate::id::keys::{Keys, Service};
+use crate::id::keys::{Chain, Keys, LiveMeter, Service};
 use crate::live::frame::MAX_COLUMNS;
 use crate::live::lines::{Assembler, Boundary, Line, Token};
 use crate::live::wire::{Dial, Wire};
 use crate::rt::queue::{FanoutRx, RecvError, Tx};
 use crate::rt::stats::{Counter, Spread, Stats};
-use crate::rt::supervise::{End, Part, Restarts, supervise_counted};
+use crate::rt::supervise::{End, Part, Restarts, Tree, supervise_counted};
 use crate::rt::water::Gauge;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -139,6 +139,38 @@ pub enum Mode {
     Recording,
     Paused,
     Stopped,
+}
+
+/// Bound unsaved live usage after a crash without writing the key store on each audio block.
+const CHECKPOINT_MS: u64 = 5_000;
+
+/// One off-path checkpoint worker per recording, shared by all caption streams.
+pub(crate) fn checkpoint_usage(
+    tree: &Tree,
+    keys: Arc<Chain>,
+    run: u64,
+    mut mode: watch::Receiver<Mode>,
+) {
+    let worker = tree.clone();
+    tree.spawn("live.checkpoint", async move {
+        loop {
+            tokio::select! {
+                _ = mode.wait_for(|m| *m == Mode::Stopped) => break,
+                _ = tokio::time::sleep(Duration::from_millis(CHECKPOINT_MS)) => {}
+            }
+            if keys.live_sent_seconds() == 0 {
+                continue;
+            }
+            let chain = keys.clone();
+            match worker.blocking("live.receipt", move || chain.checkpoint_live(run)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("job.done", kind = "settle", job = 0u64, code = "keys.store", ms = 0u64)
+                }
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,7 +631,7 @@ async fn open<K: Keys>(mut lane: OwnedMutexGuard<Lane<K>>) -> Result<Conn<K>, En
         let hello = config(lease.key.expose(), &lane.kind, &lane.setup).to_string();
         let opening = lane.edge == 0;
         let (cap, feed) = (lease.session_cap, Feed::default());
-        let mut conn = Conn { lane, ws, feed, dialed, cap, ending: None, wake: dialed, opening };
+        let mut conn = Conn { opened_ms: crate::capture::clock::wall_ms(), lane, meter: lease.meter, ws, feed, dialed, cap, ending: None, wake: dialed, opening };
         tokio::select! {
             biased;
             _ = stop_mode.wait_for(|m| *m == Mode::Stopped) => return Err(End::Done),
@@ -679,9 +711,11 @@ impl<K: Keys> Lane<K> {
 
 struct Conn<K> {
     lane: OwnedMutexGuard<Lane<K>>,
+    meter: Option<LiveMeter>,
     ws: Wire,
     feed: Feed,
     dialed: Instant,
+    opened_ms: u64,
     cap: Option<Duration>, // how long the key lets one connection last
     ending: Option<End>,   // the audio is over: how this ends once the last words are in
     wake: Instant,         // the next keepalive while paused; the end of the wait when ending
@@ -788,7 +822,10 @@ impl<K: Keys> Conn<K> {
 
     fn due(&self, pause: bool) -> bool {
         self.ending.is_none()
-            && self.cap.is_some_and(|cap| hand_over(self.dialed.elapsed(), cap, pause))
+            && self.cap.is_some_and(|cap| {
+                let elapsed_ms = crate::capture::clock::wall_ms().abs_diff(self.opened_ms);
+                hand_over(self.dialed.elapsed().max(Duration::from_millis(elapsed_ms)), cap, pause)
+            })
     }
 
     async fn hear(&mut self, message: Option<Result<Message, Error>>) -> Result<(), End> {
@@ -825,7 +862,9 @@ impl<K: Keys> Conn<K> {
         self.feed.sent += BLOCK_MS;
         let pcm: Vec<u8> = block.pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
         self.send(Message::binary(pcm)).await?;
-        self.lane.keys.note_live_sent_ms(u64::from(BLOCK_MS));
+        if let Some(meter) = &self.meter {
+            meter.note_sent(u64::from(BLOCK_MS));
+        }
         self.lane.gauges.sent.set(u64::from(self.lane.edge));
         Ok(())
     }

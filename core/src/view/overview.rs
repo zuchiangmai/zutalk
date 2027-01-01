@@ -201,6 +201,7 @@ pub(super) fn project(
     let pending = sample.is_none();
     if let Some(Some(levels)) = sample {
         let live_draft = take == 0
+            && !about.record_only
             && !about.moved
             && matches!(about.source.as_str(), "mic" | "system" | "both")
             && !about.shown.is_empty();

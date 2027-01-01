@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import userEvent from '@testing-library/user-event';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { emit } from '@tauri-apps/api/event';
@@ -22,14 +23,17 @@ import {
   NOTICE_AUTO_DISMISS_MS,
   resetChannel,
   startBus,
+  take,
   type NoticeItem,
 } from '../src/bus/channel';
 import { captionOutputsSource, connectCaptionOutputs } from '../src/bus/captionOutputs';
 import { go, routeSource, type Route } from '../src/bus/route';
 import { ui } from '../src/bus/words';
+import { closeIdentitySheet, identitySheetSource } from '../src/bus/identity';
 import { CONFIRM_ARM_TIMEOUT_MS, confirmStep, InlineConfirm } from '../src/ds/primitives';
 import { healthView, keyFromView, refineStatusView, sessionStatusView } from '../src/ds/stateView';
 import { SEARCH_DEBOUNCE_MS } from '../src/shell/CommandPalette';
+import { GettingStarted } from '../src/pages/GettingStarted';
 import { CaptionScenesView } from '../src/pages/CaptionScenesPanel';
 import { HealthOverlay } from '../src/shell/HealthOverlay';
 import { NoticeToast } from '../src/shell/NoticeToast';
@@ -243,7 +247,7 @@ describe('Sidebar', () => {
         onOpenIdentity={onOpenIdentity}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Local only' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(onOpenIdentity).toHaveBeenCalledTimes(1);
   });
 
@@ -340,6 +344,196 @@ describe('Sidebar', () => {
     expect(screen.getByText('1 queued')).toBeTruthy();
     expect(screen.getByText('3 queued')).toBeTruthy();
     expect(screen.getByText('2 queued')).toBeTruthy();
+  });
+});
+
+describe('Guided setup', () => {
+  const button = (name: string) => screen.getByRole('button', { name });
+  const state = { ...EMPTY, setup: { ...EMPTY.setup, language: 'en', shown: ['en'] } };
+
+  it('only offers automatic setup on the first empty launch and remembers Skip', async () => {
+    localStorage.removeItem('zutalk.guide.v1');
+    const sent: Command[] = [];
+    const stop = startBus({
+      async send(command) { sent.push(command); },
+      async query(q) {
+        if (q.view === 'LibrarySummary') return { version: 1, value: { view: 'LibrarySummary', data: { total: 0, months: [] } } };
+        return { version: 1, value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: { ...state, first_run: true } });
+        return () => {};
+      },
+    });
+    try {
+      go({ page: 'home' });
+      const first = render(<Shell />);
+      await screen.findByRole('dialog', { name: 'Welcome to ZuTalk' });
+      fireEvent.click(button('Skip'));
+      first.unmount();
+      render(<Shell />);
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(localStorage.getItem('zutalk.guide.v1')).toBe('done');
+      expect(sent).not.toContainEqual(expect.objectContaining({ do: 'Setup' }));
+    } finally {
+      stop();
+      localStorage.removeItem('zutalk.guide.v1');
+    }
+  });
+
+  it('skips upgrades, account holders and existing recordings and stays closed after an interruption', async () => {
+    localStorage.removeItem('zutalk.guide.v1');
+    const stop = startBus({
+      async send() {},
+      async query(q) {
+        if (q.view === 'LibrarySummary') return { version: 1, value: { view: 'LibrarySummary', data: { total: 0, months: [] } } };
+        return { version: 1, value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: state });
+        return () => {};
+      },
+    });
+    try {
+      go({ page: 'home' });
+      await act(async () => { render(<Shell />); });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      const fresh = { ...state, first_run: true };
+      for (const previous of [{ ...fresh, me: 'did:zu:demo' }, { ...fresh, local_shelf: { recordings: 1, adopted: false } }]) {
+        act(() => take({ kind: 'State', is: previous }));
+        expect(screen.queryByRole('dialog')).toBeNull();
+      }
+      act(() => take({ kind: 'State', is: fresh }));
+      await screen.findByRole('dialog', { name: 'Welcome to ZuTalk' });
+      for (const n of [1, 0]) {
+        act(() => {
+          take({ kind: 'Signal', is: { seq: 2 - n, signal: { of: 'Progress', is: { ...EMPTY_PROGRESS, queued_imports: n } } } });
+          flushPendingSignals();
+        });
+        expect(screen.queryByRole('dialog')).toBeNull();
+      }
+    } finally { stop(); }
+  });
+
+  it('keeps audio local by default and saves once without starting a recording', async () => {
+    const save = vi.fn(async () => true);
+    const dismiss = vi.fn();
+    render(<GettingStarted state={state} fresh dismiss={dismiss} save={save} />);
+    fireEvent.click(button('Next'));
+    fireEvent.click(button('Next'));
+    expect(button('Record audio only').getAttribute('aria-pressed')).toBe('true');
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(button('Next'));
+    await act(async () => { fireEvent.click(button('Start using ZuTalk')); fireEvent.click(button('Start using ZuTalk')); });
+    expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: true });
+    expect(dismiss).toHaveBeenCalledOnce();
+  });
+
+  it('only tests the microphone on request and releases it when leaving the step', async () => {
+    const sent: Command[] = [];
+    const stop = startBus({ async send(command) { sent.push(command); }, listen() { return () => {}; } });
+    const save = vi.fn(async () => true);
+    try {
+      render(<GettingStarted state={state} fresh dismiss={vi.fn()} save={save} />);
+      expect(screen.queryByRole('combobox')).toBeNull();
+      expect(screen.getByRole('progressbar').getAttribute('aria-valuemax')).toBe('4');
+      fireEvent.click(button('Next'));
+      expect(sent).toEqual([]);
+      fireEvent.click(button('Allow microphone access'));
+      fireEvent.click(button('Next'));
+      expect(sent).toEqual([{ do: 'MicCheck', on: true, device: state.setup.device },
+        { do: 'MicCheck', on: false, device: null }]);
+      fireEvent.click(button('Next'));
+      fireEvent.click(screen.getByRole('switch'));
+      await act(async () => { fireEvent.click(button('Start using ZuTalk')); });
+      expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: true, error_reporting: false });
+    } finally { stop(); }
+  });
+
+  it('keeps the cloud draft through sign-in, cancel and completion without starting a recording', async () => {
+    const sent: Command[] = [];
+    const stop = startBus({
+      async send(command) { sent.push(command); },
+      async query(q) {
+        if (q.view === 'LibrarySummary') return { version: 1, value: { view: 'LibrarySummary', data: { total: 0, months: [] } } };
+        return { version: 1, value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } } };
+      },
+      listen(on) {
+        on({ kind: 'State', is: { ...state, first_run: true } });
+        return () => {};
+      },
+    });
+    try {
+      go({ page: 'home' });
+      render(<Shell />);
+      const guide = await screen.findByRole('dialog', { name: 'Welcome to ZuTalk' });
+      const inGuide = (name: string) => within(guide).getByRole('button', { name });
+      fireEvent.click(inGuide('Next'));
+      fireEvent.click(inGuide('Next'));
+      fireEvent.click(inGuide('Cloud captions'));
+      fireEvent.click(inGuide('Next'));
+      fireEvent.click(inGuide('Sign in'));
+      expect(identitySheetSource.getSnapshot()).toBe('login');
+      expect(sent).toContainEqual({ do: 'SignIn' });
+      act(() => closeIdentitySheet());
+      expect(screen.getByRole('dialog', { name: 'Account · Your own keys' })).toBeTruthy();
+      fireEvent.click(button('Sign in'));
+      act(() => take({ kind: 'State', is: { ...state, me: 'did:zu:demo', handle: 'demo', first_run: true } }));
+      expect(identitySheetSource.getSnapshot()).toBe('closed');
+      const current = await screen.findByRole('dialog', { name: 'Account · Your own keys' });
+      expect(within(current).getByText('@demo')).toBeTruthy();
+      fireEvent.click(button('Next'));
+      await act(async () => { fireEvent.click(within(current).getByRole('button', { name: 'Start using ZuTalk' })); });
+      expect(sent.filter(c => c.do === 'Setup')).toEqual([{ do: 'Setup', setup: { ...state.setup, record_only: false } }]);
+      expect(sent).not.toContainEqual({ do: 'Start' });
+    } finally {
+      closeIdentitySheet();
+      stop();
+      localStorage.removeItem('zutalk.guide.v1');
+    }
+  });
+
+  it('handles an explicit key save independently of the setup draft', async () => {
+    const sent: Command[] = [];
+    const stop = startBus({ async send(command) { sent.push(command); }, listen() { return () => {}; } });
+    const save = vi.fn(async () => true);
+    try {
+      render(<GettingStarted state={state} fresh dismiss={vi.fn()} save={save} />);
+      for (const name of ['Next', 'Next', 'Cloud captions', 'Next']) fireEvent.click(button(name));
+      const key = screen.getByLabelText('Soniox key') as HTMLInputElement;
+      fireEvent.change(key, { target: { value: 'test-only' } });
+      expect(button('Next').hasAttribute('disabled')).toBe(true);
+      await act(async () => { fireEvent.click(button('Save Soniox key')); });
+      expect(key.value).toBe('');
+      fireEvent.click(button('Skip'));
+      expect(sent).toEqual([{ do: 'OwnKey', service: 'soniox', key: 'test-only' }]);
+      expect(save).not.toHaveBeenCalled();
+    } finally { stop(); }
+  });
+
+  it('prefills a reopened guide and discards the draft on Escape', async () => {
+    const save = vi.fn(async () => true);
+    const dismiss = vi.fn();
+    render(<GettingStarted state={state} fresh={false} dismiss={dismiss} save={save} />);
+    fireEvent.click(button('Next'));
+    fireEvent.click(button('Next'));
+    expect(button('Cloud captions').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(button('Record audio only'));
+    await userEvent.keyboard('{Escape}');
+    expect(dismiss).toHaveBeenCalledOnce();
+    expect(save).not.toHaveBeenCalled();
+    expect(state.setup.record_only).toBe(false);
+  });
+
+  it('keeps an unsuccessful draft available for retry', async () => {
+    const dismiss = vi.fn();
+    render(<GettingStarted state={state} fresh dismiss={dismiss} save={async () => false} />);
+    fireEvent.click(button('Next'));
+    fireEvent.click(button('Next'));
+    fireEvent.click(button('Next'));
+    await act(async () => { fireEvent.click(button('Start using ZuTalk')); });
+    expect(screen.getByRole('alert').textContent).toContain('Settings could not be saved');
+    expect(dismiss).not.toHaveBeenCalled();
   });
 });
 
@@ -636,16 +830,23 @@ describe('Standalone Settings workspace inside Shell', () => {
     try {
       const { container } = render(<Shell />);
       expect(container.querySelector('[data-workspace="app"]')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Hide sidebar' }));
+      expect(container.querySelector('.side')?.hasAttribute('inert')).toBe(true);
+      expect(screen.getByRole('button', { name: 'Show sidebar' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'New recording' })).toBeTruthy();
+      fireEvent.keyDown(window, { key: '\\', metaKey: true });
+      expect(container.querySelector('.side')).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Search recordings' })).toBeTruthy();
 
       fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
       expect(container.querySelector('[data-workspace="settings"]')).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'Search recordings' })).toBeNull();
-      expect(screen.getByRole('heading', { name: 'Identity' })).toBeTruthy();
-
-      fireEvent.click(screen.getByRole('button', { name: 'Quota & keys' }));
-      expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'quota' });
-      expect(screen.getByRole('heading', { name: 'Quota & keys' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'General & audio' })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: /Account/ }));
+      expect(screen.getByRole('heading', { name: 'Account' })).toBeTruthy();
+      expect(screen.getAllByRole('button', { name: 'Sign in' })).toHaveLength(1);
+      expect(screen.queryByRole('button', { name: 'Quota & keys' })).toBeNull();
+      fireEvent.click(screen.getByText('Your own keys'));
       expect(screen.getByLabelText('Soniox key')).toBeTruthy();
 
       fireEvent.click(screen.getByRole('button', { name: 'General & audio' }));
@@ -657,7 +858,7 @@ describe('Standalone Settings workspace inside Shell', () => {
       expect(container.querySelector('[data-workspace="settings"]')).toBeTruthy();
       expect(container.querySelector('.screen .capwin')).toBeTruthy();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Diagnostics & updates' }));
+      fireEvent.click(screen.getByRole('button', { name: 'About ZuTalk' }));
       expect(routeSource.getSnapshot()).toEqual({ page: 'settings', section: 'system' });
       expect(screen.getByText('Current version v0.9.8')).toBeTruthy();
 
@@ -969,6 +1170,51 @@ describe('Independent caption outputs', () => {
   const button = (name: string) => screen.getByRole('button', { name });
   const languages = () => within(screen.getByRole('group', { name: 'Display Languages' }));
 
+  it('applies a style preset to the active scene without changing geometry, audio or languages', () => {
+    const settings = props();
+    render(<CaptionScenesView {...settings} />);
+    fireEvent.click(button('Large type'));
+    const { caption, ...rest } = settings.onSetup.mock.calls[0][0];
+    const { caption: original, ...other } = settings.setup;
+    expect(rest).toEqual(other);
+    expect(caption.scenes).toEqual({
+      ...original.scenes,
+      self_view: { ...original.scenes.self_view, size: 'Large', bg: 'Solid', light: false, opacity: null, font_px: null },
+    });
+  });
+
+  it('previews multiple pointer positions before one opacity commit on release', () => {
+    const settings = props();
+    const { container } = render(<CaptionScenesView {...settings} />);
+    const rail = container.querySelectorAll<HTMLElement>('.preview-rail')[1];
+    const panel = container.querySelector<HTMLElement>('.capwin')!;
+    rail.getBoundingClientRect = () => new DOMRect(0, 0, 100, 28);
+    rail.hasPointerCapture = () => false;
+    const point = (clientX: number) => ({ pointerId: 0, button: 0, buttons: 1, clientX, clientY: 10 });
+    fireEvent.pointerDown(rail, point(25));
+    expect(panel.style.getPropertyValue('--a')).toBe('0.4');
+    fireEvent.pointerMove(rail, point(75));
+    expect(panel.style.getPropertyValue('--a')).toBe('0.8');
+    expect(settings.onSetup).not.toHaveBeenCalled();
+    fireEvent.pointerUp(rail, point(75));
+    expect(settings.onSetup).toHaveBeenCalledOnce();
+    expect(settings.onSetup.mock.calls[0][0].caption.scenes.self_view.opacity).toBe(80);
+  });
+
+  it('uses the preview slider to change only the active output and commits keyboard changes once', async () => {
+    const settings = props();
+    const { container } = render(<CaptionScenesView {...settings} />);
+    expect(screen.getByText('Live preview')).toBeTruthy();
+    expect(container.querySelector('.capwin')?.getAttribute('data-scene')).toBe('SelfView');
+    const slider = screen.getByRole('slider', { name: 'Size' });
+    slider.focus();
+    await userEvent.keyboard('{ArrowRight}');
+    expect(settings.onSetup).toHaveBeenCalledOnce();
+    const next = settings.onSetup.mock.calls[0][0];
+    expect(next.caption.scenes.self_view.font_px).toBe(32);
+    expect(next.caption.scenes.stage).toEqual(setup.caption.scenes.stage);
+  });
+
   it('keeps the personal window independent of the saved projection scene and live language filters', () => {
     const settings = props();
     const { container } = render(<CaptionScenesView {...settings} />);
@@ -980,7 +1226,7 @@ describe('Independent caption outputs', () => {
       op: 'languages', audience: false, languages: ['en', 'ja'],
     });
     expect(settings.onSetup).not.toHaveBeenCalled();
-    fireEvent.click(button('Always on top'));
+    fireEvent.click(screen.getByRole('switch', { name: 'Always on top' }));
     const updated = settings.onSetup.mock.calls[0][0];
     expect(updated.caption.scene).toBe('Stage');
     expect(updated.caption.scenes.self_view.always_on_top).toBe(!setup.caption.scenes.self_view.always_on_top);
@@ -988,13 +1234,15 @@ describe('Independent caption outputs', () => {
     expect(updated.shown).toEqual(setup.shown);
   });
 
-  it('only presents on an explicitly chosen display and never switches the personal window', () => {
+  it('only presents on an explicitly chosen display and never switches the personal window', async () => {
     const settings = props();
     render(<CaptionScenesView {...settings} />);
     fireEvent.click(button('Audience'));
     fireEvent.click(button('Full Screen'));
     expect(button('Start Presenting').hasAttribute('disabled')).toBe(true);
-    fireEvent.change(screen.getByRole('combobox', { name: 'Display' }), { target: { value: '2' } });
+    const user = userEvent.setup();
+    fireEvent.click(screen.getByRole('combobox', { name: 'Display' }));
+    await user.click(screen.getByRole('option', { name: /Projector/ }));
     expect(settings.onSetup).not.toHaveBeenCalled();
     expect(settings.native.dispatch).not.toHaveBeenCalled();
     fireEvent.click(button('Start Presenting'));

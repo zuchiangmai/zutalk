@@ -10,6 +10,8 @@
     "test": "vitest run --no-isolate"
   },
   "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "@tabler/icons-react": "^3.65.0",
     "@tauri-apps/api": "2.12.4",
     "@tauri-apps/plugin-dialog": "2.8.4",
     "react": "^19.3.1",
@@ -19,6 +21,7 @@
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.15",
     "@types/node": "22.20.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",

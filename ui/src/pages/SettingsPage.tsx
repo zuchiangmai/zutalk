@@ -1,3 +1,7 @@
+import { ErrorReporting } from "./ErrorReporting";
+import { Choice } from '../ds/Choice';
+import { VersionPanel } from './VersionPanel';
+import { cloudCaptions, setCloudCaptions } from '../bus/captionSetup';
 import { useMemo, useState } from 'react';
 import type { Command } from '$proto/Command';
 import type { Quality } from '$proto/Quality';
@@ -13,11 +17,9 @@ import {
   langName,
   langSource,
   openIdentitySheet,
-  overlaySource,
   progressSource,
   send,
   sessionSource,
-  setOverlay,
   setTheme,
   shortDid,
   stateSource,
@@ -114,7 +116,6 @@ export type SettingsViewProps = {
   nowMs?: number;
   topicsCount: number;
   theme: ThemePref;
-  overlayOpen: boolean;
   recording: boolean;
   importing?: boolean;
   section?: SettingsSection | 'all';
@@ -127,9 +128,9 @@ export type SettingsViewProps = {
   onOwnKey: (service: string, key: string | null) => void;
   onSetup: (setup: Setup) => void;
   onThemeChange: (pref: ThemePref) => void;
+  onGuide?: () => void;
   onOpenKnowledge: () => void;
   onDiagnose: () => void;
-  onToggleOverlay: () => void;
   onTitleModel: (command: Extract<Command, {
     do: 'DownloadTitleModel' | 'CancelTitleDownload' | 'RemoveTitleModel' | 'SetAutoTitles';
   }>) => void;
@@ -147,7 +148,6 @@ export function SettingsView({
   nowMs,
   topicsCount,
   theme,
-  overlayOpen,
   recording,
   importing = false,
   section = 'all',
@@ -160,9 +160,9 @@ export function SettingsView({
   onOwnKey,
   onSetup,
   onThemeChange,
+  onGuide,
   onOpenKnowledge,
   onDiagnose,
-  onToggleOverlay,
   onTitleModel,
   onCheckUpdate = () => {},
   onUpdate,
@@ -202,26 +202,24 @@ export function SettingsView({
   const sortedLangs = useMemo(() => [...LANGS].sort(), []);
   const showAdoptBanner =
     state.me !== null && state.local_shelf.adopted && state.local_shelf.recordings > 0;
-  const updateBlocked = recording || importing;
-
   const showAll = section === 'all';
+  const account = section === 'account' || section === 'quota';
   const model = state.title_model;
   const installed = titleModelInstalled(model);
   const limit = captionLimit(state, nowMs);
   const lowMinutes = lowQuotaMinutes(state, nowMs);
   const streams = captionLanesFor(state.setup.shown);
-  const granted = usesCaptionQuota(state);
-  const readyVersion =
-    state.update ??
-    (state.update_status.is === 'Ready' ? state.update_status.version : null);
-  const updateBusy =
-    state.update_status.is === 'Checking' || state.update_status.is === 'Downloading';
+  const quotaTime = (amount: number) => clock(quotaRemainingMs(amount, state.setup.shown, state.quota?.micros_per_second));
+  const held = state.quota?.held_micros ?? 0;
+  const grant = state.quota?.grant_left ?? 0;
+  const expires = state.quota?.grant_expires_at;
+  const [keysOpen, setKeysOpen] = useState(() => (section === 'quota' || showAll) && !usesCaptionQuota(state));
 
   return (
-    <div className="page">
-      <h1 className="page-t">{sectionTitle(section)}</h1>
+    <div className={account ? 'page account-page' : 'page'}>
+      <h1 className="page-t">{account ? t('settings.account_group') : sectionTitle(section)}</h1>
 
-      {(showAll || section === 'account') && (
+      {(showAll || account) && (
         <section className="group">
           {showAll && <h2 className="h">{t('s.identity')}</h2>}
           {state.me ? (
@@ -243,17 +241,20 @@ export function SettingsView({
                   </span>
                 )}
               </span>
-              <Pill onClick={onSignOut}>{t('signout')}</Pill>
             </div>
           ) : (
-            <div className="line">
+            <div className="account-welcome">
+              <span className="brand-mark" aria-hidden />
               <Tag>{t('identity.local')}</Tag>
-              <span className="spacer" />
-              <Pill onClick={() => onOpenIdentity('login')}>{t('signin')}</Pill>
-              <Pill onClick={() => onOpenIdentity('create')}>{t('identity.ask.create')}</Pill>
-              <Pill quiet onClick={() => onOpenIdentity('recover')}>
-                {t('identity.recover.submit')}
-              </Pill>
+              <h2>{t('identity.ask.title')}</h2>
+              <p>{t('identity.ask.desc')}</p>
+              <Button onClick={() => onOpenIdentity('login')}>{t('signin')}</Button>
+              <div className="account-more">
+                <Pill quiet onClick={() => onOpenIdentity('create')}>{t('identity.ask.create')}</Pill>
+                <Pill quiet onClick={() => onOpenIdentity('recover')}>
+                  {t('identity.recover.submit')}
+                </Pill>
+              </div>
             </div>
           )}
 
@@ -276,39 +277,59 @@ export function SettingsView({
                 label={t('settings.local_discard')}
                 confirmLabel={t('settings.local_discard_confirm')}
                 onConfirm={onDiscardLocal}
-                disabled={updateBlocked}
+                disabled={recording || importing}
               />
             </div>
           )}
         </section>
       )}
 
-      {(showAll || section === 'quota') && (
+      {(showAll || account) && (
         <section className="group">
-          {showAll && <h2 className="h">{t('settings.quota_section')}</h2>}
+          {(showAll || state.me) && <h2 className="h">{t('settings.quota_section')}</h2>}
 
-          <div className="card quota-card">
+          {(state.me || showAll) && <div className="card quota-card">
             {state.me ? (
               <>
                 <div className="line" style={{ minHeight: 0 }}>
                   <span style={{ fontSize: 14, fontWeight: 600 }}>
                     {t('settings.quota_community')}
                   </span>
-                  {limit !== 'daily' && <Tag>{t('settings.quota_resets_monthly')}</Tag>}
+                  {limit !== 'daily' && !grant && !held && <Tag>{t('settings.quota_resets_monthly')}</Tag>}
                   {state.left != null && state.left > 0 && !limit && (
                     <Tag>{streams === 1 ? t('settings.quota_single') : t('settings.quota_lanes', streams)}</Tag>
                   )}
                   <span className="spacer" />
-                  {limit || state.left === 0 ? (
+                  {held > 0 && state.left === 0 && limit !== 'daily' ? (
+                    <Tag>{t('settings.quota_reserved', quotaTime(held))}</Tag>
+                  ) : limit || state.left === 0 ? (
                     <Tag tone="warn">{t(limit === 'daily' ? 'code.captions.quota.daily' : 'code.captions.quota')}</Tag>
                   ) : lowMinutes ? (
                     <Tag tone="warn" className="num">{t('quota.low_minutes', lowMinutes)}</Tag>
                   ) : state.left !== null && (
-                    <span className="k num">{t('left', clock(quotaRemainingMs(state.left, state.setup.shown)))}</span>
+                    <span className="k num">{t('left', clock(quotaRemainingMs(state.left, state.setup.shown, state.quota?.micros_per_second)))}</span>
                   )}
                   <Pill onClick={onRefreshQuota}>{t('settings.quota_refresh')}</Pill>
                 </div>
 
+                {state.left != null && grant > 0 && state.quota?.monthly_left != null && (
+                  <div className="line k quota-daily">
+                    <span>{t('settings.quota_sources', quotaTime(state.quota.monthly_left), quotaTime(grant))}</span>
+                    {expires != null && <span>{t('settings.quota_next', new Date(expires).toLocaleString(document.documentElement.lang || undefined))}</span>}
+                  </div>
+                )}
+                {state.left != null && state.left > 0 && held > 0 && (
+                  <div className="line k quota-daily">{t('settings.quota_reserved', quotaTime(held))}</div>
+                )}
+                {state.left !== null && state.quota?.services.filter(s => s.limit > 0 && s.remaining !== 1_000_000).map(s => {
+                  const reset = nowMs != null && nowMs >= state.quota!.resets_at;
+                  return (
+                    <div key={s.service} className="line k quota-daily">
+                      <span>{s.service === 'soniox' ? 'Soniox' : 'OpenRouter'}</span>
+                      <span className="num">{t('settings.quota_daily', reset ? 0 : s.used, reset ? s.limit : s.remaining)}</span>
+                    </div>
+                  );
+                })}
                 {state.left === null && (
                   <p className="k" style={{ margin: 0 }}>
                     {t('settings.quota_loading')}
@@ -318,19 +339,18 @@ export function SettingsView({
             ) : (
               <div className="line" style={{ minHeight: 0 }}>
                 <span className="grow k">{t('settings.quota_signin_tip')}</span>
-                <Pill onClick={() => onOpenIdentity('ask')}>{t('signin')}</Pill>
               </div>
             )}
-          </div>
+          </div>}
 
-          <details className="quota-keys" open={!granted}>
+          <details className="quota-keys" open={keysOpen} onToggle={event => setKeysOpen(event.currentTarget.open)}>
             <summary>
               <Icon name="chevron-down" size="s" />
               {t('settings.own_keys')}
             </summary>
             <div className="k">{t('settings.own_keys_precedence')}</div>
             {state.keys.map(([service, from]) => {
-              const effectiveFrom = from === 'Granted' && !hasGrantedQuota(state, service, nowMs) ? 'Nowhere' : from;
+              const effectiveFrom = from === 'Granted' && state.left !== null && !hasGrantedQuota(state, service, nowMs) ? 'Nowhere' : from;
               const badge = keyFromView(effectiveFrom);
               const inputVal = keyInputs[service] ?? '';
               const label =
@@ -358,7 +378,7 @@ export function SettingsView({
                   }}
                 >
                   <span style={{ width: 96, fontWeight: 500 }}>{displayName}</span>
-                  <Tag tone={badge.tone === 'ok' && !limit ? 'ok' : 'neutral'}>{t(badge.labelKey)}</Tag>
+                  <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(from === 'Granted' && state.left === null ? 'quota.waiting' : badge.labelKey)}</Tag>
                   <span className="spacer" />
                   <input
                     className="field"
@@ -387,34 +407,27 @@ export function SettingsView({
         </section>
       )}
 
+      {(showAll || account) && state.me && (
+        <section className="group signout-row">
+          <span className="k">{state.rotation_unsaved ? t('recovery.tip') : t('settings.signout_hint')}</span>
+          <InlineConfirm key={state.me} label={t('signout')} confirmLabel={t('confirm', t('signout'))} onConfirm={onSignOut} />
+        </section>
+      )}
+
       {(showAll || section === 'general') && (
         <>
-          <section className="group">
-            <h2 className="h">{t('s.language')}</h2>
+          {onGuide && <div className="line guide-reopen"><Pill onClick={onGuide} disabled={recording || importing}><Icon name="book" size="s" />{t('guide.title')}</Pill></div>}
+          <section className="group settings-appearance">
+            <h2 className="h">{t('settings.app_language')}</h2>
             <div className="line">
-              <select
-                className="field"
-                aria-label={t('s.language')}
-                value={state.setup.language ?? ''}
-                onChange={(e) =>
-                  onSetup({
-                    ...state.setup,
-                    language: e.target.value === '' ? null : e.target.value,
-                  })
-                }
-              >
-                <option value="">{t('lang.system')}</option>
-                {sortedLangs.map((code) => (
-                  <option key={code} value={code}>
-                    {langName(code, code)}
-                  </option>
-                ))}
-              </select>
+              <Choice label={t('settings.app_language')} value={state.setup.language ?? ''}
+                onChange={language => onSetup({ ...state.setup, language: language || null })}
+                items={[{ value: '', label: t('lang.system') },
+                  ...sortedLangs.map(code => ({ value: code, lang: code, label: langName(code, code) }))]}
+              />
             </div>
 
-            <h2 className="h" style={{ marginTop: 18 }}>
-              {t('settings.appearance')}
-            </h2>
+            <h2 className="h">{t('settings.appearance')}</h2>
             <div className="line">
               <Seg
                 options={themeOptions}
@@ -583,6 +596,7 @@ export function SettingsView({
             </span>
             <Seg
               options={onOffOptions}
+              disabled={recording}
               value={venueSetup.enabled ? 'on' : 'off'}
               ariaLabel={t('venue.enable')}
               onChange={(val) => {
@@ -638,87 +652,27 @@ export function SettingsView({
 
           <div className="line" style={{ marginTop: 12 }}>
             <span style={{ minWidth: 120, fontWeight: 500 }}>{t('venue.space')}</span>
-            <select
-              className="field grow"
-              aria-label={t('venue.space')}
-              disabled={state.venue.spaces.length === 0 && !venueSetup.space}
-              value={venueSetup.space}
-              onChange={(e) => {
-                const nextPath = e.target.value;
-                const found = state.venue.spaces.find((sp) => sp.path === nextPath);
+            <Choice label={t('venue.space')} value={venueSetup.space}
+              placeholder={state.venue.spaces.length ? t('venue.space') : t('venue.space_none')}
+              disabled={!state.venue.spaces.length}
+              items={[
+                ...(venueSetup.space && !state.venue.spaces.some(sp => sp.path === venueSetup.space)
+                  ? [{ value: venueSetup.space, label: venueSetup.space_name || venueSetup.space }] : []),
+                ...state.venue.spaces.map(sp => ({ value: sp.path, label: sp.place ? sp.name + ' · ' + sp.place : sp.name })),
+              ]}
+              onChange={path => {
+                const found = state.venue.spaces.find(sp => sp.path === path);
                 if (!found) return;
-                onSetup({
-                  ...state.setup,
-                  venue: {
-                    ...venueSetup,
-                    space: found.path,
-                    space_name: found.name,
-                  },
-                });
+                onSetup({ ...state.setup, venue: { ...venueSetup, space: found.path, space_name: found.name } });
                 onVenueSwitchSpace(found.path, found.name);
               }}
-            >
-              {state.venue.spaces.length === 0 && !venueSetup.space && (
-                <option value="">{t('venue.space_none')}</option>
-              )}
-              {venueSetup.space &&
-                !state.venue.spaces.some((sp) => sp.path === venueSetup.space) && (
-                  <option value={venueSetup.space}>
-                    {venueSetup.space_name || venueSetup.space}
-                  </option>
-                )}
-              {state.venue.spaces.map((sp) => (
-                <option key={sp.path} value={sp.path}>
-                  {sp.place ? `${sp.name} · ${sp.place}` : sp.name}
-                </option>
-              ))}
-            </select>
+            />
           </div>
 
           <div className="line" style={{ marginTop: 12 }}>
             <span className="grow" style={{ fontWeight: 500 }}>
               {t('venue.quiet_hours')}
             </span>
-            {venueSetup.quiet_hours_on && (
-              <>
-                <input
-                  className="field num"
-                  type="time"
-                  aria-label={t('venue.quiet_from')}
-                  value={minToTimeInput(venueSetup.quiet_start_min)}
-                  onChange={(e) =>
-                    onSetup({
-                      ...state.setup,
-                      venue: {
-                        ...venueSetup,
-                        quiet_start_min: timeInputToMin(
-                          e.target.value,
-                          venueSetup.quiet_start_min,
-                        ),
-                        tz_offset_min: -new Date().getTimezoneOffset(),
-                      },
-                    })
-                  }
-                />
-                <span className="k">–</span>
-                <input
-                  className="field num"
-                  type="time"
-                  aria-label={t('venue.quiet_to')}
-                  value={minToTimeInput(venueSetup.quiet_end_min)}
-                  onChange={(e) =>
-                    onSetup({
-                      ...state.setup,
-                      venue: {
-                        ...venueSetup,
-                        quiet_end_min: timeInputToMin(e.target.value, venueSetup.quiet_end_min),
-                        tz_offset_min: -new Date().getTimezoneOffset(),
-                      },
-                    })
-                  }
-                />
-              </>
-            )}
             <Seg
               options={onOffOptions}
               value={venueSetup.quiet_hours_on ? 'on' : 'off'}
@@ -735,24 +689,57 @@ export function SettingsView({
               }
             />
           </div>
+          {venueSetup.quiet_hours_on && (
+            <div className="line">
+              <input
+                className="field num"
+                type="time"
+                aria-label={t('venue.quiet_from')}
+                value={minToTimeInput(venueSetup.quiet_start_min)}
+                onChange={(e) =>
+                  onSetup({
+                    ...state.setup,
+                    venue: {
+                      ...venueSetup,
+                      quiet_start_min: timeInputToMin(
+                        e.target.value,
+                        venueSetup.quiet_start_min,
+                      ),
+                      tz_offset_min: -new Date().getTimezoneOffset(),
+                    },
+                  })
+                }
+              />
+              <span className="k">–</span>
+              <input
+                className="field num"
+                type="time"
+                aria-label={t('venue.quiet_to')}
+                value={minToTimeInput(venueSetup.quiet_end_min)}
+                onChange={(e) =>
+                  onSetup({
+                    ...state.setup,
+                    venue: {
+                      ...venueSetup,
+                      quiet_end_min: timeInputToMin(e.target.value, venueSetup.quiet_end_min),
+                      tz_offset_min: -new Date().getTimezoneOffset(),
+                    },
+                  })
+                }
+              />
+            </div>
+          )}
 
           <div className="line" style={{ marginTop: 12 }}>
             <span className="grow" style={{ fontWeight: 500 }}>
               {t('venue.live_captions')}
+              <span className="k" style={{ display: 'block' }}>{t('privacy.soniox')}</span>
             </span>
             <Seg
               options={onOffOptions}
-              value={venueSetup.live_captions ? 'on' : 'off'}
+              value={cloudCaptions(state.setup, true) ? 'on' : 'off'}
               ariaLabel={t('venue.live_captions')}
-              onChange={(val) =>
-                onSetup({
-                  ...state.setup,
-                  venue: {
-                    ...venueSetup,
-                    live_captions: val === 'on',
-                  },
-                })
-              }
+              onChange={val => onSetup(setCloudCaptions(state.setup, val === 'on', true))}
             />
           </div>
         </section>
@@ -762,57 +749,22 @@ export function SettingsView({
         <>
           <section className="group">
             <h2 className="h">{t('settings.version_title')}</h2>
-            <div className="line">
-              <span className="grow" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                <span className="num" style={{ fontWeight: 500 }}>
-                  {t('settings.current_version', state.version ? `v${state.version}` : '—')}
-                </span>
-                {readyVersion ? (
-                  <span className="k">
-                    {recording
-                      ? t('settings.update_recording_wait', readyVersion)
-                      : importing
-                        ? t('settings.update_importing_wait', readyVersion)
-                        : t('settings.update_ready', readyVersion)}
-                  </span>
-                ) : state.update_status.is === 'Downloading' ? (
-                  <span className="k">
-                    {t('settings.update_downloading', state.update_status.version)}
-                  </span>
-                ) : state.update_status.is === 'Checking' ? (
-                  <span className="k">{t('settings.update_checking')}</span>
-                ) : state.update_status.is === 'UpToDate' ? (
-                  <span className="k">{t('settings.update_up_to_date')}</span>
-                ) : state.update_status.is === 'Failed' ? (
-                  <span className="k">{t('settings.update_failed')}</span>
-                ) : null}
-              </span>
-              {readyVersion ? (
-                <Button disabled={updateBlocked} onClick={onUpdate}>
-                  {t('update')}
-                </Button>
-              ) : (
-                <Pill disabled={updateBusy} onClick={onCheckUpdate}>
-                  {updateBusy ? t('settings.update_checking') : t('settings.check_update')}
-                </Pill>
-              )}
-            </div>
+            <VersionPanel state={state} recording={recording} importing={importing}
+              onUpdate={onUpdate} onCheckUpdate={onCheckUpdate} />
           </section>
 
           <section className="group">
-            <h2 className="h">{t('settings.diagnostics')}</h2>
+            <ErrorReporting t={t} enabled={state.setup.error_reporting !== false}
+              change={(error_reporting) => onSetup({ ...state.setup, error_reporting })} />
+          </section>
+          <details className="group diagnostics-fold" open={showAll || state.diagnostics.is !== 'Idle'}>
+            <summary>{t('settings.diagnostics')}</summary>
             <div className="line">
               <span className="grow k">{t('settings.diagnose_tip')}</span>
               <DiagnosticButton state={state.diagnostics} onExport={onDiagnose} />
             </div>
             <DiagnosticResult state={state.diagnostics} />
-            <div className="line">
-              <span className="grow">{t('settings.overlay_toggle')}</span>
-              <Pill active={overlayOpen} aria-pressed={overlayOpen} onClick={onToggleOverlay}>
-                {overlayOpen ? t('settings.overlay_on') : t('settings.overlay_off')}
-              </Pill>
-            </div>
-          </section>
+          </details>
         </>
       )}
     </div>
@@ -820,12 +772,11 @@ export function SettingsView({
 }
 
 /** Bus-connected Settings page. */
-export function SettingsPage({ section = 'all', nowMs }: { section?: SettingsSection | 'all'; nowMs?: number }) {
+export function SettingsPage({ section = 'all', nowMs, onGuide }: { onGuide?: () => void; section?: SettingsSection | 'all'; nowMs?: number }) {
   const state = useSource(stateSource);
   const session = useSource(sessionSource);
   const progress = useSource(progressSource);
   const theme = useSource(themeSource);
-  const overlayOpen = useSource(overlaySource);
   useSource(langSource);
   const topicsQuery = useQuery({ view: 'Topics' });
   const topicsCount = Array.isArray(topicsQuery.data) ? topicsQuery.data.length : 0;
@@ -844,7 +795,6 @@ export function SettingsPage({ section = 'all', nowMs }: { section?: SettingsSec
       nowMs={nowMs}
       topicsCount={topicsCount}
       theme={theme}
-      overlayOpen={overlayOpen}
       recording={session !== null}
       importing={progress.imports.length > 0 || progress.queued_imports > 0}
       section={section}
@@ -857,9 +807,9 @@ export function SettingsPage({ section = 'all', nowMs }: { section?: SettingsSec
       onOwnKey={(service, key) => void send({ do: 'OwnKey', service, key })}
       onSetup={(setup) => void send({ do: 'Setup', setup })}
       onThemeChange={setTheme}
+      onGuide={onGuide}
       onOpenKnowledge={() => go({ page: 'knowledge' })}
       onDiagnose={() => void diagnose()}
-      onToggleOverlay={() => setOverlay(!overlayOpen)}
       onTitleModel={(command) => void send(command)}
       onCheckUpdate={() => void send({ do: 'CheckUpdate' })}
       onUpdate={() => void send({ do: 'Update' })}

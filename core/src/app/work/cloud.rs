@@ -306,7 +306,6 @@ pub(super) fn spawn_quota_net(
     jobs_failed: &Counter,
     ours: Ours,
     chain: Arc<Chain>,
-    refine_bg: Arc<RefineGate>,
     results: Tx<Msg>,
     notify: bool,
 ) {
@@ -320,17 +319,16 @@ pub(super) fn spawn_quota_net(
         if notify {
             chain.retire_idle_warm().await;
         }
-        let outcome = chain.fetch_quota_serialized(&ours).await;
+        let outcome = if notify {
+            chain.refresh_balance(&ours).await
+        } else {
+            chain.fetch_quota_serialized(&ours).await
+        };
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok((left, quota_info)) => {
-                let applied = if notify {
-                    chain.set_quota(left, quota_info.clone());
-                    true
-                } else {
-                    chain.set_opening_quota(left, &quota_info)
-                };
-                sync_refine_limit(&refine_bg, &chain);
+                let applied =
+                    if notify { true } else { chain.set_opening_quota(left, &quota_info) };
                 let now_ms = now();
                 let soniox_left =
                     quota::remaining_for(&quota_info, Service::Soniox, now_ms).unwrap_or(0);
@@ -345,9 +343,14 @@ pub(super) fn spawn_quota_net(
                 info!("job.done", kind = "quota", job = seq, code = "ok", ms = ms);
                 jobs_done.add(1);
                 let update = if applied {
-                    Msg::QuotaUpdated { left, quota: quota_info, notify }
+                    Msg::QuotaUpdated {
+                        epoch: chain.epoch.clone(),
+                        left,
+                        quota: quota_info,
+                        notify,
+                    }
                 } else {
-                    Msg::QuotaMerged
+                    Msg::QuotaMerged(chain.epoch.clone())
                 };
                 let _ = results.send(update).await; // dropped: the hub has ended
             }
@@ -357,7 +360,7 @@ pub(super) fn spawn_quota_net(
                 warn!("job.done", kind = "quota", job = seq, code = c, ms = ms);
                 jobs_failed.add(1);
                 if notify {
-                    let _ = results.send(Msg::QuotaFailed(c)).await; // dropped: the hub has ended
+                    let _ = results.send(Msg::QuotaFailed(chain.epoch.clone(), c)).await; // dropped: the hub has ended
                 }
             }
         }
@@ -373,6 +376,7 @@ pub(super) fn spawn_profile_net(
     http: reqwest::Client,
     directory: String,
     did: String,
+    epoch: Arc<()>,
     shelf_root: PathBuf,
     results: Tx<Msg>,
 ) {
@@ -396,7 +400,7 @@ pub(super) fn spawn_profile_net(
                 let _ = write_res; // dropped: best-effort offline handle cache
                 info!("job.done", kind = "profile", job = seq, code = "ok", ms = ms);
                 jobs_done.add(1);
-                let _ = results.send(Msg::HandleResolved(handle)).await; // dropped: the hub has ended
+                let _ = results.send(Msg::HandleResolved(epoch, handle)).await; // dropped: the hub has ended
             }
             Err(end) => {
                 let c = code(end);
@@ -416,7 +420,6 @@ pub(super) fn spawn_claim_net(
     jobs_done: &Counter,
     jobs_failed: &Counter,
     chain: Arc<Chain>,
-    refine_bg: Arc<RefineGate>,
     token: Secret,
     results: Tx<Msg>,
 ) {
@@ -444,7 +447,6 @@ pub(super) fn spawn_claim_net(
         *invite.lock().unwrap_or_else(PoisonError::into_inner) = None;
         match done {
             Ok(()) => {
-                sync_refine_limit(&refine_bg, &chain);
                 info!("job.done", kind = "claim", job = seq, code = "ok", ms = ms);
                 jobs_done.add(1);
             }
@@ -453,7 +455,7 @@ pub(super) fn spawn_claim_net(
                 jobs_failed.add(1);
             }
         }
-        let _ = results.send(Msg::Claimed(done)).await; // dropped: the hub has ended
+        let _ = results.send(Msg::Claimed(chain.epoch.clone(), done)).await; // dropped: the hub has ended
     });
 }
 
@@ -804,8 +806,7 @@ impl WriteCtx {
     }
 
     pub(super) async fn after_seal(mut self, recovered: Result<u32, &'static str>) {
-        let used_s = if recovered == Ok(0) { 0 } else { self.keys.live_sent_seconds() };
-        self.keys.settle_live(used_s).await;
+        self.keys.flush_pending_settle().await;
         self.refine_bg.notify_settled();
         let ok = !self.cancel.is_cancelled() && self.seal(recovered).await;
         self.clear_cancel_slot();

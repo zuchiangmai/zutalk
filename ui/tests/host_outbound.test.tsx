@@ -290,6 +290,25 @@ describe('City event renames', () => {
     }
   });
 
+  it('does not create an audience room when personal cloud captions are disabled', () => {
+    const commands: Command[] = [];
+    const stop = startBus({
+      send: async command => { commands.push(command); },
+      listen(on) {
+        on({ kind: 'State', is: { ...EMPTY, me: 'did:zu:host',
+          setup: { ...EMPTY.setup, record_only: true, shown: ['en', 'th'] } } });
+        return () => {};
+      },
+    });
+    try {
+      render(<HostPage />);
+      expect(commands.filter(c => c.do === 'HostArm')).toEqual([{ do: 'HostArm', captions: false, event: null }]);
+      expect(screen.getByText(/Turn on cloud captions to share/)).toBeTruthy();
+    } finally {
+      stop();
+    }
+  });
+
   it('updates the host banner, picker and QR without rearming, including after a warm re-entry', async () => {
     const host: State['host'] = {
       is: 'Armed', event: SAMPLE_EVENT, captions: true, viewers: 2, link: 'https://zutalk.example/r/demo',
@@ -684,7 +703,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
 
     expect(container.querySelector('header.band')).toBeNull();
     expect(container.querySelector('header.top')).toBeTruthy();
-    expect(screen.getByText('On this device only')).toBeTruthy();
+    expect(screen.getByText('Not shared with viewers')).toBeTruthy();
     expect(screen.queryByRole('img', { name: 'QR code for the link' })).toBeNull();
   });
 
@@ -715,7 +734,6 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
           link: 'https://zutalk.example/r/aaaa1111bbbb2222cccc3333dddd4444#key',
           viewers: 12,
         }}
-        update={null}
         onPause={vi.fn()}
         onResume={vi.fn()}
         onStop={onStop}
@@ -723,7 +741,6 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         onToggleCaptions={vi.fn()}
         onAddNote={vi.fn()}
         onRemoveNote={vi.fn()}
-        onUpdate={vi.fn()}
         onStopOutbound={onStopOutbound}
       />,
     );
@@ -1275,7 +1292,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         onSetup={onSetup}
       />,
     );
-    expect(screen.getByText('Auto')).toBeTruthy();
+    expect(screen.getByText('Auto-detect')).toBeTruthy();
     expect((screen.getByRole('button', { name: '中文' }) as HTMLButtonElement).disabled).toBe(true);
 
     // Inline error state with Retry button.

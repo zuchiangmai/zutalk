@@ -187,3 +187,21 @@ pub fn old_library() -> tempfile::TempDir {
     copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old/ZuTalk"), old.path());
     old
 }
+
+/// Saves only synthetic requests made to the local archive test double for pol contract verification.
+pub fn capture_archive_request(request: &wiremock::Request) {
+    let Some(dir) = std::env::var_os("ZUTALK_ARCHIVE_FIXTURES") else { return };
+    let dir = Path::new(&dir);
+    let path = request.url.path();
+    if request.method.as_str() == "POST" && path == "/.well-known/zu-recs" {
+        assert_eq!(request.headers["content-type"], "application/cbor");
+        let id = Cid::of(Codec::Raw, &request.body);
+        fs::write(dir.join(format!("{id}.cbor")), &request.body).unwrap();
+    } else if request.method.as_str() == "PUT"
+        && let Some(name) = path.strip_prefix("/.well-known/zu-blob/")
+    {
+        let cid = Cid::of(Codec::Raw, &request.body);
+        assert_eq!(cid.to_string(), name);
+        fs::write(dir.join(name), &request.body).unwrap();
+    }
+}

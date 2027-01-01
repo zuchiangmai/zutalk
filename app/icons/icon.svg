@@ -1,0 +1,38 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="jade" x1="28%" y1="-2%" x2="65%" y2="105%">
+      <stop stop-color="#2fb893"/>
+      <stop offset=".48" stop-color="#008267"/>
+      <stop offset="1" stop-color="#00513e"/>
+    </linearGradient>
+    <radialGradient id="light" cx="18%" cy="0%" r=".82">
+      <stop stop-color="#bcffcb" stop-opacity=".20"/>
+      <stop offset="1" stop-color="#bcffcb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bevel" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop stop-color="#fff" stop-opacity=".45"/>
+      <stop offset=".38" stop-color="#fff" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#002817" stop-opacity=".6"/>
+    </linearGradient>
+    <linearGradient id="paper" x1=".35" y1="0" x2=".7" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#effef5"/>
+    </linearGradient>
+    <path id="tile" d="M412 100 H612 C728 100 786 100 838 134 Q873 157 895 194 C924 244 924 296 924 412
+      V612 C924 728 924 786 890 838 Q867 873 830 895 C780 924 728 924 612 924
+      H412 C296 924 238 924 186 890 Q151 867 129 830 C100 780 100 728 100 612
+      V412 C100 296 100 238 134 186 Q157 151 194 129 C244 100 296 100 412 100 Z"/>
+    <path id="voice" fill-rule="evenodd" d="
+      M50 3 C78 3 99 22 99 47 C99 72 79 91 50 91 Q43 91 34 89 Q24 95 8 98
+      C5 98 4 96 6 93 Q13 84 14 76 C5 67 1 58 1 47 C1 22 23 3 50 3 Z
+      M10 54 C23 50 23 21 36 21 C49 21 50 55 55 55 C61 55 64 31 74 31
+      Q81 31 89 44 Q77 36 71 51 C63 74 49 82 40 49 Q37 35 32 42 Q23 56 10 54 Z"/>
+  </defs>
+  <use href="#tile" fill="url(#jade)" stroke="#002717" stroke-width="3" stroke-opacity=".27"/>
+  <use href="#tile" fill="url(#light)" stroke="url(#bevel)" stroke-width="6" transform="translate(4 4) scale(.9921875)"/>
+  <g id="relief">
+    <use href="#voice" fill="#003827" opacity=".2" transform="translate(212 223) scale(6)"/>
+    <use href="#voice" fill="#c5e5da" transform="translate(212 216) scale(6)"/>
+  </g>
+  <use id="mark" href="#voice" fill="url(#paper)" transform="translate(212 212) scale(6)"/>
+</svg>
