@@ -216,6 +216,15 @@ describe('Sidebar', () => {
     expect(onGo).toHaveBeenCalledWith({ page: 'library', month: '2026-10' });
   });
 
+  it('does not announce a paused session as recording in the sidebar', () => {
+    render(<Sidebar recent={[]} summary={null} route={{ page: 'live' }} nowMs={now}
+      onGo={vi.fn()} onOpenSearch={vi.fn()} session={{
+        id: 'paused', started: now, status: { is: 'Paused' }, outbound: false, viewers: 0, event_title: null,
+      }} />);
+    expect(screen.getByText('Paused')).toBeTruthy();
+    expect(screen.queryByText('Recording now')).toBeNull();
+  });
+
   it('keeps sign-in inside Settings and updates beside the Settings button', () => {
     const onGo = vi.fn();
     const { container } = render(<Sidebar recent={[]} summary={null} session={null}
@@ -464,7 +473,7 @@ describe('Guided setup', () => {
     } finally { cleanup(); stop(); }
   });
 
-  it('drives the microphone ring and success badge only from actual level samples', () => {
+  it('uses one waveform and confirms sound only after live input arrives', () => {
     const stop = startBus({ async send() {}, listen() { return () => {}; } });
     try {
       const props = { fresh: true, dismiss: vi.fn(), save: vi.fn() };
@@ -472,9 +481,11 @@ describe('Guided setup', () => {
       fireEvent.click(button('Next'));
       fireEvent.click(button('Allow microphone access'));
       view.rerender(<GettingStarted {...props} state={{...state, mic_check: 'checking'}} />);
-      const ring = document.querySelector<HTMLElement>('.guide-ring')!;
-      const idle = ring.style.transform;
       const dots = document.querySelector('.guide-wave')!;
+      expect(document.querySelectorAll('.guide-panel .voice-wave')).toHaveLength(1);
+      expect(document.querySelector('.guide-panel .tabler-icon-microphone')).toBeNull();
+      expect(dots.getAttribute('data-size')).toBe('feature');
+      expect(dots.getAttribute('data-artwork')).toBe('false');
       expect(dots.getAttribute('data-sound')).toBe('false');
       for (let seq = 1; seq <= 6; seq++) {
         act(() => {
@@ -482,10 +493,11 @@ describe('Guided setup', () => {
           flushPendingSignals();
         });
       }
-      expect(ring.style.transform).not.toEqual(idle);
       expect(dots.getAttribute('data-sound')).toBe('true');
       expect(screen.getByRole('heading', { name: 'Sound detected' })).toBeTruthy();
-      expect(document.querySelector('.guide-heard')).toBeTruthy();
+      view.rerender(<GettingStarted {...props} state={state} />);
+      expect(dots.getAttribute('data-sound')).toBe('false');
+      expect(dots.getAttribute('data-artwork')).toBe('true');
       view.unmount();
     } finally { stop(); }
   });

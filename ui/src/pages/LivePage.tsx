@@ -41,7 +41,8 @@ import { shortenAudienceLink } from './HostPage';
 import { CaptionAlerts, LiveCaptions } from './LiveCaptions';
 import { resolveAudioInputTrigger } from './AudioInputMenu';
 import { RecordingMonitor } from './RecordingMonitor';
-import { levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
+import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
+import { barScale, levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
 export { LEVEL_BARS_COUNT, levelBarHeights } from '../bus/monitor';
 
 /** Stopwatch display interval in ms so live clock seconds tick steadily without jitter (P3.md §3.4). */
@@ -216,12 +217,16 @@ export function LiveView({
   const hostLink = host.is === 'Live' && host.outbound ? host.link : null;
 
   const audioOnly = session.status.is === 'AudioOnly';
+  const localOnly = session.status.is === 'AudioOnly' && session.status.why === 'captions.off';
   const paused = session.status.is === 'Paused';
   const audioProblem = recordingProblem(water);
   const input = reading ?? {
     bars: levelBarHeights(level, paused), quiet: !!level.at_ms && level.rms <= QUIET_RMS,
     at: level.at_ms ?? 0, review: false, rms: paused ? 0 : level.rms,
   };
+  const captured = !paused && (input.sampled ?? input.at > 0);
+  const sampled = useFreshLevel(input.at, captured && !audioProblem?.inputStopped);
+  const recording = sampled && !audioProblem;
   const review = session.status.is === 'Recording' && input.review;
   const noteFrame = audioOnly || review ? null : frame;
 
@@ -379,7 +384,8 @@ export function LiveView({
   ];
 
   const liveStageStyle = { '--live-font-px': `${fontPx}px` } as CSSProperties;
-  const showColumns = !audioOnly || (hasAnyCaptions && columns.length > 0);
+  const featureInput = !notesOpen && !hasAnyCaptions;
+  const showColumns = !featureInput && (columns.length > 0 || (!audioOnly && !paused));
 
   return (
     <div className={`main${paused ? ' paused' : ''}`} style={{ flex: 1 }}>
@@ -463,6 +469,9 @@ export function LiveView({
       <div className="split">
         <div className="left live-stage" style={liveStageStyle}>
           <div ref={scrollRef} className="live-scroll" onScroll={handleScroll}>
+            {featureInput && (
+              <VoiceWave className="meter" size="feature" active={sampled} level={barScale(input.rms)} />
+            )}
             <div className="live-scroll-inner">
               {arrange === 'stacked' ? (
                 <>
@@ -654,18 +663,26 @@ export function LiveView({
           <div className="capsule">
             {showAlerts && <CaptionAlerts columns={columns} onReconnect={onReconnect} />}
             <RecordingNotice status={session.status} columns={columns} audioProblem={audioProblem}
-              sampled={!paused && (input.sampled ?? input.at > 0)} review={review}
+              sampled={sampled} review={review}
               signedIn={signedIn} quotaMs={quotaMs} dailyBlocked={dailyBlocked}
               quotaRefreshed={quotaRefreshed} onRefreshQuota={onRefreshQuota}
               onReconnect={onReconnect} onOpenSettings={onOpenSettings} onSignIn={onSignIn} />
             <div className="record-time">
-              <span className={audioProblem ? 'dot' : 'dot live'} />
-              <span className="clock">{clock(elapsedMs)}</span>
-              {!audioOnly && !showAlerts && !audioProblem && !review && <span className="record-sr" role="status">{t(sessionStatusView(session.status).labelKey)}</span>}
+              <span className={recording ? 'dot live' : 'dot'} />
+              <span className="record-readout">
+                {(recording || paused) && (
+                  <span className="record-label" aria-hidden="true">{t(paused ? 'status.Paused' : 'status.Recording')}</span>
+                )}
+                <span className="clock">{clock(elapsedMs)}</span>
+              </span>
+              {(!audioOnly || (localOnly && recording)) && !showAlerts && !audioProblem && !review && (
+                <span className="record-sr" role="status">
+                  {t(localOnly ? 'status.Recording' : sessionStatusView(session.status).labelKey)}
+                </span>
+              )}
             </div>
             <RecordingMonitor status={monitorStatus} input={input} device={device} columns={columns}
-              inputStopped={audioProblem?.inputStopped}
-              system={system} />
+              sampled={sampled} showDevice={featureInput} system={system} />
             <div className="record-actions">
               <Pill className="record-mark" aria-label={t('mark')} title={t('mark')} onClick={handleMark}>
                 <Icon name="flag" size="s" />

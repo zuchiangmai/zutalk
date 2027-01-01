@@ -104,7 +104,7 @@ function noticeFor(props: NoticeProps): Notice | null {
   if (review) return { kind: 'review', message: t('live.review') };
   if (status.is !== 'AudioOnly' || status.why === 'file') return null;
   const why = status.why;
-  if (why === 'captions.off') return { kind: 'off', message: t('meter.off') };
+  if (why === 'captions.off') return null;
   if (why === 'captions.no_key') {
     return { kind: signedIn ? 'settings' : 'signin', message: word('code', why) };
   }

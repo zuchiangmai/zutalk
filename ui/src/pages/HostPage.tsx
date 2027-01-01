@@ -1,3 +1,4 @@
+import { VoiceWave } from '../ds/VoiceWave';
 import { useEffect, useRef, useState } from 'react';
 import type { Calendar } from '$proto/Calendar';
 import type { CityEvent } from '$proto/CityEvent';
@@ -191,7 +192,7 @@ export function HostView({
           disabled={recording || host.is === 'Arming'}
           onClick={onStart}
         >
-          <Icon name="mic" />
+          <VoiceWave size="button" artwork />
         </button>
         <div className="stage-t">{t('host.start')}</div>
 

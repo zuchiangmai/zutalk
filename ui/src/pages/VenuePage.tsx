@@ -236,7 +236,9 @@ export function VenueView({
             {venue.phase === 'Capturing' && (
               <span className="venue-clock num">{clock(liveElapsedMs)}</span>
             )}
-            <VoiceWave className="venue-bars" level={inputLevel} active={sampled} />
+            {cloudEnabled && !isMicOff && (
+              <VoiceWave className="venue-bars" level={inputLevel} active={sampled} />
+            )}
           </div>
 
           <span className="spacer" />
@@ -291,7 +293,7 @@ export function VenueView({
                 </p>
               )}
               <Button onClick={onResume}>
-                <Icon name="mic" size="s" />
+                <Icon name="play" size="s" />
                 <span>{t('resume')}</span>
               </Button>
             </div>
@@ -317,7 +319,7 @@ export function VenueView({
             </div>
           ) : (
             <div className="venue-waveform-card" role="status">
-              <VoiceWave className="venue-wave-bars" level={inputLevel} active={sampled} />
+              <VoiceWave className="venue-wave-bars" size="feature" level={inputLevel} active={sampled} />
               <h2 className="venue-state-title">{activeSpaceName}</h2>
               <p className="k">{t(`venue.phase.${venue.phase}`)}</p>
               <p className="k">{t('privacy.soniox')}</p>
@@ -340,7 +342,7 @@ export function VenueView({
             <span className="spacer" />
             {venue.phase === 'Paused' ? (
               <Pill onClick={onResume}>
-                <Icon name="mic" size="s" />
+                <Icon name="play" size="s" />
                 <span>{t('resume')}</span>
               </Pill>
             ) : (
@@ -364,7 +366,7 @@ export function VenueView({
           <footer className="venue-controls">
             {venue.phase === 'Paused' ? (
               <Button onClick={onResume}>
-                <Icon name="mic" size="s" />
+                <Icon name="play" size="s" />
                 <span>{t('resume')}</span>
               </Button>
             ) : (

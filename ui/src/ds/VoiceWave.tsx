@@ -1,30 +1,46 @@
 import { useEffect, useRef, useState } from 'react';
+import { useSource } from '../bus/source';
+import { resolvedThemeSource } from '../bus/channel';
 import { barScale } from '../bus/monitor';
 
 const rest = barScale(0);
-const columns = 43;
-const rows = 9;
-const center = (columns - 1) / 2;
-const mid = (rows - 1) / 2;
+const grids = {
+  compact: { columns: 43, rows: 13 },
+  feature: { columns: 61, rows: 27 },
+  button: { columns: 27, rows: 15 },
+};
+type WaveSize = keyof typeof grids;
 const frameMs = 1000 / 30;
 
 export function voiceAmplitude(level: number) {
   if (!Number.isFinite(level) || level <= rest) return 0;
-  return Math.min(1, Math.pow((level - rest) / (1 - rest), 0.7));
+  const normalized = (level - rest) / (1 - rest);
+  return Math.min(1, Math.max(0, (normalized - 0.1) * 1.4));
 }
 
 /** Each sample travels from the middle to the two ends. Only the last 200 ms of display levels are kept. */
 export class VoiceScope {
   private history = new Float32Array(7);
-  private light = new Float32Array(columns * rows);
+  private light: Float32Array;
+  readonly columns: number;
+  readonly rows: number;
   private phase = 0;
   private tail = 0;
+
+  constructor(size: WaveSize = 'compact') {
+    this.columns = grids[size].columns;
+    this.rows = grids[size].rows;
+    this.light = new Float32Array(this.columns * this.rows);
+  }
 
   get settled() {
     return this.tail === 0;
   }
 
   step(volume: number, immediate = false) {
+    const { columns, rows } = this;
+    const center = (columns - 1) / 2;
+    const mid = (rows - 1) / 2;
     if (immediate) {
       this.history.fill(volume);
       this.light.fill(0);
@@ -32,8 +48,8 @@ export class VoiceScope {
     } else {
       this.history.copyWithin(1, 0, 6);
       const previous = this.history[0];
-      this.history[0] += (volume - previous) * (volume > previous ? 0.64 : 0.32);
-      this.phase = (this.phase + 0.09 + this.history[0] * 0.24) % (Math.PI * 20);
+      this.history[0] += (volume - previous) * (volume > previous ? 0.8 : 0.39);
+      this.phase = (this.phase + 0.075 + this.history[0] * 0.29) % (Math.PI * 20);
     }
     this.tail = volume > 0 ? 23 : immediate ? 0 : Math.max(0, this.tail - 1);
     if (this.settled && volume === 0) {
@@ -47,30 +63,32 @@ export class VoiceScope {
       const a = this.history[index] + (this.history[index + 1] - this.history[index]) * (delay - index);
       const taper = (1 - u * u) ** 2;
       const spread = mid * taper * a;
-      const carrier = Math.cos(6 * u - this.phase);
-      const first = spread * (0.72 * carrier + 0.28 * Math.sin(13 * u + 1.4 * this.phase));
-      const second = spread * (-0.78 * carrier + 0.22 * Math.cos(10 * u - 1.7 * this.phase));
-      const brightness = (0.35 + 0.6 * a) * (0.3 + 0.7 * taper);
+      const carrier = Math.cos(6.2 * u - this.phase);
+      const first = spread * (0.78 * carrier + 0.22 * Math.sin(13 * u + 1.4 * this.phase));
+      const second = spread * (-0.78 * carrier + 0.22 * Math.sin(10 * u - 1.7 * this.phase));
+      const brightness = (0.5 + 0.66 * a) * (0.14 + 0.86 * Math.sqrt(taper));
       for (let y = 0; y < rows; y++) {
         const dy = y - mid;
         const distance = Math.min(Math.abs(dy - first), Math.abs(dy - second));
-        const intensity = brightness * Math.exp(-1.45 * distance * distance);
+        const focus = distance * distance;
+        const intensity = brightness * (0.8 * Math.exp(-1.6 * focus) + 0.2 * Math.exp(-0.22 * focus));
         const dot = y * columns + x;
-        this.light[dot] = Math.max(this.light[dot] * 0.72, intensity);
+        this.light[dot] = Math.max(this.light[dot] * 0.69, Math.min(1, intensity));
       }
     }
     return this.light;
   }
 }
 
-function draw(ctx: CanvasRenderingContext2D, light: Float32Array, artwork: boolean) {
+function draw(ctx: CanvasRenderingContext2D, scope: VoiceScope, light: Float32Array) {
+  const { columns, rows } = scope;
   ctx.clearRect(0, 0, columns, rows);
-  ctx.fillStyle = artwork ? '#74dabe' : '#eff6ff';
   for (let i = 0; i < light.length; i++) {
     const glow = light[i];
-    ctx.globalAlpha = Math.min(1, (artwork ? 0.035 : 0.11) + glow);
+    if (glow < 0.015) continue;
+    ctx.globalAlpha = glow;
     ctx.beginPath();
-    ctx.arc(i % columns + 0.5, Math.floor(i / columns) + 0.5, 0.27 + 0.15 * glow, 0, Math.PI * 2);
+    ctx.arc(i % columns + 0.5, Math.floor(i / columns) + 0.5, 0.22 + 0.22 * glow, 0, Math.PI * 2);
     ctx.fill();
   }
 }
@@ -87,13 +105,16 @@ export function useFreshLevel(sample: object | number, active: boolean) {
 }
 
 /** Canvas isolates meter drawing from React renders, the recording clock and the capture thread. */
-export function VoiceWave({ level, active = true, artwork = false, className = '' }: {
-  level: number;
+export function VoiceWave({ level = 0, size = 'compact', active = true, artwork = false, className = '' }: {
+  level?: number;
+  size?: WaveSize;
   active?: boolean;
   artwork?: boolean;
   className?: string;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const theme = useSource(resolvedThemeSource);
+  const { columns, rows } = grids[size];
   const value = active ? voiceAmplitude(level) : 0;
   const target = useRef(value);
   const wake = useRef<() => void>(undefined);
@@ -107,10 +128,16 @@ export function VoiceWave({ level, active = true, artwork = false, className = '
     if (!canvas || typeof CanvasRenderingContext2D === 'undefined') return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const scope = new VoiceScope();
+    const scope = new VoiceScope(size);
+    const style = getComputedStyle(canvas);
+    const gradient = ctx.createLinearGradient(0, 0, columns, 0);
+    gradient.addColorStop(0, style.color);
+    gradient.addColorStop(0.5, style.getPropertyValue('--wave-crest').trim() || style.color);
+    gradient.addColorStop(1, style.color);
+    ctx.fillStyle = gradient;
     ctx.setTransform(canvas.width / columns, 0, 0, canvas.height / rows, 0, 0);
     if (artwork || !active) {
-      draw(ctx, scope.step(target.current, true), artwork);
+      draw(ctx, scope, scope.step(artwork ? 0.93 : 0, true));
       return;
     }
     const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -120,7 +147,7 @@ export function VoiceWave({ level, active = true, artwork = false, className = '
       frame = undefined;
       if (now - last >= frameMs - 1) {
         last = now;
-        draw(ctx, scope.step(target.current), false);
+        draw(ctx, scope, scope.step(target.current));
       }
       if (!scope.settled || target.current > 0) frame = requestAnimationFrame(tick);
     };
@@ -128,12 +155,12 @@ export function VoiceWave({ level, active = true, artwork = false, className = '
       if (frame !== undefined) cancelAnimationFrame(frame);
       frame = undefined;
       if (document.hidden) return;
-      draw(ctx, scope.step(target.current, true), false);
+      draw(ctx, scope, scope.step(target.current, true));
       if (!motion.matches && target.current > 0) frame = requestAnimationFrame(tick);
     };
     wake.current = () => {
       if (document.hidden) return;
-      if (motion.matches) draw(ctx, scope.step(target.current, true), false);
+      if (motion.matches) draw(ctx, scope, scope.step(target.current, true));
       else if (frame === undefined) frame = requestAnimationFrame(tick);
     };
     sync();
@@ -145,11 +172,11 @@ export function VoiceWave({ level, active = true, artwork = false, className = '
       document.removeEventListener('visibilitychange', sync);
       motion.removeEventListener('change', sync);
     };
-  }, [active, artwork]);
+  }, [active, artwork, size, theme, columns, rows]);
 
   return (
-    <span className={'voice-wave ' + className} aria-hidden="true" data-sound={!artwork && value > 0}>
-      <canvas ref={ref} width={columns * 8} height={rows * 8} />
+    <span className={'voice-wave ' + className} aria-hidden="true" data-size={size} data-artwork={artwork} data-sound={!artwork && value > 0}>
+      <canvas ref={ref} width={columns * 12} height={rows * 12} />
     </span>
   );
 }

@@ -4,7 +4,7 @@ import { barScale, QUIET_RMS } from '../bus/monitor';
 import { levelSource } from '../bus/channel';
 import { previewFor, usePreviewClock, revealSample } from './previewSample';
 import { ErrorReporting } from './ErrorReporting';
-import { IconUser, IconCheck, IconMicrophone, IconSubtitles, IconDeviceDesktop } from '@tabler/icons-react';
+import { IconUser, IconCheck, IconWaveSine, IconSubtitles } from '@tabler/icons-react';
 import { useEffect, useRef, useState } from 'react';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
@@ -233,15 +233,11 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                   heard={setHeard}
                   checked={setChecked}
                 />
+              ) : index === 1 ? (
+                <VoiceWave className="guide-wave" size="feature" artwork />
               ) : (
                 <div className="guide-badge" data-done={index === 4}>
-                  {index === 4 ? (
-                    <IconCheck size={42} />
-                  ) : index === 1 ? (
-                    <IconDeviceDesktop size={38} />
-                  ) : (
-                    <IconUser size={38} />
-                  )}
+                  {index === 4 ? <IconCheck size={42} /> : <IconUser size={38} />}
                 </div>
               )}
               {(index !== 1 || draft.sound === 'System') && (
@@ -309,7 +305,7 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                       aria-pressed={!cloud}
                       onClick={() => edit(setCloudCaptions(draft, false))}
                     >
-                      <IconMicrophone size={20} />
+                      <IconWaveSine size={20} />
                       {t('privacy.record_only')}
                     </button>
                     <button
@@ -530,21 +526,7 @@ function MicTest({
   }, [level, running, heard, checked]);
   return (
     <>
-      <div className="guide-microphone" data-live={running} aria-hidden>
-        <span
-          className="guide-ring"
-          style={{
-            transform: 'scale(' + (1 + Math.max(0, (fresh ? strength : 0) - barScale(0)) * 0.28) + ')',
-          }}
-        />
-        <IconMicrophone size={44} stroke={1.7} />
-        {detected && (
-          <span className="guide-heard">
-            <IconCheck size={20} />
-          </span>
-        )}
-      </div>
-      <VoiceWave className="guide-wave" active={fresh} level={strength} />
+      <VoiceWave className="guide-wave" size="feature" artwork={!running} active={fresh} level={strength} />
       <Dialog.Title aria-live="polite">{t(detected ? 'guide.heard' : 'device')}</Dialog.Title>
       <Dialog.Description>{t('guide.test')}</Dialog.Description>
       <Button

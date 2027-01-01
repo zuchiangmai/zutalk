@@ -15,6 +15,7 @@ import { menuPlacement } from '../src/ds/useAnchoredMenu';
 import { UpdateMenu } from '../src/pages/VersionPanel';
 import { HomeView } from '../src/pages/HomePage';
 import { LiveCaptions } from '../src/pages/LiveCaptions';
+import { barScale } from '../src/bus/monitor';
 import { VoiceScope, VoiceWave, voiceAmplitude } from '../src/ds/VoiceWave';
 import { RecordingMonitor } from '../src/pages/RecordingMonitor';
 import {
@@ -410,6 +411,8 @@ describe('HomeView', () => {
 
   it('keeps Import enabled while a live recording session is active', () => {
     const onImport = vi.fn();
+    const onGoLive = vi.fn();
+    const onStart = vi.fn();
     const activeSession: Session = {
       id: 'live-1',
       started: 1_760_000_000_000,
@@ -423,14 +426,19 @@ describe('HomeView', () => {
         state={baseState}
         session={activeSession}
         progress={progress}
-        onStart={vi.fn()}
+        onStart={onStart}
         onSetup={vi.fn()}
         onImport={onImport}
         onHost={vi.fn()}
-        onGoLive={vi.fn()}
+        onGoLive={onGoLive}
         onOpenSettings={vi.fn()}
       />,
     );
+    const back = screen.getByRole('button', { name: 'Back to recording' });
+    expect(back.querySelector('.voice-wave')?.getAttribute('data-artwork')).toBe('false');
+    fireEvent.click(back);
+    expect(onGoLive).toHaveBeenCalledOnce();
+    expect(onStart).not.toHaveBeenCalled();
     const importBtn = screen.getByRole('button', { name: 'Import' }) as HTMLButtonElement;
     const hostBtn = screen.getByRole('button', { name: 'Host a session' }) as HTMLButtonElement;
     expect(importBtn.disabled).toBe(false);
@@ -493,8 +501,8 @@ describe('VoiceWave', () => {
     const scope = new VoiceScope();
     const idle = scope.step(0, true).slice();
     const pulse = scope.step(1).slice();
-    const center = 2 * 43 + 21;
-    const side = 3 * 43 + 31;
+    const center = 2 * scope.columns + 21;
+    const side = 5 * scope.columns + 31;
     expect(pulse[center]).toBeGreaterThan(idle[center] + 0.25);
     expect(pulse[side]).toBe(idle[side]);
     const fade = scope.step(0).slice();
@@ -505,6 +513,22 @@ describe('VoiceWave', () => {
     for (let i = 0; i < 24; i++) scope.step(0);
     expect(scope.settled).toBe(true);
     expect(scope.step(0)).toEqual(idle);
+  });
+
+  it.each(['feature', 'compact', 'button'] as const)('distinguishes soft speech, normal voice and accents at %s size', size => {
+    const scope = new VoiceScope(size);
+    const height = (rms: number) => {
+      const dots = scope.step(voiceAmplitude(barScale(rms)), true);
+      let extent = 0;
+      dots.forEach((intensity, i) => {
+        if (intensity > 0.35) extent = Math.max(extent, Math.abs(Math.floor(i / scope.columns) - (scope.rows - 1) / 2));
+      });
+      return extent;
+    };
+    expect(height(80)).toBe(0);
+    expect(height(200)).toBeLessThan(height(1100));
+    expect(height(1100)).toBeLessThan(height(6400));
+    expect(height(6400)).toBeGreaterThanOrEqual(Math.floor(scope.rows * 0.33));
   });
 
   it('keeps moving at sustained volume and can clear immediately on pause', () => {
@@ -551,12 +575,66 @@ describe('levelBarHeights and resolveLiveAnchor', () => {
 });
 
 describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () => {
+  it('shows recording even in silence, and clears the only waveform and live dot on pause', () => {
+    const props = liveProps();
+    const view = (paused: boolean, rms: number) => <LiveView {...props} frame={null}
+      level={{ at_ms: 1200, rms, peak: rms }} session={makeSession({ is: paused ? 'Paused' : 'Recording' })} />;
+    const { container, rerender } = render(view(false, 0));
+    const label = () => container.querySelector('.record-label')?.textContent;
+    const wave = container.querySelector('.live-scroll .voice-wave')!;
+    expect(container.querySelectorAll('.voice-wave')).toHaveLength(1);
+    expect(container.querySelector('.monitor-input .tabler-icon-microphone')).toBeNull();
+    expect(label()).toBe('Recording');
+    expect(container.querySelector('.record-time .live')).toBeTruthy();
+    expect(wave.getAttribute('data-sound')).toBe('false');
+    rerender(view(false, 2400));
+    expect(wave.getAttribute('data-sound')).toBe('true');
+    rerender(view(true, 2400));
+    expect(label()).toBe('Paused');
+    expect(container.querySelector('.record-time .live')).toBeNull();
+    expect(wave.getAttribute('data-sound')).toBe('false');
+  });
+
+  it('keeps intentionally disabled captions compact without hiding a real audio interruption', () => {
+    const props = liveProps();
+    const session = makeSession({ is: 'AudioOnly', why: 'captions.off' });
+    const { container, rerender } = render(<LiveView {...props} session={session} frame={null} />);
+    expect(container.querySelector('.record-notice')).toBeNull();
+    expect(screen.getByRole('img', { name: 'Live captions are off.' })).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('Recording');
+    expect(container.querySelector('.live-scroll .voice-wave')?.getAttribute('data-sound')).toBe('true');
+    rerender(<LiveView {...props} session={session} frame={null} water={{
+      now_ms: 5000, clock_ms: 4900, marks: [], paused: false, health: [['Capture', { is: 'Stalled', why: 'error' }]],
+    }} />);
+    expect(screen.getByRole('alert').textContent).toBe('Sound stopped arriving');
+    expect(container.querySelector('.record-label')).toBeNull();
+    expect(container.querySelector('.voice-wave')?.getAttribute('data-sound')).toBe('false');
+  });
+
+  it('moves the same signal into the controls when captions or notes need the stage', () => {
+    const props = liveProps();
+    const view = (frame: Frame | null) => <LiveView {...props} frame={frame}
+      session={makeSession({ is: 'Recording' })} />;
+    const { container, rerender } = render(view(null));
+    const check = (parent: string) => {
+      expect(container.querySelectorAll('.voice-wave')).toHaveLength(1);
+      expect(container.querySelector(parent + ' .voice-wave')?.getAttribute('data-sound')).toBe('true');
+    };
+    check('.live-scroll');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    check('.monitor-input');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    check('.live-scroll');
+    rerender(view(makeFrame(500, 'Hello')));
+    check('.monitor-input');
+  });
+
   it('stops showing input after missed samples and resumes on a fresh capture timestamp', () => {
     vi.useFakeTimers();
     try {
       const input = { quiet: false, at: 1200, review: false, rms: 9200, bars: [0.85] };
-      const meter = (at: number) => <RecordingMonitor input={{ ...input, at }}
-        device="USB" system={false} status={{ is: 'Recording' }} />;
+      const meter = (at: number) => <LiveView {...liveProps()} frame={makeFrame(1200, 'Test')}
+        reading={{ ...input, at }} device="USB" system={false} session={makeSession({ is: 'Recording' })} />;
       const { container, rerender } = render(meter(1200));
       const wave = container.querySelector('.voice-wave')!;
       expect(wave.getAttribute('data-sound')).toBe('true');
@@ -573,7 +651,7 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
 
   it('leaves healthy input quiet and keeps the retry action outside the meter', () => {
     const input = { quiet: false, at: 25000, review: false, rms: 1000, bars: [0.55] };
-    const props = { input, device: 'Microphone', system: false };
+    const props = { input, sampled: true, device: 'Microphone', system: false };
     const { container, rerender } = render(<RecordingMonitor {...props} status={{ is: 'Recording' }} />);
     expect(container.querySelector('[role=tooltip]')).toBeNull();
     expect(container.querySelector('button.monitor-captions')).toBeNull();
@@ -588,7 +666,7 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
 
   it('reserves the meter for captured input and gives one explanation per warning', () => {
     const input = { quiet: true, at: 0, review: false, rms: 0, bars: [0.2] };
-    const props = { input, onReconnect: vi.fn(), device: 'Microphone', system: false };
+    const props = { input, sampled: false, onReconnect: vi.fn(), device: 'Microphone', system: false };
     const { container, rerender } = render(<RecordingMonitor {...props} status={{ is: 'Recording' }} />);
     expect(container.querySelector('[role=tooltip]')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Microphone' }));
@@ -596,7 +674,7 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     rerender(<RecordingMonitor {...props} input={{...input, at: 9000}} status={{ is: 'Paused' }} />);
     expect(screen.queryByText(/dBFS/)).toBeNull();
     fireEvent.keyDown(document, {key: 'Escape'});
-    rerender(<RecordingMonitor {...props} input={{...input, at: 22000, rms: 500, quiet: false, review: true}} status={{ is: 'Recording' }} />);
+    rerender(<RecordingMonitor {...props} sampled input={{...input, at: 22000, rms: 500, quiet: false, review: true}} status={{ is: 'Recording' }} />);
     expect(container.querySelectorAll('[role=tooltip]')).toHaveLength(1);
   });
 
@@ -865,6 +943,7 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     expect(screen.getByRole('status').textContent).toBe(message);
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText('Recording continues.')).toBeNull();
+    expect(container.querySelector('.record-label')).toBeNull();
     expect(!!container.querySelector('.record-time .dot.live')).toBe(false);
     const sound = () => container.querySelector('.voice-wave.meter')!.getAttribute('data-sound');
     expect(sound() === 'false').toBe(stage === 'Capture');

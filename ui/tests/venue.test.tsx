@@ -374,6 +374,8 @@ describe('Venue Mode opt-in and adaptive Console / Stage UI', () => {
       space_name: 'Workshop B',
     });
 
+    expect(document.querySelectorAll('.voice-wave')).toHaveLength(1);
+    expect(document.querySelector('.venue-waveform-card .voice-wave')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Seal segment' }));
     expect(sent).toContainEqual({ do: 'VenueSeal' });
 

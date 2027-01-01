@@ -185,7 +185,7 @@ export function Sidebar({
               className={`row${route.page === 'live' ? ' on' : ''}`}
               onClick={() => goAndCloseDrawer({ page: 'live' })}
             >
-              <span className="row-t">{session.event_title || t('nav.live')}</span>
+              <span className="row-t">{session.event_title || t(session.status.is === 'Paused' ? 'status.Paused' : 'nav.live')}</span>
               <span className="row-m">
                 <span className={`dot${session.status.is === 'Paused' ? '' : ' live'}`} />
                 <span className="num">{clock(liveElapsedMs)}</span>

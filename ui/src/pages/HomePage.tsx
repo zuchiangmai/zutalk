@@ -1,4 +1,6 @@
-import { VoiceWave } from '../ds/VoiceWave';
+import { barScale } from '../bus/monitor';
+import { recordingProblem } from './LiveControls';
+import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
 import { useId, useState, type ReactNode } from 'react';
 import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
@@ -10,6 +12,8 @@ import {
   go,
   importFiles,
   langName,
+  levelSource,
+  meterSource,
   openIdentitySheet,
   progressSource,
   send,
@@ -20,6 +24,7 @@ import {
   useQuery,
   useSource,
   venueSelectedSource,
+  waterSource,
   word,
 } from '../bus';
 import { moveMenuFocus, useAnchoredMenu } from '../ds/useAnchoredMenu';
@@ -103,6 +108,17 @@ export type HomeViewProps = {
   onRefreshDevices?: () => void;
 };
 
+function HomeInput({ session, phase }: { session: Session | null; phase: State['venue']['phase'] }) {
+  const input = useSource(meterSource);
+  const venueLevel = useSource(levelSource);
+  const water = useSource(waterSource);
+  const enabled = session
+    ? session.status.is !== 'Paused' && !!input?.sampled && !recordingProblem(water)?.inputStopped
+    : phase === 'Capturing' || phase === 'Armed';
+  const fresh = useFreshLevel(session ? (input?.at ?? 0) : venueLevel, enabled);
+  return <VoiceWave size="button" active={fresh} level={barScale(session ? (input?.rms ?? 0) : venueLevel.rms)} />;
+}
+
 /** Pure props Home screen (Main.dc.html): single primary Start button, next-recording setup, topics, import, 0.8 migration. */
 export function HomeView({
   state,
@@ -135,7 +151,8 @@ export function HomeView({
   const isVenueMode = venueEnabled && venueSelected;
   const micBusy = recording || venueRunning;
   const activeSpacePath = state.venue.space || setup.venue.space;
-  const primaryLabel = isVenueMode ? t('venue.start') : t('start');
+  const primaryLabel = recording ? t('home.back_to_live') : venueRunning ? t('venue.back')
+    : isVenueMode ? t('venue.start') : t('start');
   const key = state.keys.find(([service]) => service === 'soniox')?.[1] ?? 'Nowhere';
   const limit = captionLimit(state, nowMs);
 
@@ -209,27 +226,17 @@ export function HomeView({
   return (
     <section className="stage home-stage">
       <div className="home-record">
-        <VoiceWave artwork className="home-wave" level={0.86} />
         <button
           type="button"
           className="rec"
           aria-label={primaryLabel}
-          disabled={micBusy}
-          onClick={() => {
-            if (isVenueMode && onStartVenue) {
-              onStartVenue();
-            } else {
-              onStart();
-            }
-          }}
+          disabled={!recording && venueRunning && !onToggleVenue}
+          onClick={recording ? onGoLive : venueRunning ? onToggleVenue
+            : isVenueMode && onStartVenue ? onStartVenue : onStart}
         >
-          <svg className="home-ring" viewBox="0 0 116 116" aria-hidden="true">
-            <path opacity=".64" d="M76 7C47-3 12 13 5 46C-2 79 21 111 57 112C90 113 113 87 112 54C112 34 98 16 81 10C101 20 110 38 109 58C109 88 84 109 56 108C25 107 3 80 9 48C14 20 43-1 76 7Z" />
-            <path opacity=".42" d="M6 42C14 12 43-2 70 4C51 0 19 9 6 42ZM13 87C35 126 98 123 112 74C96 120 37 123 13 87ZM102 32C94 17 74 7 62 8C78 10 92 17 102 32Z" />
-          </svg>
-          <Icon name={!isVenueMode && setup.sound === 'System' ? 'monitor' : 'mic'} />
+          {micBusy ? <HomeInput session={session} phase={state.venue.phase} />
+            : <VoiceWave size="button" artwork />}
         </button>
-        <VoiceWave artwork className="home-wave" level={0.86} />
       </div>
       <div className="stage-t">{primaryLabel}</div>
       {!micBusy && (!captionsBlocked || isVenueMode) && (
@@ -263,20 +270,6 @@ export function HomeView({
             {limit ? t('quota.check') : state.me ? t('nav.settings') : t('signin')}
           </Button>
         </div>
-      )}
-
-      {recording && (
-        <Pill quiet onClick={onGoLive}>
-          <span className="dot live" />
-          {t('home.back_to_live')}
-        </Pill>
-      )}
-
-      {!recording && venueRunning && onToggleVenue && (
-        <Pill quiet onClick={onToggleVenue}>
-          <span className={`dot${state.venue.phase === 'Capturing' ? ' live' : ''}`} />
-          {t('venue.back')}
-        </Pill>
       )}
 
       <div className="home-choices">

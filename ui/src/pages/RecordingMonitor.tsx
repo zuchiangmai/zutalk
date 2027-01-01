@@ -1,4 +1,4 @@
-import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
+import { VoiceWave } from '../ds/VoiceWave';
 import { useEffect, useRef, useState } from 'react';
 import type { Column } from '$proto/Column';
 import type { Status } from '$proto/Status';
@@ -16,24 +16,26 @@ type Props = {
   status: Status;
   columns?: readonly Column[];
   input: MeterReading;
-  inputStopped?: boolean;
+  sampled: boolean;
+  showDevice?: boolean;
   device: string;
   system: boolean;
 };
 
 /** The waveform always reflects the captured input, independent of caption availability. */
-export function RecordingMonitor({ status, input, inputStopped, device, system, columns = [] }: Props) {
+export function RecordingMonitor({ status, input, sampled, showDevice, device, system, columns = [] }: Props) {
   const [detail, setDetail] = useState<'input' | 'caption' | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const state = captionState(status, input);
-  const sampled = useFreshLevel(input.at, !inputStopped && state !== 'paused' && (input.sampled ?? input.at > 0));
   const level = sampled ? Math.round(dbfs(input.rms)) : null;
   const problems = state === 'lost' || state === 'behind'
     ? columns.filter(c => c.health.is !== 'Live') : [];
   const captionTip = problems.length ? t('live.details')
     : state === 'review' ? t(system ? 'meter.system' : 'meter.review')
     : state === 'connecting' || state === 'behind' ? t(`meter.${state}`) : null;
-  const captionLabel = state === 'paused' ? t('meter.paused') : state === 'quiet' ? t('meter.quiet') : t('viewer.live');
+  const intentionallyOff = status.is === 'AudioOnly' && status.why === 'captions.off';
+  const captionLabel = intentionallyOff ? t('meter.off') : state === 'paused' ? t('meter.paused')
+    : state === 'quiet' ? t('meter.quiet') : t('viewer.live');
   const soundTip = sampled && input.quiet ? (system ? t('overview.quiet') : t('meter.low')) : null;
   const open = detail === 'caption' && !captionTip ? null : detail;
 
@@ -62,13 +64,14 @@ export function RecordingMonitor({ status, input, inputStopped, device, system, 
       onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setDetail(null); }}>
       <button type="button" className="monitor-input" aria-label={soundTip ? device + ' · ' + soundTip : device}
         aria-expanded={detail === 'input'} onClick={() => setDetail(detail === 'input' ? null : 'input')}>
-        <Icon name={system ? 'waveform' : 'mic'} />
-        <VoiceWave className="meter" active={sampled} level={barScale(input.rms)} />
+        {showDevice ? <span className="monitor-device">{device}</span>
+          : <VoiceWave className="meter" active={sampled} level={barScale(input.rms)} />}
         <Icon name="chevron-down" size="s" />
       </button>
       {soundTip && <span className="monitor-tip input-tip" role="tooltip">{soundTip}</span>}
       {!captionTip ? (
-        <span className="monitor-captions" role="img" aria-label={captionLabel} aria-hidden={status.is === 'AudioOnly'}>
+        <span className="monitor-captions" role="img" aria-label={captionLabel}
+          title={intentionallyOff ? captionLabel : undefined} aria-hidden={status.is === 'AudioOnly' && !intentionallyOff}>
           <Icon name={icons[state]} />
         </span>
       ) : (<>
