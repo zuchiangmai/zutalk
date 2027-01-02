@@ -155,6 +155,7 @@ describe('Home updates', () => {
       expect(screen.queryByRole('button', { name: /Restart to update/ })).toBeNull();
     } finally {
       await act(async () => configureUpdate({ beta: false }));
+      await act(async () => emit('update-progress', [0, null]));
       disconnect();
       await Promise.resolve();
       vi.unstubAllGlobals();
