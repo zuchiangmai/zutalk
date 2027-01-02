@@ -4,7 +4,17 @@ use crate::common::{self, AT, cid, header, map, record, seal, secret, text};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::{RwLock, RwLockReadGuard};
 use zu::{Error, Pack, PublicKey, Record, Value};
+
+/// Prevents `a_failed_write_stops_the_pack`'s `fork`/`exec` child from inheriting an open
+/// `flock` descriptor from sibling tests and triggering transient `WouldBlock` on macOS.
+static PACK_FORK: RwLock<()> = RwLock::new(());
+
+struct PackDir {
+    _dir: tempfile::TempDir,
+    _guard: RwLockReadGuard<'static, ()>,
+}
 
 /// The records of a pack; what else it holds has tests of its own below.
 fn read(path: impl AsRef<std::path::Path>) -> Result<Vec<Record>, Error> {
@@ -15,10 +25,11 @@ fn open(path: impl AsRef<std::path::Path>) -> Result<(Pack, Vec<Record>), Error>
     Pack::open(path).map(|(pack, held)| (pack, held.records))
 }
 
-fn fresh() -> (tempfile::TempDir, PathBuf) {
+fn fresh() -> (PackDir, PathBuf) {
+    let guard = PACK_FORK.read().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.jsonl");
-    (dir, path)
+    (PackDir { _dir: dir, _guard: guard }, path)
 }
 
 fn chain(len: usize) -> Vec<Record> {
@@ -31,7 +42,7 @@ fn chain(len: usize) -> Vec<Record> {
 }
 
 /// A pack with `records` in it, closed.
-fn written(records: &[Record]) -> (tempfile::TempDir, PathBuf) {
+fn written(records: &[Record]) -> (PackDir, PathBuf) {
     let (dir, path) = fresh();
     let (mut pack, held) = open(&path).unwrap();
     assert!(held.is_empty());
@@ -231,16 +242,21 @@ fn a_record_that_would_not_read_back_is_not_written() {
 fn a_failed_write_stops_the_pack() {
     const INNER: &str = "ZU_TEST_UNDER_FILE_LIMIT";
     let Some(path) = std::env::var_os(INNER) else {
-        let (_dir, path) = fresh();
+        let _dir = tempfile::tempdir().unwrap();
+        let path = _dir.path().join("records.jsonl");
         let limited = "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\"";
         // Its output goes to a pipe: the limit would strike a log file this run writes to.
-        let run = std::process::Command::new("sh")
-            .args(["-c", limited])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "pack::a_failed_write_stops_the_pack", "--nocapture"])
-            .env(INNER, &path)
-            .output()
-            .unwrap();
+        let run = {
+            let _exclusive = PACK_FORK.write().unwrap_or_else(|e| e.into_inner());
+            std::process::Command::new("sh")
+                .args(["-c", limited])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "pack::a_failed_write_stops_the_pack", "--nocapture"])
+                .env(INNER, &path)
+                .output()
+                .unwrap()
+        };
+        let _guard = PACK_FORK.read().unwrap_or_else(|e| e.into_inner());
         let said = String::from_utf8_lossy(&run.stdout) + String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "the run under the file size limit failed: {said}");
         // Out of the limit again: the pack holds what was appended before the failure.
