@@ -526,6 +526,8 @@ describe('VoiceWave', () => {
       return extent;
     };
     expect(height(80)).toBe(0);
+    expect(height(85)).toBeGreaterThanOrEqual(2);
+    expect(height(85)).toBeLessThan(height(1100));
     expect(height(200)).toBeLessThan(height(1100));
     expect(height(1100)).toBeLessThan(height(6400));
     expect(height(6400)).toBeGreaterThanOrEqual(Math.floor(scope.rows * 0.33));

@@ -487,6 +487,9 @@ function Scene({
   );
 }
 
+const micWindowSamples = 10;
+const micAudibleSamples = 6;
+
 function MicTest({
   device,
   status,
@@ -503,7 +506,7 @@ function MicTest({
   checked: (v: boolean) => void;
 }) {
   const active = useRef(false);
-  const samples = useRef(0);
+  const samples = useRef<boolean[]>([]);
   const level = useSource(levelSource);
   const prior = useRef(level);
   const [showLink, setShowLink] = useState(true);
@@ -517,13 +520,19 @@ function MicTest({
     [],
   );
   useEffect(() => {
-    if (!running || !active.current || prior.current === level) return;
+    if (!fresh) {
+      samples.current = [];
+      return;
+    }
+    if (!active.current || prior.current === level) return;
     prior.current = level;
     checked(true);
-    samples.current = level.rms > QUIET_RMS ? samples.current + 1 : 0;
-    if (samples.current >= 6) heard(true);
+    const recent = samples.current;
+    if (recent.length === micWindowSamples) recent.shift();
+    recent.push(level.rms > QUIET_RMS);
+    if (recent.filter(Boolean).length >= micAudibleSamples) heard(true);
     setStrength(barScale(level.rms));
-  }, [level, running, heard, checked]);
+  }, [level, fresh, heard, checked]);
   return (
     <>
       <VoiceWave className="guide-wave" size="feature" artwork={!running} active={fresh} level={strength} />
@@ -533,7 +542,7 @@ function MicTest({
         variant="ghost"
         onClick={() => {
           active.current = !running;
-          samples.current = 0;
+          samples.current = [];
           prior.current = level;
           if (!running) {
             checked(false);

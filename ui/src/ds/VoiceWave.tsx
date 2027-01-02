@@ -15,7 +15,7 @@ const frameMs = 1000 / 30;
 export function voiceAmplitude(level: number) {
   if (!Number.isFinite(level) || level <= rest) return 0;
   const normalized = (level - rest) / (1 - rest);
-  return Math.min(1, Math.max(0, (normalized - 0.1) * 1.4));
+  return Math.min(1, Math.sqrt(normalized));
 }
 
 /** Each sample travels from the middle to the two ends. Only the last 200 ms of display levels are kept. */

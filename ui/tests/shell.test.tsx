@@ -473,7 +473,10 @@ describe('Guided setup', () => {
     } finally { cleanup(); stop(); }
   });
 
-  it('uses one waveform and confirms sound only after live input arrives', () => {
+  it.each([
+    [Array(6).fill(9000)],
+    [[100, 100, ...Array(10).fill(25), 110, 120, 35, 85, 90, 110, 130]],
+  ])('uses one waveform and confirms six audible blocks in the last ten (%#)', (levels: number[]) => {
     const stop = startBus({ async send() {}, listen() { return () => {}; } });
     try {
       const props = { fresh: true, dismiss: vi.fn(), save: vi.fn() };
@@ -487,12 +490,13 @@ describe('Guided setup', () => {
       expect(dots.getAttribute('data-size')).toBe('feature');
       expect(dots.getAttribute('data-artwork')).toBe('false');
       expect(dots.getAttribute('data-sound')).toBe('false');
-      for (let seq = 1; seq <= 6; seq++) {
+      levels.forEach((rms, i) => {
+        expect(screen.queryByRole('heading', { name: 'Sound detected' })).toBeNull();
         act(() => {
-          take({ kind: 'Signal', is: { seq, signal: { of: 'Level', is: { rms: 9000, peak: 14000 } } } });
+          take({ kind: 'Signal', is: { seq: i + 1, signal: { of: 'Level', is: { rms, peak: rms * 2 } } } });
           flushPendingSignals();
         });
-      }
+      });
       expect(dots.getAttribute('data-sound')).toBe('true');
       expect(screen.getByRole('heading', { name: 'Sound detected' })).toBeTruthy();
       view.rerender(<GettingStarted {...props} state={state} />);
