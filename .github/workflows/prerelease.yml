@@ -39,7 +39,7 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       short_sha: ${{ steps.plan.outputs.short_sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba283f02640839db79b9ad29c4740201527659e873129d9e1991 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -156,7 +156,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba283f02640839db79b9ad29c4740201527659e873129d9e1991 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
@@ -226,7 +226,7 @@ jobs:
       SHORT_SHA: ${{ needs.preflight.outputs.short_sha }}
       REF_NAME: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba283f02640839db79b9ad29c4740201527659e873129d9e1991 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
