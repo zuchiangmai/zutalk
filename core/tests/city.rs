@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
 use zu::{Blob, Cid, Codec, Held, PublicKey, Query, Record, SecretKey, Value};
-use zutalk_core::app::proto::{Command, RecordingView};
-use zutalk_core::capture::clock::{Block, Wide};
+use zutalk_core::app::proto::{Command, Progress, RecordingView};
+use zutalk_core::capture::clock::{Block, Wide, wall_ms};
 use zutalk_core::capture::codec::{Format, named};
 use zutalk_core::capture::tape;
 use zutalk_core::id::keys::{self, Me};
@@ -19,7 +19,7 @@ use zutalk_core::record::shelf::{
     About, FILING, LINE, NOTE, RECORDING, Recording, SPEAKER, Said, Words,
 };
 use zutalk_core::rt::stats::Stats;
-use zutalk_core::rt::supervise::Tree;
+use zutalk_core::rt::supervise::{AGAIN_MS, Tree};
 
 const CITY: &str = "did:zu:citycitycitycitycitycity";
 const ORGANIZER: &str = "did:zu:hosthosthosthosthosthost";
@@ -113,7 +113,7 @@ fn records(data: &Path, ms: u32) -> String {
 /// A city: a Zu host on a port of this machine. It confirms its DID, answers queries, takes
 /// records signed by whom they say and meant for it, and the files its current records name.
 /// What `refuse` names gets that answer instead: a type a word, or `audio` or `text` (the files
-/// of that kind) a status.
+/// of that kind) or `query` (every reading of its records) a status.
 #[derive(Clone, Default)]
 struct City(Arc<Mutex<Hold>>);
 
@@ -167,6 +167,10 @@ impl Respond for City {
         };
         match (method, path) {
             ("GET", "/.well-known/zu-did") => ResponseTemplate::new(200).set_body_string(CITY),
+            ("GET", "/.well-known/zu-recs") if matches!(hold.refuse, Some(("query", _))) => {
+                let status = hold.refuse.map_or("503", |(_, status)| status);
+                ResponseTemplate::new(status.parse::<u16>().unwrap())
+            }
             ("GET", "/.well-known/zu-recs") => {
                 let (by, to, ty, key) = (param("by"), param("to"), param("type"), param("key"));
                 let mut held = hold.current(&Query { by, to, ty, key, ..Query::default() });
@@ -777,6 +781,177 @@ async fn interrupted_filing_requires_review_and_a_new_explicit_audio_choice() {
     assert_eq!(city.0.lock().unwrap().files.len(), 3);
     let rec = app.wait_recording(&id, |r| filed(r).is_some()).await;
     assert_eq!(filed(rec.as_ref()).unwrap().state, "city.filed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_city_that_does_not_answer_is_said_and_a_busy_one_is_waited_for_in_the_open() {
+    let _store = STORE.lock().await;
+    signed_in();
+    let (city, server) = City::open().await;
+    let event = city.event("e1", json!({ "title": "Open mic" }));
+    let data = tempfile::tempdir().unwrap();
+    let id = recording(data.path(), 2_000);
+    let mut app = App::with(config(data.path()));
+    app.wait_library(|rows| rows.len() == 1).await;
+    let nobody_listens = {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", taken.local_addr().unwrap().port())
+    };
+    app.send(Command::City { address: nobody_listens });
+    app.notice("city.unreachable").await;
+    assert!(app.calendar().await.is_none());
+    app.send(Command::File { id: id.clone(), event: event.clone(), audio: false });
+    app.notice("city.none").await;
+    assert!(filed(app.recording(&id).await.as_ref()).is_none());
+
+    app.send(Command::City { address: server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+    city.0.lock().unwrap().refuse = Some(("text", "503"));
+    app.send(Command::File { id: id.clone(), event, audio: false });
+    let waiting = |p: &zutalk_core::app::proto::Progress| {
+        p.file.as_ref().is_some_and(|w| w.id == id && w.step == "city.busy")
+    };
+    app.wait_progress(waiting).await;
+    let rec = app.recording(&id).await.unwrap();
+    assert_eq!(rec.filed.as_ref().map(|f| f.state.as_str()), Some(""));
+    assert!(city.0.lock().unwrap().files.is_empty());
+}
+
+/// A filing of `id` waiting to try again because of `why`.
+fn waits_for<'a>(id: &'a str, why: &'a str) -> impl Fn(&Progress) -> bool + 'a {
+    move |p| p.file.as_ref().is_some_and(|w| w.id == id && w.step == why && w.retry_at_ms.is_some())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_filing_says_when_it_tries_again_and_tries_at_once_when_asked() {
+    let _store = STORE.lock().await;
+    signed_in();
+    let (city, server) = City::open().await;
+    let event = city.event("e1", json!({ "title": "Open mic" }));
+    let data = tempfile::tempdir().unwrap();
+    let id = recording(data.path(), 2_000);
+    let mut app = App::with(config(data.path()));
+    app.wait_library(|rows| rows.len() == 1).await;
+    app.send(Command::RetryFile { id: id.clone() });
+    app.notice("city.file.none").await;
+    app.send(Command::CancelFile { id: id.clone() });
+    app.notice("city.file.none").await;
+
+    app.send(Command::City { address: server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+    city.0.lock().unwrap().refuse = Some(("text", "503"));
+    let asked = wall_ms() as i64;
+    app.send(Command::File { id: id.clone(), event, audio: false });
+    let waiting = app.wait_progress(waits_for(&id, "city.busy")).await;
+    let retry_at = waiting.file.unwrap().retry_at_ms.unwrap();
+    let heard = wall_ms() as i64;
+    assert!(retry_at >= asked + AGAIN_MS as i64 && retry_at <= heard + AGAIN_MS as i64);
+    assert!(city.0.lock().unwrap().files.is_empty());
+
+    city.0.lock().unwrap().refuse = None;
+    app.send(Command::RetryFile { id: id.clone() });
+    app.notice_about("city.filed", &id).await;
+    assert!((wall_ms() as i64) < retry_at, "the wait was skipped");
+    app.wait_progress(|p| p.file.is_none()).await;
+    let rec = app.wait_recording(&id, |r| filed(r).is_some()).await;
+    assert_eq!(filed(rec.as_ref()).unwrap().state, "city.filed");
+    assert_eq!(city.0.lock().unwrap().files.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filing_taken_back_before_the_city_took_anything_is_cancelled_and_can_go_again() {
+    let _store = STORE.lock().await;
+    signed_in();
+    let (city, server) = City::open().await;
+    let event = city.event("e1", json!({ "title": "Open mic" }));
+    let data = tempfile::tempdir().unwrap();
+    let id = recording(data.path(), 2_000);
+    let mut app = App::with(config(data.path()));
+    app.wait_library(|rows| rows.len() == 1).await;
+    app.send(Command::City { address: server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+
+    city.0.lock().unwrap().refuse = Some(("query", "503"));
+    app.send(Command::File { id: id.clone(), event: event.clone(), audio: true });
+    app.wait_progress(waits_for(&id, "city.busy")).await;
+    app.send(Command::CancelFile { id: id.clone() });
+    app.notice_about("city.cancelled", &id).await;
+    app.wait_progress(|p| p.file.is_none() && p.queued_files == 0).await;
+    let rec = app.wait_recording(&id, |r| filed(r).is_some()).await;
+    let cancelled = filed(rec.as_ref()).unwrap().clone();
+    assert_eq!((cancelled.state.as_str(), cancelled.audio), ("city.cancelled", false));
+    assert!(city.bodies(&cancelled.key).is_empty(), "the city took no record of it");
+    assert!(city.0.lock().unwrap().files.is_empty());
+    app.send(Command::CancelFile { id: id.clone() });
+    app.notice("city.file.none").await;
+
+    city.0.lock().unwrap().refuse = None;
+    app.send(Command::File { id: id.clone(), event, audio: true });
+    app.notice_about("city.filed", &id).await;
+    let rec = app.wait_recording(&id, |r| filed(r).is_some_and(|f| f.state == "city.filed")).await;
+    let again = filed(rec.as_ref()).unwrap();
+    assert_eq!((again.key.as_str(), again.audio), (cancelled.key.as_str(), true));
+    let take = &city.bodies(&again.key)[&("tape/take".into(), again.key.clone())];
+    assert_eq!(take["parts"].as_array().map(Vec::len), Some(1), "{take}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filing_taken_back_after_the_city_took_only_part_of_its_records_does_not_say_nothing_went()
+ {
+    let _store = STORE.lock().await;
+    signed_in();
+    let (city, server) = City::open().await;
+    let event = city.event("e1", json!({ "title": "Open mic" }));
+    let data = tempfile::tempdir().unwrap();
+    let id = recording(data.path(), 2_000);
+    let mut app = App::with(config(data.path()));
+    app.wait_library(|rows| rows.len() == 1).await;
+    app.send(Command::City { address: server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+
+    city.0.lock().unwrap().refuse = Some(("tape/take", "busy"));
+    app.send(Command::File { id: id.clone(), event, audio: false });
+    app.wait_progress(waits_for(&id, "city.busy")).await;
+    app.send(Command::CancelFile { id: id.clone() });
+    app.notice_about("city.cancelled.sent", &id).await;
+    let rec = app.wait_recording(&id, |r| filed(r).is_some()).await;
+    let cancelled = filed(rec.as_ref()).unwrap();
+    assert_eq!(cancelled.state, "city.cancelled.sent");
+    let held = city.bodies(&cancelled.key);
+    assert_eq!(held.len(), 1, "the city took the note and not the take: {held:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filing_taken_back_while_its_audio_goes_says_the_text_stays_in_the_open() {
+    let _store = STORE.lock().await;
+    signed_in();
+    let (city, server) = City::open().await;
+    let event = city.event("e1", json!({ "title": "Open mic" }));
+    let data = tempfile::tempdir().unwrap();
+    let id = recording(data.path(), 2_000);
+    let mut app = App::with(config(data.path()));
+    app.wait_library(|rows| rows.len() == 1).await;
+    app.send(Command::City { address: server.uri() });
+    app.wait_calendar(|c| c.is_some()).await;
+
+    city.0.lock().unwrap().refuse = Some(("audio", "503"));
+    app.send(Command::File { id: id.clone(), event: event.clone(), audio: true });
+    app.wait_progress(waits_for(&id, "city.busy")).await;
+    app.send(Command::CancelFile { id: id.clone() });
+    app.notice_about("city.cancelled.sent", &id).await;
+    let rec = app.wait_recording(&id, |r| filed(r).is_some()).await;
+    let cancelled = filed(rec.as_ref()).unwrap().clone();
+    assert_eq!((cancelled.state.as_str(), cancelled.audio), ("city.cancelled.sent", false));
+    assert_eq!(city.bodies(&cancelled.key).len(), 2, "the take and its note are at the city");
+    let texts = city.0.lock().unwrap().files.len();
+    assert!(texts >= 1, "the transcript went before the audio");
+
+    city.0.lock().unwrap().refuse = None;
+    app.send(Command::File { id: id.clone(), event, audio: true });
+    app.notice_about("city.filed", &id).await;
+    let rec = app.wait_recording(&id, |r| filed(r).is_some_and(|f| f.state == "city.filed")).await;
+    assert_eq!(filed(rec.as_ref()).unwrap().key, cancelled.key);
+    assert_eq!(city.0.lock().unwrap().files.len(), texts + 1);
 }
 
 #[test]

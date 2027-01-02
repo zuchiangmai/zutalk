@@ -671,8 +671,10 @@ async fn live_recording_three_parallel_imports_and_two_filings_run_concurrently(
         2,
         "both concurrent filings must survive single-writer desk commit: {disk_filings:?}"
     );
-    let reply = app.query(ViewQuery::Outbound).await.expect("outbound query");
+    let reply =
+        app.query(ViewQuery::Outbound { limit: 0, offset: 0 }).await.expect("outbound query");
     let QueryValue::Outbound(outbound) = reply.value else { panic!("expected outbound") };
+    let outbound = outbound.rows;
     assert!(outbound.iter().any(|o| o.id == f_seed_a && o.filing.state == "city.filed"));
     assert!(outbound.iter().any(|o| o.id == f_seed_b && o.filing.state == "city.filed"));
 
@@ -1298,8 +1300,10 @@ async fn podcast_and_master_kept_parts_file_concurrently_through_file_bg_and_des
         .map(|(_, f)| f.clone())
         .expect("master filing persisted on desk");
 
-    let reply = app.query(ViewQuery::Outbound).await.expect("outbound query");
+    let reply =
+        app.query(ViewQuery::Outbound { limit: 0, offset: 0 }).await.expect("outbound query");
     let QueryValue::Outbound(outbound) = reply.value else { panic!("expected outbound") };
+    let outbound = outbound.rows;
     assert!(outbound.iter().any(|o| o.id == podcast_id && o.filing.state == "city.filed"));
     assert!(outbound.iter().any(|o| o.id == master_id && o.filing.state == "city.filed"));
 

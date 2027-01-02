@@ -19,6 +19,7 @@ use zutalk_core::record::shelf::{About, FILING, LINE, RECORDING, Said, Shelf};
 use zutalk_core::record::takes::{RefineFailure, RefineStatus};
 use zutalk_core::rt::stats::Stats;
 use zutalk_core::rt::supervise::Tree;
+use zutalk_core::view::dates::{self, DATE_ASK_MAX_YEARS, DateAsk};
 use zutalk_core::view::index::{
     INDEX_SCHEMA_VERSION, Index, IndexHealth, LibraryFilter, OpenPlan, Reader, SearchHitKind,
     open_plan,
@@ -683,8 +684,10 @@ async fn view_engine_executes_all_queries_and_cancels_superseded_search() {
         .expect("recent");
     assert!(matches!(r.value, QueryValue::LibraryPage(ref p) if p.rows.len() == 1));
 
-    let r =
-        engine.query(Query::Search { query: "budget".into(), limit: 20 }).await.expect("search");
+    let r = engine
+        .query(Query::Search { query: "budget".into(), limit: 20, tz_offset_min: 0 })
+        .await
+        .expect("search");
     assert!(matches!(r.value, QueryValue::Search(ref s) if !s.hits.is_empty()));
 
     let r = engine.query(Query::Recording { id: "rec1".into() }).await.expect("recording");
@@ -712,9 +715,9 @@ async fn view_engine_executes_all_queries_and_cancels_superseded_search() {
     let r = engine.query(Query::Calendar).await.expect("calendar");
     assert!(matches!(r.value, QueryValue::Calendar(Some(ref cal)) if cal.events.len() == 1));
 
-    let r = engine.query(Query::Outbound).await.expect("outbound");
+    let r = engine.query(Query::Outbound { limit: 0, offset: 0 }).await.expect("outbound");
     assert!(
-        matches!(r.value, QueryValue::Outbound(ref rows) if rows.len() == 1 && rows[0].id == "rec1")
+        matches!(r.value, QueryValue::Outbound(ref list) if list.total == 1 && list.rows.len() == 1 && list.rows[0].id == "rec1")
     );
 
     // 4. Deterministic cancellation: block the first Search inside the worker until a second Search
@@ -740,7 +743,7 @@ async fn view_engine_executes_all_queries_and_cancels_superseded_search() {
 
     let eng1 = engine.clone();
     let first = tokio::spawn(zutalk_log::carry(async move {
-        eng1.query(Query::Search { query: "budget".into(), limit: 20 }).await
+        eng1.query(Query::Search { query: "budget".into(), limit: 20, tz_offset_min: 0 }).await
     }));
 
     // Wait until the first Search is inside the blocking worker with its slot active.
@@ -759,7 +762,7 @@ async fn view_engine_executes_all_queries_and_cancels_superseded_search() {
 
     // Second Search on the same slot cancels the first and completes cleanly.
     let second = engine
-        .query(Query::Search { query: "budget".into(), limit: 20 })
+        .query(Query::Search { query: "budget".into(), limit: 20, tz_offset_min: 0 })
         .await
         .expect("second search");
     assert_eq!(second.version, v2);
@@ -907,7 +910,7 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
     ));
     let search_note = app
         .core
-        .query(Query::Search { query: "AlphaNoteToken".into(), limit: 20 })
+        .query(Query::Search { query: "AlphaNoteToken".into(), limit: 20, tz_offset_min: 0 })
         .await
         .expect("search note");
     assert!(matches!(
@@ -935,7 +938,7 @@ async fn core_query_reflects_recording_notes_changes_search_takes_and_invalidate
     }
     let search_title = app
         .core
-        .query(Query::Search { query: "RenamedQueryTitle".into(), limit: 20 })
+        .query(Query::Search { query: "RenamedQueryTitle".into(), limit: 20, tz_offset_min: 0 })
         .await
         .expect("search title");
     assert!(matches!(
@@ -1090,7 +1093,7 @@ async fn view_engine_never_stamps_stale_source_with_newer_version() {
     for i in 0..QUERY_CONCURRENT_MAX_JOBS {
         let eng = engine.clone();
         blockers.push(tokio::spawn(async move {
-            eng.query(Query::Search { query: "hello".into(), limit: 10 }).await
+            eng.query(Query::Search { query: "hello".into(), limit: 10, tz_offset_min: 0 }).await
         }));
         // Wait for blocker `i` to hold its semaphore permit inside the hook before the next
         // Search supersedes its slot, so all 8 permits are deterministically occupied.
@@ -1747,4 +1750,221 @@ async fn overview_flags_sustained_sound_even_when_the_live_draft_is_entirely_emp
     }
     tree.cancel();
     tree.wait().await;
+}
+
+const UTC_2027_01_01_MS: i64 = 1_798_761_600_000;
+const HOUR_MS: i64 = 3_600_000;
+const EAST_8_MIN: i32 = 480;
+
+#[test]
+fn search_dates_parse_the_ways_a_date_is_typed_and_nothing_else() {
+    let table: &[(&str, Option<DateAsk>)] = &[
+        ("2027", Some(DateAsk::Year(2027))),
+        ("2027年", Some(DateAsk::Year(2027))),
+        ("2027-01", Some(DateAsk::Month { year: 2027, month: 1 })),
+        ("2027/1", Some(DateAsk::Month { year: 2027, month: 1 })),
+        ("2027.1", Some(DateAsk::Month { year: 2027, month: 1 })),
+        ("2027年1月", Some(DateAsk::Month { year: 2027, month: 1 })),
+        ("2027년1월", Some(DateAsk::Month { year: 2027, month: 1 })),
+        ("2027-01-02", Some(DateAsk::Day { year: 2027, month: 1, day: 2 })),
+        ("2027/1/2", Some(DateAsk::Day { year: 2027, month: 1, day: 2 })),
+        ("2027年1月2日", Some(DateAsk::Day { year: 2027, month: 1, day: 2 })),
+        ("2027年1月2号", Some(DateAsk::Day { year: 2027, month: 1, day: 2 })),
+        ("1月", Some(DateAsk::MonthOfAnyYear { month: 1 })),
+        ("1月2日", Some(DateAsk::DayOfAnyYear { month: 1, day: 2 })),
+        ("1/2", Some(DateAsk::DayOfAnyYear { month: 1, day: 2 })),
+        ("01-02", Some(DateAsk::DayOfAnyYear { month: 1, day: 2 })),
+        ("2月29日", Some(DateAsk::DayOfAnyYear { month: 2, day: 29 })),
+        ("2028-02-29", Some(DateAsk::Day { year: 2028, month: 2, day: 29 })),
+        ("2027-02-29", None),
+        ("2027-13", None),
+        ("2027-1/2", None),
+        ("1/2/2027", None),
+        ("13月", None),
+        ("2月30日", None),
+        ("1.2", None),
+        ("27", None),
+        ("20270102", None),
+        ("2027-", None),
+        ("0000", None),
+        ("budget", None),
+        ("2027plan", None),
+        ("", None),
+    ];
+    for (typed, want) in table {
+        assert_eq!(dates::parse(typed), *want, "{typed}");
+    }
+}
+
+#[test]
+fn search_dates_span_local_days_months_and_years_in_the_given_zone() {
+    let day = 24 * HOUR_MS;
+    let year = 2027..=2027;
+    assert_eq!(
+        dates::spans(DateAsk::Year(2027), 0, year.clone()),
+        vec![(UTC_2027_01_01_MS, UTC_2027_01_01_MS + 365 * day)]
+    );
+    assert_eq!(
+        dates::spans(DateAsk::Month { year: 2027, month: 1 }, EAST_8_MIN, year.clone()),
+        vec![(UTC_2027_01_01_MS - 8 * HOUR_MS, UTC_2027_01_01_MS + 31 * day - 8 * HOUR_MS)]
+    );
+    assert_eq!(
+        dates::spans(DateAsk::Day { year: 2027, month: 1, day: 2 }, -300, year.clone()),
+        vec![(UTC_2027_01_01_MS + day + 5 * HOUR_MS, UTC_2027_01_01_MS + 2 * day + 5 * HOUR_MS)]
+    );
+    assert_eq!(
+        dates::spans(DateAsk::DayOfAnyYear { month: 1, day: 1 }, 0, 2026..=2027),
+        vec![
+            (UTC_2027_01_01_MS - 365 * day, UTC_2027_01_01_MS - 364 * day),
+            (UTC_2027_01_01_MS, UTC_2027_01_01_MS + day),
+        ]
+    );
+    assert_eq!(dates::spans(DateAsk::MonthOfAnyYear { month: 3 }, 0, 2025..=2027).len(), 3);
+    let leap_days = dates::spans(DateAsk::DayOfAnyYear { month: 2, day: 29 }, 0, 2025..=2028);
+    assert_eq!(leap_days.len(), 1);
+    assert_eq!(dates::local_year(leap_days[0].0, 0), 2028);
+    let capped = dates::spans(DateAsk::MonthOfAnyYear { month: 1 }, 0, 1900..=2027);
+    assert_eq!(capped.len() as i64, DATE_ASK_MAX_YEARS);
+    assert_eq!(dates::local_year(capped[0].0, 0), 2027 - DATE_ASK_MAX_YEARS + 1);
+    #[allow(clippy::reversed_empty_ranges)]
+    let no_recordings = 1..=0;
+    assert!(dates::spans(DateAsk::MonthOfAnyYear { month: 1 }, 0, no_recordings).is_empty());
+    assert_eq!(dates::local_year(UTC_2027_01_01_MS - 1, 0), 2026);
+    assert_eq!(dates::local_year(UTC_2027_01_01_MS - 1, EAST_8_MIN), 2027);
+}
+
+#[test]
+fn index_search_finds_recordings_by_date_and_intersects_space_separated_terms() {
+    let dir = tempfile::tempdir().expect("temp");
+    let shelf = shelf_for(dir.path(), ME, 7);
+    let tapes = dir.path().join("tapes");
+    fs::create_dir_all(&tapes).expect("tapes dir");
+    let db = dir.path().join("index.sqlite");
+    let stats = Arc::new(Stats::new());
+
+    let untitled_at = UTC_2027_01_01_MS + 20 * HOUR_MS;
+    let budget_at = UTC_2027_01_01_MS - HOUR_MS / 2;
+    let ship_at = 1_735_794_000_000;
+    write_recording(&shelf, "untitled", untitled_at, "", &["en"], 1, &[]);
+    write_tape(&tapes, "untitled");
+    write_recording(
+        &shelf,
+        "budget",
+        budget_at,
+        "Budget 2027 plan",
+        &["en", "zh"],
+        1,
+        &[(
+            1,
+            vec![
+                said(0, 2_000, "en", "We discuss the budget today.", &[("zh", "今天讨论预算。")]),
+                said(2_000, 4_000, "en", "Nothing else to add.", &[]),
+            ],
+        )],
+    );
+    write_recording(
+        &shelf,
+        "ship",
+        ship_at,
+        "Ship list",
+        &["en"],
+        1,
+        &[(1, vec![said(0, 2_000, "en", "We ship 2027 units in spring.", &[])])],
+    );
+
+    let idx = Index::open(&db, &shelf, &tapes, &stats).expect("open");
+    let ids = |query: &str, tz: i32| -> Vec<String> {
+        let mut seen = Vec::new();
+        for hit in idx.search_in_zone(query, 50, tz).expect("search").hits {
+            if !seen.contains(&hit.recording_id) {
+                seen.push(hit.recording_id);
+            }
+        }
+        seen
+    };
+
+    let year = idx.search_in_zone("2027", 50, 0).expect("year");
+    assert_eq!(
+        year.hits.iter().map(|h| (h.recording_id.as_str(), h.kind, h.started)).collect::<Vec<_>>(),
+        vec![
+            ("untitled", SearchHitKind::Title, untitled_at),
+            ("budget", SearchHitKind::Title, budget_at),
+            ("ship", SearchHitKind::Line, ship_at),
+        ]
+    );
+    assert_eq!(year.hits[0].snippet, "");
+    assert_eq!(year.hits[0].title, "");
+    assert_eq!(year.hits[0].key, "untitled");
+    assert_eq!(year.hits[1].title, "Budget 2027 plan");
+    assert_eq!(year.hits[2].title, "Ship list");
+    assert!(!year.truncated);
+
+    let year_east = idx.search_in_zone("2027", 50, EAST_8_MIN).expect("year east");
+    assert_eq!(
+        year_east.hits.iter().filter(|h| h.recording_id == "budget").count(),
+        1,
+        "a title matched as text and by date is one hit"
+    );
+
+    for typed in ["2027-01", "2027/1", "2027年1月", "２０２７年１月"] {
+        assert_eq!(ids(typed, 0), ["untitled"], "{typed} in UTC");
+        assert_eq!(ids(typed, EAST_8_MIN), ["untitled", "budget"], "{typed} east");
+    }
+
+    for typed in ["2027-01-02", "2027年1月2日", "2027/1/2"] {
+        assert!(ids(typed, 0).is_empty(), "{typed} in UTC");
+        assert_eq!(ids(typed, EAST_8_MIN), ["untitled"], "{typed} east");
+    }
+    assert_eq!(ids("2027年1月1日", 0), ["untitled"]);
+    assert_eq!(ids("2026-12-31", 0), ["budget"]);
+    assert_eq!(ids("2026-12-31", EAST_8_MIN), [] as [&str; 0]);
+
+    assert_eq!(ids("1月2日", 0), ["ship"]);
+    assert_eq!(ids("1月2日", EAST_8_MIN), ["untitled", "ship"]);
+    assert_eq!(ids("1/2", EAST_8_MIN), ["untitled", "ship"]);
+    assert_eq!(ids("1月", 0), ["untitled", "ship"]);
+    assert_eq!(ids("12月", 0), ["budget"]);
+    assert!(ids("6月", 0).is_empty());
+
+    assert_eq!(ids("ship 2027", 0), ["ship"]);
+    assert_eq!(ids("budget 2027", 0), ["budget"]);
+    assert_eq!(ids("ship 2025", 0), ["ship"]);
+    assert_eq!(ids("discuss budget", 0), ["budget"]);
+    assert_eq!(ids("讨论 预算", 0), ["budget"]);
+    assert_eq!(ids("预算 今天讨论", 0), ["budget"]);
+    assert_eq!(ids("  plan   discuss  ", 0), ["budget"]);
+    assert!(ids("budget ship", 0).is_empty());
+    assert!(ids("budget nowhere", 0).is_empty());
+    assert!(ids("ship 2026", 0).is_empty());
+    assert_eq!(ids("2027年 1月", 0), ["untitled"]);
+
+    let two = idx.search_in_zone("discuss nothing", 50, 0).expect("two terms");
+    assert_eq!(
+        two.hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+        ["budget.1.00000", "budget.1.00001"],
+        "each line that answers a term is a hit once the recording answers them all"
+    );
+
+    let single = idx.search("budget", 50).expect("single");
+    assert_eq!(
+        single.hits.iter().map(|h| (h.kind, h.key.as_str())).collect::<Vec<_>>(),
+        vec![(SearchHitKind::Title, "budget"), (SearchHitKind::Line, "budget.1.00000")]
+    );
+    assert_eq!(single, idx.search_in_zone("budget", 50, EAST_8_MIN).expect("single east"));
+    let short = idx.search("预算", 50).expect("short");
+    assert_eq!(
+        short.hits.iter().map(|h| (h.kind, h.key.as_str())).collect::<Vec<_>>(),
+        vec![(SearchHitKind::Translation, "budget.1.00000")]
+    );
+
+    let capped = idx.search_in_zone("1月", 1, 0).expect("capped");
+    assert_eq!(capped.hits.len(), 1);
+    assert_eq!(capped.hits[0].recording_id, "untitled");
+    assert!(capped.truncated);
+
+    let reader = Reader::open(&db).expect("reader");
+    assert_eq!(reader.search_in_zone("2027", 50, 0).expect("reader year"), year);
+
+    let old: Query = serde_json::from_str(r#"{"view":"Search","query":"2027"}"#).expect("query");
+    assert!(matches!(old, Query::Search { tz_offset_min: 0, limit: 0, .. }));
 }

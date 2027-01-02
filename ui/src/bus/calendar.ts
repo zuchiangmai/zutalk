@@ -57,7 +57,9 @@ export function useCityCalendar(initialCity?: string | null) {
 
   const calendar = city && query.data?.address === city ? query.data : null;
   let cityLoad: CityLoadState = load;
-  if (city && load.status === 'loading' && load.address !== city) {
+  if (load.status === 'error' && load.address !== (city ?? null)) {
+    cityLoad = { status: 'idle', address: null, error: null };
+  } else if (city && load.status === 'loading' && load.address !== city) {
     cityLoad = { ...load, address: city };
   } else if (city && load.status === 'idle' && query.version < version) {
     cityLoad = { status: query.error ? 'error' : 'loading', address: city, error: query.error };

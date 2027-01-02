@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { VList, type VListHandle } from 'virtua';
 import type { LibraryFilter } from '$proto/LibraryFilter';
 import type { LibraryRow } from '$proto/LibraryRow';
+import type { LibrarySort } from '$proto/LibrarySort';
 import type { LibrarySummary } from '$proto/LibrarySummary';
 import type { Progress } from '$proto/Progress';
 import type { Query } from '$proto/Query';
@@ -26,6 +27,8 @@ import {
 import { Icon } from '../ds/icons';
 import { LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
 import { findWriting, recordingIssueLabel } from '../ds/stateView';
+import { LibraryRowMenu } from './LibraryRowMenu';
+import { renameRecording } from './recordingActions';
 
 /** Page size for monthly library queries, matching core LIBRARY_PAGE_DEFAULT_ROWS (P3.md §3.4). */
 export const LIBRARY_PAGE_ROWS = 50;
@@ -43,6 +46,21 @@ export const LOAD_MORE_THRESHOLD_ROWS = 3;
 export const LIBRARY_SEARCH_DEBOUNCE_MS = 120;
 
 const COMMON_FILTER_LANGUAGES = ['zh', 'en', 'th'] as const;
+
+/** The orders the library can be read in, as the sort control lists them; the first is the default. */
+export const LIBRARY_SORTS: readonly LibrarySort[] = ['Newest', 'Oldest', 'Longest', 'Title'];
+
+const DEFAULT_EXPORTERS: readonly string[] = ['markdown', 'srt', 'vtt', 'audio'];
+
+/** Whether a sort keeps the month rail: the two by time do, the others read the whole library as one list. */
+export function sortKeepsMonths(sort: LibrarySort): boolean {
+  return sort === 'Newest' || sort === 'Oldest';
+}
+
+/** The filter a library query carries for `sort`; the default order adds nothing to it. */
+export function filterWithSort(filter: LibraryFilter, sort: LibrarySort): LibraryFilter {
+  return sort === 'Newest' ? filter : { ...filter, sort };
+}
 
 /** Local timezone offset in minutes east of UTC (e.g. +480 for UTC+8), matching core view/index.rs. */
 export function localTzOffsetMin(): number {
@@ -98,6 +116,26 @@ function formatRowTime(ms: number, tzOffsetMin: number): string {
   return `${hh}:${mm}`;
 }
 
+function formatRowDate(ms: number, tzOffsetMin: number): string {
+  const shifted = new Date(ms + tzOffsetMin * 60_000);
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}-${mm}-${dd}`;
+}
+
+/**
+ * What one search hit shows: its own text, and the recording it came from with the time it
+ * started. A recording with no title is named by that time, which is then not repeated.
+ */
+export function searchHitText(hit: SearchHit): { main: string; from: string | null } {
+  const date = when(hit.started);
+  if (hit.kind === 'Title') {
+    const title = hit.title || hit.snippet;
+    return title ? { main: title, from: date } : { main: date, from: null };
+  }
+  return { main: hit.snippet, from: hit.title ? `${hit.title} · ${date}` : date };
+}
+
 export type LibraryViewProps = {
   summary: LibrarySummary | null;
   activeMonth: string | null;
@@ -110,13 +148,18 @@ export type LibraryViewProps = {
   languages: readonly string[];
   searchText: string;
   searchHits: readonly SearchHit[] | null;
+  searchPending?: boolean;
   tzOffsetMin: number;
+  sort?: LibrarySort;
+  exporters?: readonly string[];
+  onSortChange?: (sort: LibrarySort) => void;
+  onRenameRecording?: (id: string, from: string, to: string) => void;
   onImport?: () => void;
   onSearchChange: (text: string) => void;
   onFilterChange: (next: LibraryFilter) => void;
   onSelectMonth: (month: string) => void;
   onLoadMore: () => void;
-  onOpenRecording: (id: string, lineKey?: string) => void;
+  onOpenRecording: (id: string, lineKey?: string, tab?: 'notes') => void;
   onRemoveRecording: (id: string) => void;
 };
 
@@ -133,7 +176,12 @@ export function LibraryView({
   languages,
   searchText,
   searchHits,
+  searchPending = false,
   tzOffsetMin,
+  sort = 'Newest',
+  exporters = DEFAULT_EXPORTERS,
+  onSortChange,
+  onRenameRecording,
   onImport,
   onSearchChange,
   onFilterChange,
@@ -144,6 +192,17 @@ export function LibraryView({
 }: LibraryViewProps) {
   const vlistRef = useRef<VListHandle | null>(null);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [renaming, setRenaming] = useState<{ id: string; draft: string } | null>(null);
+  const renameSettledRef = useRef(false);
+  const byMonth = sortKeepsMonths(sort);
+  const months = useMemo(() => {
+    const list = summary?.months ?? [];
+    return sort === 'Oldest' ? [...list].reverse() : list;
+  }, [summary, sort]);
+  const commitRename = (row: LibraryRow) => {
+    if (renaming?.id === row.id) onRenameRecording?.(row.id, row.title, renaming.draft);
+    setRenaming(null);
+  };
   const heatCells = useMemo(
     () => (activeMonth ? buildMonthHeatmap(activeMonth, rows, tzOffsetMin) : []),
     [activeMonth, rows, tzOffsetMin],
@@ -168,6 +227,7 @@ export function LibraryView({
 
   const isSearching = searchText.trim().length > 0;
   const totalCount = summary?.total ?? rows.length;
+  const libraryEmpty = summary?.total === 0;
 
   const handleScroll = () => {
     if (!hasMore || isSearching) return;
@@ -282,12 +342,28 @@ export function LibraryView({
               <Icon name="x" size="s" />
             </Pill>
           )}
+          {onSortChange && (
+            <select
+              className="field lib-sort"
+              aria-label={t('library.sort')}
+              title={t('library.sort')}
+              value={sort}
+              onChange={(e) => onSortChange(e.target.value as LibrarySort)}
+            >
+              {LIBRARY_SORTS.map((option) => (
+                <option key={option} value={option}>
+                  {t(`library.sort.${option}`)}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       </div>
 
       <div className="lib">
+        {byMonth && (
         <nav className="rail" aria-label={t('library.all_months')}>
-          {(summary?.months ?? []).map((m) => (
+          {months.map((m) => (
             <button
               key={m.month}
               type="button"
@@ -321,6 +397,7 @@ export function LibraryView({
             </div>
           )}
         </nav>
+        )}
 
         <section className="days" aria-label={t('nav.library')}>
           {isSearching ? (
@@ -330,31 +407,41 @@ export function LibraryView({
                 style={{ height: undefined }}
                 data={searchHits}
                 itemSize={LIBRARY_ROW_ESTIMATE_PX}
+                aria-busy={searchPending}
               >
-                {(hit, index) => (
-                  <div
-                    key={`${hit.recording_id}:${hit.kind}:${hit.key}:${index}`}
-                    data-lib-hit-index={index}
-                    className="lrow"
-                  >
-                    <Tag>{t(`search.kind.${hit.kind}`)}</Tag>
-                    <button
-                      type="button"
-                      className="lrow-main"
-                      onClick={() =>
-                        onOpenRecording(
-                          hit.recording_id,
-                          hit.kind === 'Line' || hit.kind === 'Translation' ? hit.key : undefined,
-                        )
-                      }
+                {(hit, index) => {
+                  const shown = searchHitText(hit);
+                  return (
+                    <div
+                      key={`${hit.recording_id}:${hit.kind}:${hit.key}:${index}`}
+                      data-lib-hit-index={index}
+                      className="lrow"
                     >
-                      <span className="lrow-t">{hit.snippet}</span>
-                    </button>
-                    <span className="k">{langName(hit.lang, hit.lang)}</span>
-                    <span />
-                    <span />
-                  </div>
-                )}
+                      <Tag>{t(`search.kind.${hit.kind}`)}</Tag>
+                      <button
+                        type="button"
+                        className="lrow-main"
+                        onClick={() =>
+                          onOpenRecording(
+                            hit.recording_id,
+                            hit.kind === 'Line' || hit.kind === 'Translation' ? hit.key : undefined,
+                            hit.kind === 'Note' ? 'notes' : undefined,
+                          )
+                        }
+                      >
+                        <span className="lrow-t">{shown.main}</span>
+                        {shown.from && (
+                          <span className="lrow-s" title={shown.from}>
+                            {shown.from}
+                          </span>
+                        )}
+                      </button>
+                      <span className="k">{hit.lang ? langName(hit.lang, hit.lang) : ''}</span>
+                      <span />
+                      <span />
+                    </div>
+                  );
+                }}
               </VList>
             ) : error ? (
               <p
@@ -365,8 +452,16 @@ export function LibraryView({
                 {word('code', error)}
               </p>
             ) : (
-              <p className="read" style={{ margin: '48px 0', fontSize: 17, color: 'var(--ink3)' }}>
-                {t('nomatch')}
+              <p
+                className="read"
+                role={searchPending || searchHits === null ? 'status' : undefined}
+                style={{ margin: '48px 0', fontSize: 17, color: 'var(--ink3)' }}
+              >
+                {searchPending || searchHits === null
+                  ? t('reader.loading')
+                  : libraryEmpty
+                    ? t('library.empty')
+                    : t('nomatch')}
               </p>
             )
           ) : rows.length === 0 ? (
@@ -380,12 +475,13 @@ export function LibraryView({
               </p>
             ) : (
               <p className="read" style={{ margin: '48px 0', fontSize: 17, color: 'var(--ink3)' }}>
-                {loading ? t('reader.loading') : t('nomatch')}
+                {loading ? t('reader.loading') : libraryEmpty ? t('library.empty') : t('nomatch')}
               </p>
             )
           ) : (
             <>
               <VList
+                key={sort}
                 ref={vlistRef}
                 className="lib-vlist"
                 style={{ height: undefined }}
@@ -397,9 +493,37 @@ export function LibraryView({
                   const activeImport = findWriting(progress?.imports, null, row.id);
                   const activeRefine = findWriting(progress?.refines, progress?.refine, row.id);
                   return (
-                    <div key={row.id} data-lib-row-index={index} className="lrow">
-                      <span className="num">{formatRowTime(row.started, tzOffsetMin)}</span>
+                    <div key={row.id} data-lib-row-index={index} className={byMonth ? 'lrow' : 'lrow flat'}>
+                      <span className="num">
+                        {byMonth ? formatRowTime(row.started, tzOffsetMin) : formatRowDate(row.started, tzOffsetMin)}
+                      </span>
                       <div className="lrow-main">
+                        {renaming?.id === row.id ? (
+                          <input
+                            className="field lrow-rename"
+                            type="text"
+                            aria-label={t('title')}
+                            placeholder={when(row.started)}
+                            value={renaming.draft}
+                            autoFocus
+                            onChange={(e) => setRenaming({ id: row.id, draft: e.target.value })}
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                renameSettledRef.current = true;
+                                commitRename(row);
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                renameSettledRef.current = true;
+                                setRenaming(null);
+                              }
+                            }}
+                            onBlur={() => {
+                              if (!renameSettledRef.current) commitRename(row);
+                            }}
+                          />
+                        ) : (
                         <button
                           type="button"
                           className="lrow-title-btn"
@@ -408,6 +532,7 @@ export function LibraryView({
                         >
                           <span className="lrow-t">{row.title || when(row.started)}</span>
                         </button>
+                        )}
                         {row.tags.length > 0 ? (
                           <div className="lrow-s lrow-tags">
                             {row.tags.map((tag, tagIdx) => (
@@ -458,15 +583,15 @@ export function LibraryView({
                       <span className="num" style={{ textAlign: 'right' }}>
                         {row.length_ms > 0 && clock(row.length_ms)}
                       </span>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        aria-label={t('act.remove')}
-                        title={t('act.remove')}
-                        onClick={() => onRemoveRecording(row.id)}
-                      >
-                        <Icon name="trash" size="s" />
-                      </button>
+                      <LibraryRowMenu
+                        row={row}
+                        exporters={exporters}
+                        onRename={() => {
+                          renameSettledRef.current = false;
+                          setRenaming({ id: row.id, draft: row.title });
+                        }}
+                        onRemove={() => onRemoveRecording(row.id)}
+                      />
                     </div>
                   );
                 }}
@@ -503,6 +628,7 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
 
   const [selectedMonth, setSelectedMonth] = useState<string | null>(initialMonth);
   const [filter, setFilter] = useState<LibraryFilter>(EMPTY_FILTER);
+  const [sort, setSort] = useState<LibrarySort>('Newest');
   const [pageCount, setPageCount] = useState(1);
   const [searchText, setSearchText] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -512,7 +638,10 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
     setPageCount(1);
   }, [initialMonth]);
 
-  const activeMonth = selectedMonth ?? summaryQuery.data?.months[0]?.month ?? null;
+  const byMonth = sortKeepsMonths(sort);
+  const summaryMonths = summaryQuery.data?.months ?? [];
+  const edgeMonth = (sort === 'Oldest' ? summaryMonths[summaryMonths.length - 1] : summaryMonths[0])?.month;
+  const activeMonth = byMonth ? (selectedMonth ?? edgeMonth ?? null) : null;
 
   useEffect(() => {
     const trimmed = searchText.trim();
@@ -524,19 +653,26 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
     return () => clearTimeout(timer);
   }, [searchText]);
 
-  const pageQueries = useMemo<readonly Extract<Query, { view: 'LibraryMonth' }>[]>(
+  const pageQueries = useMemo<readonly Extract<Query, { view: 'LibraryMonth' | 'LibraryRecent' }>[]>(
     () =>
-      activeMonth
-        ? Array.from({ length: pageCount }, (_, i) => ({
-            view: 'LibraryMonth' as const,
-            month: activeMonth,
-            tz_offset_min: tzOffsetMin,
-            filter,
-            limit: LIBRARY_PAGE_ROWS,
-            offset: i * LIBRARY_PAGE_ROWS,
-          }))
-        : [],
-    [activeMonth, pageCount, tzOffsetMin, filter],
+      Array.from({ length: byMonth && !activeMonth ? 0 : pageCount }, (_, i) =>
+        activeMonth
+          ? {
+              view: 'LibraryMonth' as const,
+              month: activeMonth,
+              tz_offset_min: tzOffsetMin,
+              filter: filterWithSort(filter, sort),
+              limit: LIBRARY_PAGE_ROWS,
+              offset: i * LIBRARY_PAGE_ROWS,
+            }
+          : {
+              view: 'LibraryRecent' as const,
+              filter: filterWithSort(filter, sort),
+              limit: LIBRARY_PAGE_ROWS,
+              offset: i * LIBRARY_PAGE_ROWS,
+            },
+      ),
+    [activeMonth, byMonth, pageCount, tzOffsetMin, filter, sort],
   );
 
   const pageStates = useQueries(pageQueries);
@@ -564,8 +700,30 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
     pageStates.find((st) => st.status === 'error')?.error ?? summaryQuery.error;
 
   const searchQuery = useQuery(
-    debouncedSearch ? { view: 'Search', query: debouncedSearch, limit: SEARCH_PAGE_MAX_HITS } : null,
+    debouncedSearch
+      ? {
+          view: 'Search',
+          query: debouncedSearch,
+          limit: SEARCH_PAGE_MAX_HITS,
+          tz_offset_min: tzOffsetMin,
+        }
+      : null,
   );
+  const typedSearch = searchText.trim();
+  const searchPending =
+    typedSearch.length > 0 &&
+    (typedSearch !== debouncedSearch ||
+      searchQuery.status === 'idle' ||
+      searchQuery.status === 'loading');
+  const settledHits = searchPending ? null : (searchQuery.data?.hits ?? null);
+  const [lastHits, setLastHits] = useState<readonly SearchHit[] | null>(null);
+  useEffect(() => {
+    if (!typedSearch) {
+      setLastHits(null);
+    } else if (settledHits) {
+      setLastHits(settledHits);
+    }
+  }, [typedSearch, settledHits]);
 
   const handleSelectMonth = (month: string) => {
     setSelectedMonth(month);
@@ -574,6 +732,11 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
 
   const handleFilterChange = (next: LibraryFilter) => {
     setFilter(next);
+    setPageCount(1);
+  };
+
+  const handleSortChange = (next: LibrarySort) => {
+    setSort(next);
     setPageCount(1);
   };
 
@@ -591,18 +754,23 @@ export function LibraryPage({ initialMonth = null }: { initialMonth?: string | n
       progress={progress}
       hasMore={hasMore}
       loading={browseLoading}
-      error={debouncedSearch ? searchQuery.error : browseError}
+      error={typedSearch ? (searchPending ? null : searchQuery.error) : browseError}
       filter={filter}
       languages={state?.languages ?? []}
       searchText={searchText}
-      searchHits={debouncedSearch ? (searchQuery.data?.hits ?? []) : null}
+      searchHits={typedSearch ? (searchPending ? lastHits : (searchQuery.data?.hits ?? [])) : null}
+      searchPending={searchPending}
       tzOffsetMin={tzOffsetMin}
+      sort={sort}
+      exporters={state?.exporters}
+      onSortChange={handleSortChange}
+      onRenameRecording={(id, from, to) => void renameRecording(id, from, to)}
       onImport={() => void importFiles()}
       onSearchChange={setSearchText}
       onFilterChange={handleFilterChange}
       onSelectMonth={handleSelectMonth}
       onLoadMore={handleLoadMore}
-      onOpenRecording={(id, lineKey) => go({ page: 'reader', id, lineKey })}
+      onOpenRecording={(id, lineKey, tab) => go({ page: 'reader', id, lineKey, tab })}
       onRemoveRecording={(id) => void removeWithUndo(id)}
     />
   );

@@ -11,9 +11,11 @@ import {
 import type { ContentTag } from '$proto/ContentTag';
 import type { HostEvent } from '$proto/HostEvent';
 import type { Note } from '$proto/Note';
+import type { OverviewAnchor } from '$proto/OverviewAnchor';
 import type { RecordingView } from '$proto/RecordingView';
 import type { Said } from '$proto/Said';
 import type { TitleBy } from '$proto/TitleBy';
+import type { TopicSummary } from '$proto/TopicSummary';
 import type { Writing } from '$proto/Writing';
 import {
   clock,
@@ -22,7 +24,6 @@ import {
   langName,
   langSource,
   overviewSource,
-  pick,
   progressSource,
   removeWithUndo,
   send,
@@ -35,14 +36,26 @@ import {
   word,
 } from '../bus';
 import { Icon } from '../ds/icons';
+import { VoiceWave } from '../ds/VoiceWave';
 import { InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { findWriting, refineStatusView, titleModelInstalled } from '../ds/stateView';
 import { quotaLimit } from '../bus/quota';
+import {
+  attachListen,
+  LISTEN_SKIP_MS,
+  listenSource,
+  playListen,
+  releaseListen,
+  skipListen,
+  toggleListen,
+} from '../bus/listen';
 import { FileArchiveCard } from './FileArchiveCard';
+import { FindBar, markFound, useReaderFind } from './ReaderFind';
 import { RecordingOverview } from './RecordingOverview';
 import type { Overview } from '../bus/monitor';
 import { TranscriptList } from './TranscriptList';
-import { exportExtension, exportLabel, exportersFor } from './exports';
+import { exportLabel, exportersFor } from './exports';
+import { exportRecording, renameRecording } from './recordingActions';
 
 /** Ordered pipeline stages of post-recording refinement (`core/src/record/`). */
 export const REFINE_STEPS = ['closing', 'uploading', 'transcribing', 'translating', 'signing'] as const;
@@ -108,6 +121,36 @@ export function findLineIndexForTime(lines: readonly [string, Said][], atMs: num
   return bestIdx;
 }
 
+const HEARD_LINGERS_INTO_PAUSE_MS = 1_500;
+
+const LISTEN_ARROW_SKIP =
+  'input,textarea,select,[contenteditable=""],[contenteditable=true],[role=slider],[role=radiogroup],[role=tablist],[role=menu],[role=dialog],[role=search]';
+const LISTEN_SPACE_SKIP = `${LISTEN_ARROW_SKIP},button,a,summary,[role=button],[role=menuitem]`;
+
+/** The transcript line being heard at `at` ms: a loaded line when one covers it, else the waveform's anchor there. */
+export function heardLineAt(
+  lines: readonly [string, Said][],
+  timeline: { width: number; bins: readonly { anchor?: OverviewAnchor | null }[] } | null,
+  at: number,
+): OverviewAnchor | null {
+  let found: [string, Said] | null = null;
+  for (const line of lines) {
+    if (line[1].t0 <= at && (!found || line[1].t0 >= found[1].t0)) found = line;
+  }
+  if (found && at <= found[1].t1 + HEARD_LINGERS_INTO_PAUSE_MS) {
+    const seq = parseLineIndex(found[0]);
+    if (seq !== null) return { seq, key: found[0] };
+  }
+  return timeline && timeline.width > 0 ? timeline.bins[Math.floor(at / timeline.width)]?.anchor ?? null : null;
+}
+
+function HeardFollower({ id, onAt }: { id: string; onAt: (at: number | null) => void }) {
+  const heard = useSource(listenSource);
+  const at = heard.id === id && heard.status !== 'idle' ? heard.at : null;
+  useEffect(() => onAt(at), [at, onAt]);
+  return null;
+}
+
 export type ReaderViewProps = {
   recording: RecordingView;
   overview?: Overview | null;
@@ -118,6 +161,9 @@ export type ReaderViewProps = {
   progressTitle?: Writing | null;
   exporters: readonly string[];
   isRecordingThis: boolean;
+  listenHeld?: boolean;
+  topics?: readonly TopicSummary[];
+  onRememberTerm?: (topicId: string, said: string) => Promise<boolean>;
   initialTab?: 'transcript' | 'notes';
   initialTake?: number;
   highlightLineKey?: string | null;
@@ -158,6 +204,9 @@ export function ReaderView({
   progressTitle = null,
   exporters,
   isRecordingThis,
+  listenHeld = false,
+  topics,
+  onRememberTerm,
   initialTab = 'transcript',
   initialTake,
   highlightLineKey = null,
@@ -210,6 +259,54 @@ export function ReaderView({
     parseLineIndex(highlightLineKey),
   );
   const loadedLinesRef = useRef<[string, Said][]>([]);
+  const [heardLine, setHeardLine] = useState<OverviewAnchor | null>(null);
+  const [followRevision, setFollowRevision] = useState(0);
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
+  const trackHeard = useCallback((at: number | null) => {
+    const found = at === null ? null : heardLineAt(loadedLinesRef.current, timelineRef.current, at);
+    setHeardLine(prev => (prev?.key === found?.key ? prev : found));
+  }, []);
+
+  const find = useReaderFind(row.id, activeTake, tab, recording.notes);
+  const findButtonRef = useRef<HTMLButtonElement>(null);
+  const notesRef = useRef<HTMLElement>(null);
+  const showFind = find.show;
+  const closeFind = () => {
+    find.close();
+    findButtonRef.current?.focus();
+  };
+  const foundSeq = find.hit?.seq ?? null;
+  const foundAt = find.at;
+  const foundNeedle = find.needle;
+  const foundNote = find.noteKey;
+
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
+      if (e.key.toLowerCase() !== 'f') return;
+      e.preventDefault();
+      showFind();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [showFind]);
+
+  useEffect(() => {
+    if (foundSeq === null) return;
+    setScrollToIndex(foundSeq);
+    setScrollRevision(prev => prev + 1);
+  }, [foundSeq, foundAt, foundNeedle]);
+
+  useEffect(() => {
+    if (foundNote === null) return;
+    const cards = notesRef.current?.querySelectorAll<HTMLElement>('[data-note-key]') ?? [];
+    for (const card of cards) {
+      if (card.dataset.noteKey === foundNote && typeof card.scrollIntoView === 'function') {
+        card.scrollIntoView({ block: 'center' });
+      }
+    }
+  }, [foundNote, foundAt, foundNeedle]);
 
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [editingNoteDraft, setEditingNoteDraft] = useState('');
@@ -293,6 +390,37 @@ export function ReaderView({
   const checkOnly = refineView.detailCode === 'transcription.uncertain';
   const pendingDuration = justSaved && !isRecordingThis && row.length_ms === 0 && refineView.kind === 'draft';
   const canManage = !isRecordingThis && !pendingDuration;
+  const listenMs = timeline?.duration ?? 0;
+  const hasAudio = canManage && row.audio && listenMs > 0;
+  const playable = hasAudio && !listenHeld;
+
+  useEffect(() => {
+    if (!playable) {
+      releaseListen(row.id);
+      return;
+    }
+    attachListen(row.id, listenMs);
+    return () => releaseListen(row.id);
+  }, [playable, row.id, listenMs]);
+
+  useEffect(() => {
+    if (!playable) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (e.key === ' ') {
+        if (target?.closest(LISTEN_SPACE_SKIP)) return;
+        e.preventDefault();
+        toggleListen();
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (target?.closest(LISTEN_ARROW_SKIP)) return;
+        e.preventDefault();
+        skipListen(e.key === 'ArrowLeft' ? -LISTEN_SKIP_MS : LISTEN_SKIP_MS);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [playable]);
 
   const lastStepRef = useRef<{ id: string; idx: number }>({ id: row.id, idx: 0 });
   if (lastStepRef.current.id !== row.id) {
@@ -604,6 +732,7 @@ export function ReaderView({
           </span>
         )}
         {langsLabel && <span>{langsLabel}</span>}
+        {!timeline && canManage && !row.audio && row.length_ms > 0 && <span>{t('listen.none')}</span>}
         {showLastCaption ? (
           <span className="last-caption num">{t('overview.last_caption', clock(lastText))}</span>
         ) : row.draft && hasText && <Tag title={t('draft.tip')}>{t('draft')}</Tag>}
@@ -612,8 +741,13 @@ export function ReaderView({
       </div>
 
       {timeline && (
-        <RecordingOverview key={activeTake} data={timeline} selectedMs={selectedMs} onJump={(at, line) => {
+        <RecordingOverview key={activeTake} data={timeline} selectedMs={selectedMs}
+          listen={playable ? 'ready' : hasAudio ? 'held' : canManage && !row.audio ? 'none' : undefined} onJump={(at, line) => {
           setSelectedMs(at);
+          if (playable) {
+            playListen(at);
+            setFollowRevision(prev => prev + 1);
+          }
           if (!line) return;
           setTab('transcript');
           pendingTagAtMsRef.current = null;
@@ -647,6 +781,7 @@ export function ReaderView({
 
       {refineView.kind === 'refining' && (
         <div className="acts" role="status">
+          <VoiceWave className="refine-wave" stage="processing" />
           <span className="steps" aria-hidden="true">
             {REFINE_STEPS.map((s, i) => (
               <i
@@ -789,6 +924,9 @@ export function ReaderView({
               onClick={() => onCopy(activeLangs, activeTake)}><Icon name="copy" /></button>
           </>
         )}
+        <button ref={findButtonRef} type="button" className="icon-btn" aria-label={t('find.open')}
+          title={t('find.open')} aria-pressed={find.open}
+          onClick={() => (find.open ? closeFind() : showFind())}><Icon name="search" /></button>
         <div ref={exportMenuRef} style={{ position: 'relative' }}>
           <button type="button" className="icon-btn" aria-label={t('act.export')} title={t('act.export')}
             aria-expanded={openMenu === 'export'}
@@ -818,6 +956,8 @@ export function ReaderView({
         {canManage && archiveSlot}
       </div>
 
+      {find.open && <FindBar find={find} onClose={closeFind} />}
+      {playable && <HeardFollower id={row.id} onAt={trackHeard} />}
       {tab === 'transcript' ? (
         <>
           <TranscriptList
@@ -832,7 +972,15 @@ export function ReaderView({
               pendingTagAtMsRef.current = null;
               setSelectedMs(time);
               setFocusLineKey(lineKey);
+              if (playable) {
+                playListen(time);
+                setFollowRevision(prev => prev + 1);
+              }
             } : undefined}
+            locateTitle={playable ? t('listen.from_here') : undefined}
+            heardLineKey={heardLine?.key ?? null}
+            followIndex={heardLine?.seq ?? null}
+            followRevision={followRevision}
             scrollToIndex={scrollToIndex}
             scrollRevision={scrollRevision}
             onEditLine={onEditLine}
@@ -841,10 +989,15 @@ export function ReaderView({
             onEditNote={onEditNote}
             onRemoveNote={onRemoveNote}
             onLoadedLinesChange={handleLoadedLines}
+            findText={find.needle}
+            findHit={find.hit}
+            topics={topics}
+            recordingTopics={recording.topics}
+            onRememberTerm={canManage ? onRememberTerm : undefined}
           />
         </>
       ) : (
-        <section className="notes-panel" aria-label={t('notes')}>
+        <section ref={notesRef} className="notes-panel" aria-label={t('notes')}>
           {sortedNotes.length === 0 ? (
             <p className="k">{t('reader.notes_empty')}</p>
           ) : (
@@ -860,7 +1013,8 @@ export function ReaderView({
               const displayQuote = note.quote || (!note.text ? anchorLine?.text : undefined);
               const multiCount = note.anchors && note.anchors.length > 1 ? note.anchors.length : 0;
               return (
-                <div key={note.key} className="note-card">
+                <div key={note.key} data-note-key={note.key}
+                  className={foundNote === note.key ? 'note-card find-now' : 'note-card'}>
                   <button
                     type="button"
                     className="pill on num"
@@ -879,7 +1033,7 @@ export function ReaderView({
 
                     {displayQuote && (
                       <blockquote className={`note-quote${note.text ? ' noted' : ''}`}>
-                        {displayQuote}
+                        {markFound(displayQuote, foundNeedle, foundNote === note.key)}
                       </blockquote>
                     )}
 
@@ -922,7 +1076,7 @@ export function ReaderView({
                         }}
                       >
                         <span className="read" style={{ fontSize: 15 }}>
-                          {note.text}
+                          {markFound(note.text, foundNeedle, foundNote === note.key)}
                         </span>
                       </button>
                     ) : (
@@ -993,6 +1147,7 @@ export function ReaderPage({ id, tab, take, lineKey, justSaved, hostEvent }: Rea
   useSource(langSource);
   const recent = useSource(overviewSource);
   const recQuery = useQuery({ view: 'Recording', id });
+  const topicsQuery = useQuery({ view: 'Topics' });
 
   const recording = recQuery.data;
   const emptyResult = justSaved && recQuery.status === 'ready' && !recording?.row;
@@ -1033,12 +1188,11 @@ export function ReaderPage({ id, tab, take, lineKey, justSaved, hostEvent }: Rea
   };
 
   const handleExport = (exporter: string, languages: string[]) => {
-    const base = (recording.row.title || recording.row.id).replace(/[\\/:*?"<>|]/g, '_');
-    void pick(`${base}.${exportExtension(exporter, recording.audio_ext)}`).then((to) => {
-      if (to) {
-        void send({ do: 'Export', id: recording.row.id, exporter, languages, to });
-      }
-    });
+    void exportRecording(
+      { id: recording.row.id, title: recording.row.title, audio_ext: recording.audio_ext },
+      exporter,
+      languages,
+    );
   };
 
   return (
@@ -1054,10 +1208,13 @@ export function ReaderPage({ id, tab, take, lineKey, justSaved, hostEvent }: Rea
       progressTitle={progress.title}
       exporters={state?.exporters ?? ['markdown', 'srt', 'vtt', 'audio']}
       isRecordingThis={session?.id === id}
+      listenHeld={session !== null && session.id !== id}
+      topics={topicsQuery.data ?? undefined}
+      onRememberTerm={(topic_id, said) => send({ do: 'RememberTerm', topic_id, said, written: {} })}
       initialTab={tab}
       initialTake={take}
       highlightLineKey={lineKey ?? null}
-      onChangeTitle={(text) => void send({ do: 'Change', id, change: { what: 'Title', text } })}
+      onChangeTitle={(text) => void renameRecording(id, recording.row.title, text)}
       onPickTitle={(title, by) => void send({ do: 'PickTitle', id, title, by })}
       onGenerateTitle={installed && !session ? () => void send({ do: 'GenerateTitle', id }) : undefined}
       onOpenTitleSettings={!installed && model !== 'Unsupported'

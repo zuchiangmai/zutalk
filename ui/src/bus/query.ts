@@ -1,9 +1,11 @@
 import { useMemo } from 'react';
 import type { Calendar } from '$proto/Calendar';
+import type { FindPage } from '$proto/FindPage';
 import type { Invalidate } from '$proto/Invalidate';
 import type { LibraryPage } from '$proto/LibraryPage';
 import type { LibrarySummary } from '$proto/LibrarySummary';
-import type { OutboundRow } from '$proto/OutboundRow';
+import type { ListenChunk } from '$proto/ListenChunk';
+import type { OutboundList } from '$proto/OutboundList';
 import type { Query } from '$proto/Query';
 import type { QueryReply } from '$proto/QueryReply';
 import type { RecordingOverview } from '$proto/RecordingOverview';
@@ -26,7 +28,7 @@ export const QUERY_CANCEL_RETRY_LIMIT = 1;
 export const STARTING_RETRY_MS = 80;
 
 /** Core cancellation slots matching core/src/view/query.rs::QuerySlot. */
-export type QuerySlot = 'Library' | 'Search' | 'Recording' | 'Overview' | 'Transcript' | 'Knowledge' | 'Other';
+export type QuerySlot = 'Library' | 'Search' | 'Find' | 'Recording' | 'Overview' | 'Listen' | 'Transcript' | 'Knowledge' | 'Other';
 
 export type QueryStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -42,14 +44,16 @@ export type QueryDataMap = {
   LibraryMonth: LibraryPage;
   LibraryRecent: LibraryPage;
   Search: SearchResult;
+  Find: FindPage;
   Recording: RecordingView | null;
   Overview: RecordingOverview | null;
+  Listen: ListenChunk;
   Transcript: TranscriptChunk;
   Glossary: Term[];
   Topics: TopicSummary[];
   Topic: Topic | null;
   Calendar: Calendar | null;
-  Outbound: OutboundRow[];
+  Outbound: OutboundList;
 };
 
 export type QueryDataFor<Q extends Query> = QueryDataMap[Q['view']];
@@ -87,7 +91,10 @@ export function queryViewKind(q: Query): ViewKind {
     case 'Topic':
       return 'Knowledge';
     case 'Overview':
+    case 'Listen':
       return 'Recording';
+    case 'Find':
+      return 'Transcript';
     case 'Search':
     case 'Recording':
     case 'Transcript':
@@ -107,8 +114,12 @@ export function querySlot(q: Query): QuerySlot {
       return 'Library';
     case 'Search':
       return 'Search';
+    case 'Find':
+      return 'Find';
     case 'Overview':
       return 'Overview';
+    case 'Listen':
+      return 'Listen';
     case 'Recording':
       return 'Recording';
     case 'Transcript':
@@ -126,8 +137,10 @@ export function querySlot(q: Query): QuerySlot {
 /** Extracts the recording id scope of a recording-bound Query, or null for whole-view queries. */
 export function queryRecordingId(q: Query): string | null {
   switch (q.view) {
+    case 'Find':
     case 'Recording':
     case 'Overview':
+    case 'Listen':
     case 'Transcript':
       return q.id;
     default:

@@ -17,8 +17,10 @@ use crate::rt::signal::{Reading, Register};
 use crate::rt::stats::{Counter, Spread};
 use crate::rt::supervise::Tree;
 use crate::view::index::{
-    LibraryFilter, LibraryPage, LibraryRow, LibrarySummary, Reader, SearchResult,
+    FindPage, LIBRARY_PAGE_DEFAULT_ROWS, LIBRARY_PAGE_MAX_ROWS, LibraryFilter, LibraryPage,
+    LibraryRow, LibrarySummary, Reader, SearchResult,
 };
+use crate::view::listen::{self, ListenChunk};
 use crate::view::overview::{self, Envelope, RecordingOverview};
 use crate::view::transcript::{self, TRANSCRIPT_CHUNK_LINES, TranscriptChunk, slice_chunk};
 use rusqlite::InterruptHandle;
@@ -149,13 +151,24 @@ pub struct OutboundRow {
     pub filing: Filing,
 }
 
+/// One range of the person's outbound filings, newest recording first, and how many there are
+/// in all, so the interface lays out the whole list while holding only what is on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct OutboundList {
+    pub rows: Vec<OutboundRow>,
+    pub total: u32,
+}
+
 /// Slot used to coalesce/cancel superseded queries of the same interaction class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QuerySlot {
     Search,
     Library,
+    Find,
     Recording,
     Overview,
+    Listen,
     Transcript(Option<u32>, u32),
     Knowledge,
     Other,
@@ -193,6 +206,18 @@ pub enum Query {
         query: String,
         #[serde(default)]
         limit: u32,
+        #[serde(default)]
+        tz_offset_min: i32,
+    },
+    /// The places `query` occurs in one recording's transcript, by range (`limit`, `offset`).
+    Find {
+        id: String,
+        take: u32,
+        query: String,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        offset: u32,
     },
     Recording {
         id: String,
@@ -200,6 +225,10 @@ pub enum Query {
     Overview {
         id: String,
         take: u32,
+    },
+    Listen {
+        id: String,
+        stretch: u32,
     },
     Transcript {
         id: String,
@@ -212,7 +241,12 @@ pub enum Query {
         id: String,
     },
     Calendar,
-    Outbound,
+    Outbound {
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        offset: u32,
+    },
 }
 
 impl Query {
@@ -223,14 +257,16 @@ impl Query {
             Query::LibraryMonth { .. } => "library.month",
             Query::LibraryRecent { .. } => "library.recent",
             Query::Search { .. } => "search",
+            Query::Find { .. } => "find",
             Query::Recording { .. } => "recording",
             Query::Overview { .. } => "overview",
+            Query::Listen { .. } => "listen",
             Query::Transcript { .. } => "transcript",
             Query::Glossary => "glossary",
             Query::Topics => "topics",
             Query::Topic { .. } => "topic",
             Query::Calendar => "calendar",
-            Query::Outbound => "outbound",
+            Query::Outbound { .. } => "outbound",
         }
     }
 
@@ -241,11 +277,15 @@ impl Query {
             | Query::LibraryMonth { .. }
             | Query::LibraryRecent { .. } => QuerySlot::Library,
             Query::Search { .. } => QuerySlot::Search,
+            Query::Find { .. } => QuerySlot::Find,
             Query::Recording { .. } => QuerySlot::Recording,
             Query::Overview { .. } => QuerySlot::Overview,
+            Query::Listen { .. } => QuerySlot::Listen,
             Query::Transcript { take, chunk, .. } => QuerySlot::Transcript(*take, *chunk),
             Query::Topic { .. } => QuerySlot::Knowledge,
-            Query::Glossary | Query::Topics | Query::Calendar | Query::Outbound => QuerySlot::Other,
+            Query::Glossary | Query::Topics | Query::Calendar | Query::Outbound { .. } => {
+                QuerySlot::Other
+            }
         }
     }
 }
@@ -258,14 +298,16 @@ pub enum QueryValue {
     LibrarySummary(LibrarySummary),
     LibraryPage(LibraryPage),
     Search(SearchResult),
+    Find(FindPage),
     Recording(Option<Box<RecordingView>>),
     Overview(Option<RecordingOverview>),
+    Listen(ListenChunk),
     Transcript(TranscriptChunk),
     Glossary(Vec<Term>),
     Topics(Vec<TopicSummary>),
     Topic(Option<Topic>),
     Calendar(Option<Calendar>),
-    Outbound(Vec<OutboundRow>),
+    Outbound(OutboundList),
 }
 
 /// Version-stamped L3 query answer (`P2.md` §3.6.2).
@@ -674,10 +716,11 @@ fn execute_blocking(
             | Query::LibraryMonth { .. }
             | Query::LibraryRecent { .. }
             | Query::Search { .. }
+            | Query::Find { .. }
             | Query::Overview { .. }
             | Query::Recording { .. }
             | Query::Transcript { .. }
-            | Query::Outbound
+            | Query::Outbound { .. }
     );
     let reader = if needs_reader { open_reader(&src, &cancel, &interrupt)? } else { None };
 
@@ -713,13 +756,21 @@ fn execute_blocking(
             let rows = page.rows.len();
             Ok((QueryValue::LibraryPage(page), rows))
         }
-        Query::Search { query: q, limit } => {
+        Query::Search { query: q, limit, tz_offset_min } => {
             let res = match reader {
-                Some(r) => r.search(&q, limit)?,
+                Some(r) => r.search_in_zone(&q, limit, tz_offset_min)?,
                 None => SearchResult::default(),
             };
             let rows = res.hits.len();
             Ok((QueryValue::Search(res), rows))
+        }
+        Query::Find { id, take, query: text, limit, offset } => {
+            let page = match reader {
+                Some(r) => r.find(&id, take, &text, limit, offset)?,
+                None => FindPage::default(),
+            };
+            let rows = page.hits.len();
+            Ok((QueryValue::Find(page), rows))
         }
         Query::Recording { id } => {
             let Some(ref shelf) = src.shelf else {
@@ -829,6 +880,12 @@ fn execute_blocking(
             let n = data.bins.len();
             Ok((QueryValue::Overview(Some(data)), n))
         }
+        Query::Listen { id, stretch } => {
+            let under_way = src.active_recording.as_deref() == Some(id.as_str());
+            let heard = listen::stretch(&src.tapes, id, stretch, under_way)?;
+            let encoded = heard.pcm.len();
+            Ok((QueryValue::Listen(heard), encoded))
+        }
         Query::Transcript { id, take, chunk } => {
             let target_take = match take {
                 Some(t) => t,
@@ -890,9 +947,9 @@ fn execute_blocking(
             let rows = src.calendar.as_ref().map_or(0, |c| c.events.len());
             Ok((QueryValue::Calendar(src.calendar), rows))
         }
-        Query::Outbound => {
+        Query::Outbound { limit, offset } => {
             let Some(ref shelf) = src.shelf else {
-                return Ok((QueryValue::Outbound(Vec::new()), 0));
+                return Ok((QueryValue::Outbound(OutboundList::default()), 0));
             };
             let filings = shelf.kept::<Filing>(FILING).map_err(|_| "shelf")?;
             let mut rows = Vec::with_capacity(filings.len());
@@ -909,8 +966,16 @@ fn execute_blocking(
                 rows.push(OutboundRow { id, title, started, filing });
             }
             rows.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.id.cmp(&b.id)));
+            let total = rows.len().min(u32::MAX as usize) as u32;
+            let limit = if limit == 0 {
+                LIBRARY_PAGE_DEFAULT_ROWS
+            } else {
+                limit.min(LIBRARY_PAGE_MAX_ROWS)
+            };
+            let rows: Vec<OutboundRow> =
+                rows.into_iter().skip(offset as usize).take(limit as usize).collect();
             let n = rows.len();
-            Ok((QueryValue::Outbound(rows), n))
+            Ok((QueryValue::Outbound(OutboundList { rows, total }), n))
         }
     };
 

@@ -498,7 +498,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(container.querySelector('.meta + .audio-overview')).toBeTruthy();
     expect(screen.getByRole('button', {name: 'Notes'})).toBeTruthy();
     expect(screen.queryByRole('button', {name: 'Read transcript'})).toBeNull();
-    expect(container.querySelector('.audio-overview')?.textContent).toBe('');
+    expect(container.querySelector('.audio-overview')?.textContent).toBe('0:00 / 1:20');
     expect(container.querySelector('.result-card')).toBeNull();
     expect(screen.getByRole('button', { name: 'File to an event' }).closest('.acts')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Copy' }).textContent).toBe('');
@@ -678,7 +678,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     const toolbar = screen.getByRole('toolbar', { name: 'Notes' });
     expect(toolbar.textContent).toContain('Highlight');
     expect(toolbar.textContent).toContain('Add note');
-    expect(toolbar.textContent).not.toContain('knowledge');
+    expect(toolbar.textContent).toContain('Add to knowledge base');
     fireEvent.click(toolbar.querySelector('button')!);
     expect(harness.sent).toContainEqual({
       do: 'Note',
@@ -1028,7 +1028,7 @@ describe('ReaderPage virtualization, inline edits, notes, and confirmable action
     expect(container.querySelector('textarea.editing')).toBeTruthy();
   });
 
-  it('shows inline hold hint when FileArchiveView is released before 1.4s', async () => {
+  it('shows inline hold hint when FileArchiveView is released before 1.5s', async () => {
     vi.useFakeTimers();
     render(
       <FileArchiveView

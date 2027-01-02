@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { Calendar } from '$proto/Calendar';
 import type { HostEvent } from '$proto/HostEvent';
 import type { RecordingView } from '$proto/RecordingView';
 import type { Writing } from '$proto/Writing';
 import {
+  FILE_CANCELLED_CODES,
   FILE_GRACE_MS,
+  FILE_RETRY_TICK_MS,
   HOLD_TO_FILE_MS,
   clock,
   estimateAudioMb,
@@ -13,7 +15,9 @@ import {
   langSource,
   openIdentitySheet,
   progressSource,
+  retryCountdown,
   send,
+  showFilingOutcome,
   stateSource,
   t,
   useCalendarEvents,
@@ -55,6 +59,7 @@ export type FileArchiveViewProps = {
   defaultOpen?: boolean;
   importing?: boolean;
   refining?: boolean;
+  hasText?: boolean;
   signedIn: boolean;
   defaultCity?: string | null;
   cityLoad?: CityLoadState;
@@ -63,9 +68,19 @@ export type FileArchiveViewProps = {
   onConfirmFile: (eventPath: string, audio: boolean) => Promise<boolean> | boolean | void;
   onRequireSignIn: () => void;
   onReview?: () => void;
+  onTranscribe?: () => void;
+  onCancelFile?: () => void;
+  onRetryNow?: () => void;
+  onPhase?: (phase: FilePhase) => void;
 };
 
-/** Pure props hold-to-file (1.4 s) + undoable grace (8 s) archive card (`HostFile.dc.html`). */
+/**
+ * Pure props hold-to-file (1.5 s) + undoable grace (8 s) archive card (`HostFile.dc.html`).
+ * The review card shows one step at a time: a recording without a transcript only says what is
+ * missing; the contents, the public warning and the hold button appear once an event is chosen.
+ * While it goes, the card says how far it is or, when the city cannot be reached, when it tries
+ * again, and offers to try now or to take the filing back.
+ */
 export function FileArchiveView({
   recording,
   calendar,
@@ -75,6 +90,7 @@ export function FileArchiveView({
   defaultOpen = false,
   importing = false,
   refining = false,
+  hasText = true,
   signedIn,
   defaultCity = null,
   cityLoad,
@@ -83,6 +99,10 @@ export function FileArchiveView({
   onConfirmFile,
   onRequireSignIn,
   onReview,
+  onTranscribe,
+  onCancelFile,
+  onRetryNow,
+  onPhase,
 }: FileArchiveViewProps) {
   const { row } = recording;
   const activeFile = findWriting(progressFiles, progressFile, row.id);
@@ -97,6 +117,24 @@ export function FileArchiveView({
     Math.ceil(FILE_GRACE_MS / 1_000),
   );
   const [showHoldHint, setShowHoldHint] = useState(false);
+  const [asked, setAsked] = useState<'cancel' | 'retry' | null>(null);
+  const [tickMs, setTickMs] = useState(() => nowMs ?? Date.now());
+  const retryAtMs = activeFile?.retry_at_ms;
+
+  useEffect(() => {
+    onPhase?.(phase);
+  }, [phase, onPhase]);
+
+  useEffect(() => {
+    setAsked(null);
+  }, [phase, row.id, activeFile?.step, retryAtMs]);
+
+  useEffect(() => {
+    if (phase !== 'submitting' || retryAtMs === undefined) return;
+    setTickMs(nowMs ?? Date.now());
+    const id = setInterval(() => setTickMs(nowMs ?? Date.now()), FILE_RETRY_TICK_MS);
+    return () => clearInterval(id);
+  }, [phase, retryAtMs, nowMs]);
 
   const activeIdRef = useRef(row.id);
   activeIdRef.current = row.id;
@@ -110,7 +148,8 @@ export function FileArchiveView({
   const eventFor = useCalendarEvents(calendar);
   const resolvedEvent = eventFor(target);
   const busy = importing || refining;
-  const canHold = !!resolvedEvent && !busy && (!cityLoad || cityLoad.status === 'idle');
+  const calendarSettled = !cityLoad || cityLoad.status === 'idle';
+  const canHold = hasText && !!resolvedEvent && !busy && calendarSettled;
   const effectiveAudio = row.audio && !textOnly;
   const consent = canHold && signedIn && resolvedEvent && calendar
     ? JSON.stringify([row.id, recording.take, calendar.did, calendar.address,
@@ -191,7 +230,7 @@ export function FileArchiveView({
   const reopen = () => {
     if (phase !== 'failed') setTextOnly(false);
     setTarget(recording.filed ?? hostEvent);
-    onReview?.();
+    if (hasText) onReview?.();
     setPhase(p => filePhaseStep(p, { is: 'Reopen' }));
   };
 
@@ -317,6 +356,45 @@ export function FileArchiveView({
 
   if (phase === 'submitting') {
     const activeProg = activeFile;
+    const cancel = onCancelFile && (
+      <Pill
+        quiet
+        disabled={asked === 'cancel'}
+        onClick={() => {
+          setAsked('cancel');
+          onCancelFile();
+        }}
+      >
+        {t('file.cancel')}
+      </Pill>
+    );
+    if (activeProg && retryAtMs !== undefined) {
+      const left = retryCountdown(retryAtMs, tickMs);
+      const why = activeProg.step === 'city.unreachable' ? t('file.wait_unreachable') : t('file.wait_busy');
+      return (
+        <Card className="file-status-card">
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, width: '100%' }}>
+            <Tag tone="warn">{t('file.waiting_badge')}</Tag>
+            <span className="k" role="status">
+              {left.minutes ? t('file.retry_in_minutes', why, left.n) : t('file.retry_in_seconds', why, left.n)}
+            </span>
+            <span className="spacer" />
+            {onRetryNow && (
+              <Pill
+                disabled={asked !== null}
+                onClick={() => {
+                  setAsked('retry');
+                  onRetryNow();
+                }}
+              >
+                {t('file.retry_now')}
+              </Pill>
+            )}
+            {cancel}
+          </div>
+        </Card>
+      );
+    }
     const pct =
       activeProg && activeProg.of > 0
         ? Math.min(100, Math.round((activeProg.done / activeProg.of) * 100))
@@ -342,6 +420,13 @@ export function FileArchiveView({
             <span className="k num">
               {activeProg.done} / {activeProg.of}
             </span>
+          )}
+          {cancel && (
+            <>
+              <span className="spacer" />
+              {activeProg?.step === 'audio' && <span className="k">{t('file.cancel_audio_hint')}</span>}
+              {cancel}
+            </>
           )}
         </div>
       </Card>
@@ -384,7 +469,9 @@ export function FileArchiveView({
     return (
       <Card className="file-status-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, width: '100%' }} role="status">
-          <Tag tone="warn">{t('file.failed_badge')}</Tag>
+          <Tag tone="warn">
+            {FILE_CANCELLED_CODES.includes(errCode) ? t('file.cancelled_badge') : t('file.failed_badge')}
+          </Tag>
           {errCode && <span className="k">{word('code', errCode)}</span>}
           <span className="spacer" />
           <Pill onClick={reopen}>
@@ -396,6 +483,41 @@ export function FileArchiveView({
   }
 
   const holding = phase === 'holding';
+  const keep = (
+    <Pill quiet onClick={() => setPhase((p) => filePhaseStep(p, { is: 'Keep' }))}>
+      {t('file.skip')}
+    </Pill>
+  );
+
+  if (!hasText) {
+    return (
+      <Card className="file-card">
+        <h2 className="h" style={{ margin: 0 }}>
+          {t('file.title')}
+        </h2>
+        <p className="k" role="status" style={{ margin: 0 }}>
+          {busy ? t('file.waiting_refine') : t('file.need_text')}
+        </p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+          {!busy && row.audio && onTranscribe && (
+            <Pill active onClick={onTranscribe}>
+              {t('transcription.action')}
+            </Pill>
+          )}
+          {keep}
+        </div>
+      </Card>
+    );
+  }
+
+  const cityNamed = Boolean(
+    (calendar?.address ?? cityLoad?.address ?? target?.city ?? defaultCity ?? '').trim(),
+  );
+  const holdBlocked = busy
+    ? t('file.waiting_refine')
+    : !calendarSettled
+      ? t('file.need_calendar')
+      : null;
 
   return (
     <Card className="file-card">
@@ -422,15 +544,19 @@ export function FileArchiveView({
           }}
         />
 
-        <span className="k">{t('file.transcript')}</span>
-        <div className="set-v">
-          {recording.shown.map((lang) => (
-            <Tag key={lang}>{langName(lang, lang)}</Tag>
-          ))}
-          <Tag>{t('file.speakers')}</Tag>
-        </div>
+        {resolvedEvent && (
+          <>
+            <span className="k">{t('file.transcript')}</span>
+            <div className="set-v">
+              {recording.shown.map((lang) => (
+                <Tag key={lang}>{langName(lang, lang)}</Tag>
+              ))}
+              <Tag>{t('file.speakers')}</Tag>
+            </div>
+          </>
+        )}
 
-        {row.audio && (
+        {resolvedEvent && row.audio && (
           <>
             <span className="k">{t('file.full_audio')}</span>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
@@ -453,13 +579,15 @@ export function FileArchiveView({
         )}
       </div>
 
-      <div className="banner">
-        <Icon name="alert" />
-        <span>{t('file.public_warning')}{effectiveAudio && <> {t('file.audio_warning')}</>}</span>
-      </div>
+      {resolvedEvent && (
+        <div className="banner">
+          <Icon name="alert" />
+          <span>{t('file.public_warning')}{effectiveAudio && <> {t('file.audio_warning')}</>}</span>
+        </div>
+      )}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
-        <button
+        {resolvedEvent && <button
           type="button"
           className={`btn lg hold${holding ? ' holding' : ''}`}
           disabled={!canHold}
@@ -473,12 +601,11 @@ export function FileArchiveView({
         >
           <span className="fill" aria-hidden="true" />
           <span className="lbl">{t('file.hold_to_submit')}</span>
-        </button>
-        <Pill quiet onClick={() => setPhase((p) => filePhaseStep(p, { is: 'Keep' }))}>
-          {t('file.skip')}
-        </Pill>
-        {busy && <span className="k">{t('file.waiting_refine')}</span>}
-        {!busy && calendar === null && (
+        </button>}
+        {keep}
+        {resolvedEvent && holdBlocked && <span className="k" role="status">{holdBlocked}</span>}
+        {!resolvedEvent && busy && <span className="k" role="status">{t('file.waiting_refine')}</span>}
+        {!resolvedEvent && !busy && !cityNamed && (
           <span className="k">{word('code', 'city.none')}</span>
         )}
         {showHoldHint && (
@@ -518,6 +645,12 @@ export function FileArchiveCard({
   const refining =
     recording.refine.is === 'Refining' ||
     findWriting(progress.refines, progress.refine, recording.row.id) !== null;
+  const hasText = recording.takes.some(take => take.take === recording.take && take.lines > 0);
+  const [shown, setShown] = useState(false);
+  const setPhaseShown = useCallback((phase: FilePhase) => setShown(phase !== 'kept'), []);
+  const rowId = recording.row.id;
+
+  useEffect(() => (shown ? showFilingOutcome(rowId) : undefined), [shown, rowId]);
 
   return (
     <FileArchiveView
@@ -531,6 +664,8 @@ export function FileArchiveCard({
       defaultOpen={defaultOpen}
       importing={importing}
       refining={refining}
+      hasText={hasText}
+      onTranscribe={() => void send({ do: 'Refine', id: recording.row.id })}
       signedIn={Boolean(state?.me)}
       defaultCity={state?.setup.city ?? null}
       cityLoad={cityLoad}
@@ -541,6 +676,9 @@ export function FileArchiveCard({
         refresh(address);
       }}
       onConfirmFile={(event, audio) => send({ do: 'File', id: recording.row.id, event, audio })}
+      onCancelFile={() => void send({ do: 'CancelFile', id: recording.row.id })}
+      onRetryNow={() => void send({ do: 'RetryFile', id: recording.row.id })}
+      onPhase={setPhaseShown}
       onRequireSignIn={() => openIdentitySheet('ask')}
     />
   );
