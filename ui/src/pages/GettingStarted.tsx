@@ -510,9 +510,10 @@ function MicTest({
   const level = useSource(levelSource);
   const prior = useRef(level);
   const [showLink, setShowLink] = useState(true);
-  const [strength, setStrength] = useState(0);
+  const [strength, setStrength] = useState<number | null>(null);
   const running = status === 'checking';
   const fresh = useFreshLevel(level, running);
+  const waiting = running && (strength === null || !fresh);
   useEffect(
     () => () => {
       if (active.current) void send({ do: 'MicCheck', on: false, device: null });
@@ -535,9 +536,11 @@ function MicTest({
   }, [level, fresh, heard, checked]);
   return (
     <>
-      <VoiceWave className="guide-wave" size="feature" artwork={!running} active={fresh} level={strength} />
-      <Dialog.Title aria-live="polite">{t(detected ? 'guide.heard' : 'device')}</Dialog.Title>
-      <Dialog.Description>{t('guide.test')}</Dialog.Description>
+      <VoiceWave className="guide-wave" size="feature" artwork={!running} active={fresh} level={strength ?? 0} />
+      <Dialog.Title aria-live="polite">
+        {t(waiting ? 'guide.waiting' : detected ? 'guide.heard' : 'device')}
+      </Dialog.Title>
+      <Dialog.Description>{t(waiting ? 'guide.permission' : 'guide.test')}</Dialog.Description>
       <Button
         variant="ghost"
         onClick={() => {
@@ -548,7 +551,7 @@ function MicTest({
             checked(false);
             heard(false);
           }
-          setStrength(0);
+          setStrength(null);
           void send({ do: 'MicCheck', on: !running, device: running ? null : device });
         }}
       >

@@ -473,6 +473,35 @@ describe('Guided setup', () => {
     } finally { cleanup(); stop(); }
   });
 
+  it('distinguishes a pending microphone from quiet samples and a stalled stream', () => {
+    vi.useFakeTimers();
+    const stop = startBus({ async send() {}, listen() { return () => {}; } });
+    try {
+      const props = { fresh: true, dismiss: vi.fn(), save: vi.fn() };
+      const view = render(<GettingStarted {...props} state={state} />);
+      fireEvent.click(button('Next'));
+      fireEvent.click(button('Allow microphone access'));
+      view.rerender(<GettingStarted {...props} state={{ ...state, mic_check: 'checking' }} />);
+      const waiting = () => screen.queryByRole('heading', { name: 'Waiting for microphone input' });
+      expect(waiting()).toBeTruthy();
+      expect(screen.getByText(/allow microphone access if prompted/i)).toBeTruthy();
+      act(() => {
+        take({ kind: 'Signal', is: { seq: 1, signal: { of: 'Level', is: { rms: 0, peak: 0 } } } });
+        flushPendingSignals();
+      });
+      expect(waiting()).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Audio input' })).toBeTruthy();
+      act(() => vi.advanceTimersByTime(500));
+      expect(waiting()).toBeTruthy();
+      view.rerender(<GettingStarted {...props} state={state} />);
+      expect(waiting()).toBeNull();
+      view.unmount();
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     [Array(6).fill(9000)],
     [[100, 100, ...Array(10).fill(25), 110, 120, 35, 85, 90, 110, 130]],

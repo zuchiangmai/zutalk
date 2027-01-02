@@ -26,6 +26,8 @@
   "tray.show": "Afficher ZuTalk",
   "tray.quit": "Quitter ZuTalk",
   "guide.allow": "Autoriser le micro",
+  "guide.waiting": "En attente du signal du micro",
+  "guide.permission": "Si le système le demande, autorisez le micro. Le son du test n’est ni enregistré ni envoyé.",
   "guide.heard": "On vous entend",
   "guide.test": "Test de 30 secondes maximum. Aucun son enregistré ni envoyé.",
   "guide.denied": "Autorisez ZuTalk dans Réglages système → Confidentialité → Microphone et réessayez.",

@@ -26,6 +26,8 @@
   "tray.show": "Mostrar ZuTalk",
   "tray.quit": "Salir de ZuTalk",
   "guide.allow": "Permitir el micrófono",
+  "guide.waiting": "Esperando señal del micrófono",
+  "guide.permission": "Si se solicita, permite el acceso al micrófono. El audio de prueba no se guarda ni se sube.",
   "guide.heard": "Te oímos",
   "guide.test": "Prueba de hasta 30 segundos. No se guarda ni se envía audio.",
   "guide.denied": "Autoriza ZuTalk en Ajustes del sistema → Privacidad → Micrófono y vuelve a intentarlo.",

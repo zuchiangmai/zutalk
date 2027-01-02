@@ -533,6 +533,22 @@ describe('VoiceWave', () => {
     expect(height(6400)).toBeGreaterThanOrEqual(Math.floor(scope.rows * 0.33));
   });
 
+  it.each(['feature', 'compact', 'button'] as const)('draws two distinct, thick crests for a quiet syllable at %s size', size => {
+    const scope = new VoiceScope(size);
+    const center = (scope.columns - 1) / 2;
+    const mid = (scope.rows - 1) / 2;
+    const soft = voiceAmplitude(barScale(84));
+    scope.step(0, true);
+    scope.step(soft);
+    scope.step(soft);
+    const dots = scope.step(soft);
+    const column = Array.from({ length: scope.rows }, (_, row) => dots[row * scope.columns + center]);
+    const thickness = (rows: number[]) => rows.filter(light => light > 0.5).length;
+    expect(thickness(column.slice(0, mid))).toBeGreaterThanOrEqual(2);
+    expect(thickness(column.slice(mid + 1))).toBeGreaterThanOrEqual(2);
+    expect(column[mid]).toBeLessThan(0.35);
+  });
+
   it('keeps moving at sustained volume and can clear immediately on pause', () => {
     const scope = new VoiceScope();
     const first = scope.step(0.8, true).slice();

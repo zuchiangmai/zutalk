@@ -26,6 +26,8 @@
   "tray.show": "显示 ZuTalk",
   "tray.quit": "退出 ZuTalk",
   "guide.allow": "允许使用麦克风",
+  "guide.waiting": "等待麦克风输入",
+  "guide.permission": "如有系统提示，请允许使用麦克风。试音不会保存或上传。",
   "guide.heard": "已检测到声音",
   "guide.test": "说句话试试。最多试音 30 秒，不保存或上传音频。",
   "guide.denied": "请前往系统设置 → 隐私与安全性 → 麦克风，允许 ZuTalk 访问后重试。",

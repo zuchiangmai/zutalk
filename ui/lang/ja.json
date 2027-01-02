@@ -26,6 +26,8 @@
   "tray.show": "ZuTalk を表示",
   "tray.quit": "ZuTalk を終了",
   "guide.allow": "マイクを許可",
+  "guide.waiting": "マイク入力を待っています",
+  "guide.permission": "確認画面が出たらマイクの使用を許可してください。テスト音声は保存も送信もされません。",
   "guide.heard": "声が聞こえました",
   "guide.test": "最大30秒間テストします。音声は保存・送信されません。",
   "guide.denied": "システム設定 → プライバシー → マイクで ZuTalk を許可し、再試行してください。",

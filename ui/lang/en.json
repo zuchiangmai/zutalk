@@ -26,6 +26,8 @@
   "tray.show": "Show ZuTalk",
   "tray.quit": "Quit ZuTalk",
   "guide.allow": "Allow microphone access",
+  "guide.waiting": "Waiting for microphone input",
+  "guide.permission": "Allow microphone access if prompted. Test audio is never saved or uploaded.",
   "guide.heard": "Sound detected",
   "guide.test": "Speak for up to 30 seconds. Test audio is never saved or uploaded.",
   "guide.denied": "Allow ZuTalk in System Settings → Privacy → Microphone, then try again.",

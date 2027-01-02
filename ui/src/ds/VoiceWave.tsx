@@ -55,23 +55,26 @@ export class VoiceScope {
     if (this.settled && volume === 0) {
       this.history.fill(0);
       this.light.fill(0);
+      this.phase = 0;
     }
     for (let x = 0; x < columns; x++) {
       const u = (x - center) / center;
       const delay = Math.abs(u) * 5.99;
       const index = Math.floor(delay);
       const a = this.history[index] + (this.history[index + 1] - this.history[index]) * (delay - index);
-      const taper = (1 - u * u) ** 2;
-      const spread = mid * taper * a;
-      const carrier = Math.cos(6.2 * u - this.phase);
-      const first = spread * (0.78 * carrier + 0.22 * Math.sin(13 * u + 1.4 * this.phase));
-      const second = spread * (-0.78 * carrier + 0.22 * Math.sin(10 * u - 1.7 * this.phase));
-      const brightness = (0.5 + 0.66 * a) * (0.14 + 0.86 * Math.sqrt(taper));
+      const taper = (1 - u * u) ** 1.8;
+      const energy = a * taper;
+      const spread = (mid - 1) * energy * (1.62 - 0.74 * a);
+      const carrier = 0.89 * Math.cos(5.6 * u - this.phase);
+      const first = spread * (carrier + 0.17 * Math.sin(11 * u + 1.4 * this.phase));
+      const second = spread * (-carrier + 0.21 * Math.sin(8 * u - 1.7 * this.phase));
+      const width = 0.78 + mid * 0.135 * Math.sqrt(energy);
+      const brightness = (0.5 + a) * (0.14 + 0.86 * Math.sqrt(taper));
       for (let y = 0; y < rows; y++) {
         const dy = y - mid;
         const distance = Math.min(Math.abs(dy - first), Math.abs(dy - second));
-        const focus = distance * distance;
-        const intensity = brightness * (0.8 * Math.exp(-1.6 * focus) + 0.2 * Math.exp(-0.22 * focus));
+        const focus = (distance / width) ** 2;
+        const intensity = brightness * (0.8 * Math.exp(-focus) + 0.2 * Math.exp(-0.18 * focus));
         const dot = y * columns + x;
         this.light[dot] = Math.max(this.light[dot] * 0.69, Math.min(1, intensity));
       }
@@ -88,7 +91,7 @@ function draw(ctx: CanvasRenderingContext2D, scope: VoiceScope, light: Float32Ar
     if (glow < 0.015) continue;
     ctx.globalAlpha = glow;
     ctx.beginPath();
-    ctx.arc(i % columns + 0.5, Math.floor(i / columns) + 0.5, 0.22 + 0.22 * glow, 0, Math.PI * 2);
+    ctx.arc(i % columns + 0.5, Math.floor(i / columns) + 0.5, 0.24 + 0.23 * glow, 0, Math.PI * 2);
     ctx.fill();
   }
 }
