@@ -2,6 +2,8 @@
   "guide.title": "使用引导",
   "guide.skip": "跳过引导",
   "guide.next": "下一步",
+  "guide.captions": "字幕语言",
+  "guide.search": "搜索语言",
   "guide.back": "上一步",
   "guide.access": "在首页开始录音，按提示允许音频访问。",
   "guide.cloud": "云端字幕需要可用额度或自己的 Soniox 密钥。",

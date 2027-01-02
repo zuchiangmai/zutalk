@@ -741,7 +741,7 @@ export function ReaderView({
             <div className="reader-options" ref={optionsRef}>
               <button type="button" className="icon-btn" aria-label={t('reader.options')}
                 title={t('reader.options')} aria-expanded={openMenu === 'options'}
-                onClick={() => setOpenMenu(prev => prev === 'options' ? null : 'options')}>Aa</button>
+                onClick={() => setOpenMenu(prev => prev === 'options' ? null : 'options')}><Icon name="text-size" /></button>
               {openMenu === 'options' && (
                 <div className="pop pop-right reader-format" role="group" aria-label={t('reader.options')}>
                   <div className="reader-font-ctrl" role="group" aria-label={t('captions.size')}>
@@ -752,7 +752,7 @@ export function ReaderView({
                       disabled={fontPx <= READER_FONT_MIN_PX}
                       onClick={() => updateFontPx(fontPx - READER_FONT_STEP_PX)}
                     >
-                      A-
+                      <Icon name="text-smaller" />
                     </Pill>
                     <span className="num k" aria-hidden="true">
                       {fontPx}
@@ -764,7 +764,7 @@ export function ReaderView({
                       disabled={fontPx >= READER_FONT_MAX_PX}
                       onClick={() => updateFontPx(fontPx + READER_FONT_STEP_PX)}
                     >
-                      A+
+                      <Icon name="text-larger" />
                     </Pill>
                   </div>
                   {recording.shown.length > 1 && recording.shown.map((lang) => {

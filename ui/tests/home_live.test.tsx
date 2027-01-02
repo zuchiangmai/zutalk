@@ -229,8 +229,11 @@ describe('HomeView', () => {
     expect(languages.getAttribute('aria-expanded')).toBe('false');
     onSetup.mockClear();
     const audioTrigger = screen.getByRole('button', { name: 'Audio input' });
+    expect(audioTrigger.querySelector('.tabler-icon-microphone')).toBeTruthy();
     expect(screen.getByText('System default (Built-in Mic)')).toBeTruthy();
     fireEvent.click(audioTrigger);
+    expect(document.querySelectorAll('.audio-menu-check svg')).toHaveLength(1);
+    expect(document.querySelector('.audio-menu-check .tabler-icon-check')).toBeTruthy();
     expect(onRefreshDevices).toHaveBeenCalledTimes(1);
     expect(
       screen.getByRole('menuitemradio', { name: 'System default (Built-in Mic)' }).getAttribute('aria-checked'),
@@ -249,7 +252,9 @@ describe('HomeView', () => {
     expect(onSetup).toHaveBeenCalledWith(expect.objectContaining({ sound: 'Both', device: null }));
 
     // Import button
-    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    const importButton = screen.getByRole('button', { name: 'Import' });
+    expect(importButton.querySelector('.tabler-icon-file-music')).toBeTruthy();
+    fireEvent.click(importButton);
     expect(onImport).toHaveBeenCalledTimes(1);
 
     // 0.8 migration progress and unmoved error code visible
@@ -401,6 +406,7 @@ describe('HomeView', () => {
     );
 
     const mutedTrigger = screen.getByRole('button', { name: '音频输入' });
+    expect(mutedTrigger.querySelector('.tabler-icon-device-desktop')).toBeTruthy();
     expect(mutedTrigger.classList.contains('warn')).toBe(true);
     expect(screen.getByText('仅系统音频（麦克风关闭）')).toBeTruthy();
 
@@ -555,6 +561,87 @@ describe('VoiceWave', () => {
     for (let i = 0; i < 7; i++) scope.step(0.8);
     expect(scope.step(0.8)).not.toEqual(first);
     expect(scope.step(0, true)).toEqual(new VoiceScope().step(0, true));
+  });
+
+  it('keeps a brighter primary curve distinct from a lighter trailing curve without mirror symmetry', () => {
+    const scope = new VoiceScope('feature');
+    const center = (scope.columns - 1) / 2;
+    const mid = (scope.rows - 1) / 2;
+    const speech = voiceAmplitude(barScale(160));
+    scope.step(0, true);
+    for (let i = 0; i < 4; i++) scope.step(speech);
+    const active = scope.step(speech).slice();
+    const upperPeak = Math.max(...Array.from({ length: mid }, (_, r) => active[r * scope.columns + center]));
+    const lowerPeak = Math.max(...Array.from({ length: mid }, (_, r) => active[(mid + 1 + r) * scope.columns + center]));
+    expect(upperPeak).toBeGreaterThan(lowerPeak + 0.12);
+
+    let mirrorDelta = 0;
+    let litPairs = 0;
+    for (let y = 0; y < mid; y++) {
+      for (let x = 0; x < scope.columns; x++) {
+        const top = active[y * scope.columns + x];
+        const bottom = active[(scope.rows - 1 - y) * scope.columns + x];
+        if (top > 0.2 || bottom > 0.2) {
+          mirrorDelta += Math.abs(top - bottom);
+          litPairs++;
+        }
+      }
+    }
+    expect(mirrorDelta / Math.max(1, litPairs)).toBeGreaterThan(0.2);
+
+    const leadShares = Array.from({ length: mid }, (_, r) => scope.leadShare[r * scope.columns + center]);
+    const echoShares = Array.from({ length: mid }, (_, r) => scope.leadShare[(mid + 1 + r) * scope.columns + center]);
+    expect(Math.max(...leadShares)).toBeGreaterThan(0.75);
+    expect(Math.min(...echoShares)).toBeLessThan(0.35);
+
+    for (let i = 0; i < 6; i++) scope.step(0);
+    const trailing = scope.step(0);
+    const lowerTrail = Math.max(...Array.from({ length: mid }, (_, r) => trailing[(mid + 1 + r) * scope.columns + center]));
+    const upperTrail = Math.max(...Array.from({ length: mid }, (_, r) => trailing[r * scope.columns + center]));
+    expect(lowerTrail).toBeGreaterThan(upperTrail);
+  });
+
+  it('reacts immediately to very soft speech, leaves interior breathing room and stays still in silence', () => {
+    const scope = new VoiceScope('feature');
+    const mid = (scope.rows - 1) / 2;
+    const idle = scope.step(0, true).slice();
+    for (let i = 0; i < 45; i++) {
+      expect(scope.step(0)).toEqual(idle);
+      expect(scope.settled).toBe(true);
+    }
+
+    const whisper = voiceAmplitude(0.23);
+    for (let i = 0; i < 5; i++) scope.step(whisper);
+    const softDots = scope.step(whisper);
+    let softExtent = 0;
+    softDots.forEach((v, i) => {
+      if (v > 0.35) softExtent = Math.max(softExtent, Math.abs(Math.floor(i / scope.columns) - mid));
+    });
+    expect(softExtent).toBeGreaterThanOrEqual(4);
+
+    for (const rms of [84, 152, 235, 1100]) {
+      const amp = voiceAmplitude(barScale(rms));
+      for (let f = 0; f < 3; f++) scope.step(amp);
+    }
+    const speaking = scope.step(voiceAmplitude(barScale(235)));
+    let interiorDots = 0;
+    let openDots = 0;
+    for (let x = 10; x < scope.columns - 10; x++) {
+      let top = scope.rows;
+      let bottom = -1;
+      for (let y = 0; y < scope.rows; y++) {
+        if (speaking[y * scope.columns + x] > 0.35) {
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y);
+        }
+      }
+      for (let y = top + 1; y < bottom; y++) {
+        interiorDots++;
+        if (speaking[y * scope.columns + x] < 0.25) openDots++;
+      }
+    }
+    expect(interiorDots).toBeGreaterThan(20);
+    expect(openDots / interiorDots).toBeGreaterThan(0.35);
   });
 });
 

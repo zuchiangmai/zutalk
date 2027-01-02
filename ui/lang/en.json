@@ -2,6 +2,8 @@
   "guide.title": "Getting started",
   "guide.skip": "Skip setup",
   "guide.next": "Next",
+  "guide.captions": "Caption languages",
+  "guide.search": "Search languages",
   "guide.back": "Previous",
   "guide.access": "Start recording on the home screen and allow audio access when prompted.",
   "guide.cloud": "Cloud captions need available credit or your own Soniox key.",

@@ -2,6 +2,8 @@
   "guide.title": "Primeros pasos",
   "guide.skip": "Omitir configuración",
   "guide.next": "Siguiente",
+  "guide.captions": "Idiomas de subtítulos",
+  "guide.search": "Buscar idiomas",
   "guide.back": "Anterior",
   "guide.access": "Inicia la grabación desde Inicio. Permite el acceso al audio cuando se solicite.",
   "guide.cloud": "Los subtítulos en la nube requieren una cuenta con saldo o tu propia clave de Soniox.",

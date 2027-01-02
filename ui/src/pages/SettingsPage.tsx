@@ -28,7 +28,7 @@ import {
   useQuery,
   useSource,
 } from '../bus';
-import { Icon } from '../ds/icons';
+import { Icon, ModelMark } from '../ds/icons';
 import { DiagnosticButton, DiagnosticResult } from '../shell/DiagnosticExport';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { keyFromView, titleModelInstalled, TITLE_MODEL_BYTES } from '../ds/stateView';
@@ -386,7 +386,15 @@ export function SettingsView({
                   }}
                 >
                   <div className="key-provider">
-                    <strong>{displayName}</strong>
+                    {service === 'openrouter' && <ModelMark model="openrouter" inline />}
+                    {service === 'soniox' ? (
+                      <strong className="key-provider-wordmark">
+                        <ModelMark model="soniox" />
+                        <span className="record-sr">{displayName}</span>
+                      </strong>
+                    ) : (
+                      <strong>{displayName}</strong>
+                    )}
                     <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(from === 'Granted' && state.left === null ? 'quota.waiting' : badge.labelKey)}</Tag>
                   </div>
                   <input
@@ -482,7 +490,7 @@ export function SettingsView({
               <>
                 <div className="line">
                   <div className="title-model-name">
-                    <span className="title-model-icon"><Icon name="sparkles" /></span>
+                    <span className="title-model-icon"><ModelMark model="qwen" /></span>
                     <div>
                       <div className="title-model-label">
                         <strong>{t('titles.model')}</strong>

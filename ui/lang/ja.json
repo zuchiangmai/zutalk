@@ -2,6 +2,8 @@
   "guide.title": "はじめに",
   "guide.skip": "設定をスキップ",
   "guide.next": "次へ",
+  "guide.captions": "字幕の言語",
+  "guide.search": "言語を検索",
   "guide.back": "前へ",
   "guide.access": "ホームから録音を開始します。確認画面が出たら音声へのアクセスを許可してください。",
   "guide.cloud": "クラウド字幕には残高のあるアカウントでのログイン、またはご自身の Soniox キーが必要です。",

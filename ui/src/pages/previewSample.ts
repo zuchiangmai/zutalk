@@ -6,6 +6,8 @@ const examples: Record<string, string>[] = [
     th: 'วันพุธหน้าเราจะส่งเวอร์ชันใหม่ให้ทุกคนลองใช้',
     ar: 'سنرسل النسخة الجديدة للجميع يوم الأربعاء المقبل لتجربتها.',
     zh: '我们下周三把新版本发给大家试用。',
+    bn: 'আগামী বুধবার আমরা সবাইকে নতুন সংস্করণটি পরীক্ষা করার জন্য পাঠাব।',
+    id: 'Rabu depan kami akan mengirim versi baru untuk dicoba semua orang.',
     en: "We'll send the new version out for everyone to try next Wednesday.",
     ja: '来週の水曜日に新しいバージョンを皆さんにお届けします。',
     ko: '다음 주 수요일에 새 버전을 모두에게 보내 드리겠습니다.',
@@ -17,6 +19,8 @@ const examples: Record<string, string>[] = [
     th: 'เดี๋ยวฉันจะสรุปรายงานการประชุมให้',
     ar: 'سأكتب محضر الاجتماع لاحقًا.',
     zh: '会议纪要我稍后整理出来。',
+    bn: 'আমি পরে সভার কার্যবিবরণী লিখে দেব।',
+    id: 'Nanti saya akan menyusun notulen rapat.',
     en: "I'll write up the meeting notes later.",
     ja: '議事録は後でまとめます。',
     ko: '회의록은 나중에 정리하겠습니다.',
@@ -27,6 +31,8 @@ const examples: Record<string, string>[] = [
 
   {
     zh: '有问题随时在群里说。',
+    bn: 'প্রশ্ন থাকলে যেকোনো সময় গ্রুপে জানাবেন।',
+    id: 'Kalau ada pertanyaan, sampaikan saja di grup.',
     en: 'If anything comes up, just say so in the group.',
     ja: '何かあればいつでもグループで言ってください。',
     ko: '궁금한 점은 언제든지 단체 채팅에 남겨 주세요.',
@@ -49,7 +55,7 @@ const tickMs = 80;
 const cycleTicks = 60;
 
 /** A local demo clock. Never connected to a microphone, recorder or transcription session. */
-export function usePreviewClock() {
+export function usePreviewClock(variants = 1) {
   const [tick, advance] = useState(0);
   const [still, setStill] = useState(false);
   useEffect(() => {
@@ -59,7 +65,8 @@ export function usePreviewClock() {
       clearInterval(timer);
       setStill(Boolean(motion?.matches));
       if (motion?.matches || document.hidden) return;
-      timer = setInterval(() => advance((n) => (n + 1) % (cycleTicks * examples.length)), tickMs);
+      const period = cycleTicks * examples.length * Math.max(1, variants);
+      timer = setInterval(() => advance((n) => (n + 1) % period), tickMs);
     };
     sync();
     document.addEventListener('visibilitychange', sync);
@@ -69,7 +76,7 @@ export function usePreviewClock() {
       document.removeEventListener('visibilitychange', sync);
       motion?.removeEventListener?.('change', sync);
     };
-  }, []);
+  }, [variants]);
   return {
     sentence: Math.floor(tick / cycleTicks),
     frame: still ? cycleTicks - 1 : tick % cycleTicks,

@@ -2,6 +2,8 @@
   "guide.title": "Premiers pas",
   "guide.skip": "Passer la configuration",
   "guide.next": "Suivant",
+  "guide.captions": "Langues des sous-titres",
+  "guide.search": "Rechercher une langue",
   "guide.back": "Précédent",
   "guide.access": "Lancez l’enregistrement depuis l’accueil. Autorisez l’accès audio si demandé.",
   "guide.cloud": "Les sous-titres cloud nécessitent un compte connecté avec du crédit ou votre propre clé Soniox.",

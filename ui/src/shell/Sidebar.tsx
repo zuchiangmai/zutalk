@@ -1,4 +1,3 @@
-import { IconLayoutSidebarLeftCollapse } from '@tabler/icons-react';
 import { type ReactNode, useState } from 'react';
 import type { LibraryRow } from '$proto/LibraryRow';
 import type { LibrarySummary } from '$proto/LibrarySummary';
@@ -115,7 +114,7 @@ export function Sidebar({
     <aside className={`side${mobileOpen ? ' open' : ''}`} inert={collapsed} aria-hidden={collapsed || undefined}>
       <div className="side-top">
           {onCollapse && <button type="button" className="icon-btn" aria-label={t('nav.collapse')} title={t('nav.collapse') + ' (⌘B / Ctrl+B)'} onClick={onCollapse}>
-            <IconLayoutSidebarLeftCollapse size={18} />
+            <Icon name="sidebar-collapse" />
           </button>}
         <span className="word"><span className="brand-mark" aria-hidden="true" />ZuTalk</span>
         <div className="side-top-acts">
@@ -129,7 +128,7 @@ export function Sidebar({
               onImport?.();
             }}
           >
-            <Icon name="import" />
+            <Icon name="import-audio" />
           </button>
           <button
             type="button"

@@ -4,15 +4,16 @@ import { waveLevel, QUIET_RMS } from '../bus/monitor';
 import { levelSource } from '../bus/channel';
 import { previewFor, usePreviewClock, revealSample } from './previewSample';
 import { ErrorReporting } from './ErrorReporting';
-import { IconUser, IconCheck, IconWaveSine, IconSubtitles } from '@tabler/icons-react';
+import { IconUser, IconCheck, IconWaveform, IconSubtitles } from '@tabler/icons-react';
 import { useEffect, useRef, useState } from 'react';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import { go, microphoneSettings, openIdentitySheet, resolvedThemeSource, send, useSource } from '../bus';
 import { LANGS, langName, system, wordsIn, type Key } from '../bus/words';
-import { cloudCaptions, MAX_CAPTION_COLUMNS, setCloudCaptions } from '../bus/captionSetup';
+import { cloudCaptions, setCloudCaptions } from '../bus/captionSetup';
 import { identitySheetSource } from '../bus/identity';
 import { Button, Pill } from '../ds/primitives';
+import { GuideLanguages } from './GuideLanguages';
 import { Choice } from '../ds/Choice';
 import { applyAudioInputChoice, buildAudioInputChoices } from './AudioInputMenu';
 
@@ -49,7 +50,6 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
   const [heard, setHeard] = useState(false);
   const [checked, setChecked] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
-  const [query, search] = useState('');
   const [credentials, updateKeys] = useState<Record<string, string>>({});
   const [writing, setWriting] = useState<string | null>(null);
   const [keyError, setKeyError] = useState(false);
@@ -85,7 +85,6 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
   const unsaved = Object.values(credentials).some((value) => value.trim());
   const blocked = pending || Boolean(writing);
   const choose = (n: number) => {
-    search('');
     step(n);
     if (panel.current) panel.current.scrollTop = 0;
   };
@@ -132,59 +131,6 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
       setPending(false);
     }
     setFailed(true);
-  }
-
-  function languages(field: 'spoken' | 'shown') {
-    const selected = draft[field];
-    const label = t(field === 'shown' ? 'setup.shown' : 'setup.spoken');
-    const needle = query.trim().toLowerCase();
-    const available = state.languages.filter(
-      (code) =>
-        !selected.includes(code) &&
-        (!needle ||
-          [code, langName(code, code), langName(code, language)].some((name) =>
-            name.toLowerCase().includes(needle),
-          )),
-    );
-    return (
-      <div className="guide-field" role="group" aria-label={label}>
-        <strong>{label}</strong>
-        <div className="guide-chips">
-          {field === 'spoken' && (
-            <Pill
-              active={!selected.length}
-              aria-pressed={!selected.length}
-              onClick={() => edit({ ...draft, spoken: [] })}
-            >
-              {t('setup.spoken_auto')}
-            </Pill>
-          )}
-          {[...selected, ...available].map((code) => {
-            const on = selected.includes(code);
-            const disabled =
-              field === 'shown' && (on ? selected.length === 1 : selected.length >= MAX_CAPTION_COLUMNS);
-            return (
-              <Pill
-                key={code}
-                active={on}
-                aria-pressed={on}
-                disabled={disabled}
-                onClick={() =>
-                  edit({
-                    ...draft,
-                    [field]: on ? selected.filter((x) => x !== code) : [...selected, code],
-                  })
-                }
-              >
-                {on && <IconCheck size={14} />}
-                {langName(code, language)}
-              </Pill>
-            );
-          })}
-          {needle && !available.length && <span>{t('lang.no_results')}</span>}
-        </div>
-      </div>
-    );
   }
 
   if (identity !== 'closed') return null;
@@ -302,7 +248,7 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                       aria-pressed={!cloud}
                       onClick={() => edit(setCloudCaptions(draft, false))}
                     >
-                      <IconWaveSine size={20} />
+                      <IconWaveform size={20} />
                       {t('privacy.record_only')}
                     </button>
                     <button
@@ -316,18 +262,18 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                   </div>
 
                   {cloud && (
-                    <>
-                      <input
-                        className="field"
-                        type="search"
-                        value={query}
-                        aria-label={t('s.language')}
-                        placeholder={t('s.language')}
-                        onChange={(e) => search(e.target.value)}
-                      />
-                      {languages('spoken')}
-                      {languages('shown')}
-                    </>
+                    <div className="guide-languages">
+                      {(['spoken', 'shown'] as const).map(kind => (
+                        <GuideLanguages
+                          key={kind}
+                          kind={kind}
+                          codes={state.languages}
+                          language={language}
+                          value={draft[kind]}
+                          onChange={value => edit(prev => ({ ...prev, [kind]: value }))}
+                        />
+                      ))}
+                    </div>
                   )}
                 </>
               )}
@@ -449,8 +395,9 @@ function Scene({
   t: (key: Key) => string;
   source: string;
 }) {
-  const { sentence, frame, still } = usePreviewClock();
   const targets = languages.filter((lang) => lang !== source);
+  const { sentence, frame, still } = usePreviewClock(targets.length);
+  const target = targets.length ? targets[sentence % targets.length] : null;
   const original = previewFor(source, sentence);
   const typed = revealSample(original, (frame + 1) / 24);
   const wave = [
@@ -470,14 +417,12 @@ function Scene({
           <div className="guide-original" lang={source} dir="auto" data-typing={typed !== original}>
             {typed}
           </div>
-          {targets.map((lang, i) => (
-            <div key={lang} className="guide-example" data-visible={still || frame >= 29 + i * 6}>
-              <b>{lang.toUpperCase()}</b>
-              <span lang={lang} dir="auto">
-                {previewFor(lang, sentence)}
-              </span>
+          {target && (
+            <div key={target} className="guide-example" data-visible={still || frame >= 29}>
+              <b>{target.toUpperCase()}</b>
+              <span lang={target} dir="auto">{previewFor(target, sentence)}</span>
             </div>
-          ))}
+          )}
         </div>
       ) : (
         <div className="guide-local">

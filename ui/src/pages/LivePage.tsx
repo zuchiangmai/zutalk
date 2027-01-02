@@ -422,7 +422,7 @@ export function LiveView({
             <Icon name="captions" size="s" />
             <span>{t('captions')}</span>
           </Pill>
-          <LiveDisclosure placement="format" label={t('live.display')} trigger="Aa">
+          <LiveDisclosure placement="format" label={t('live.display')} trigger={<Icon name="text-size" />}>
             {() => (
               <>
                 <Seg
@@ -439,7 +439,7 @@ export function LiveView({
                     disabled={fontPx <= LIVE_FONT_MIN_PX}
                     onClick={() => updateFontPx(fontPx - LIVE_FONT_STEP_PX)}
                   >
-                    A−
+                    <Icon name="text-smaller" />
                   </button>
                   <span className="live-font-readout num" aria-hidden="true">
                     {fontPx}px
@@ -451,7 +451,7 @@ export function LiveView({
                     disabled={fontPx >= LIVE_FONT_MAX_PX}
                     onClick={() => updateFontPx(fontPx + LIVE_FONT_STEP_PX)}
                   >
-                    A+
+                    <Icon name="text-larger" />
                   </button>
                 </div>
                 {onOpenCaptionSettings && (

@@ -189,7 +189,7 @@ export function LibraryView({
         </span>
         <span className="spacer" />
         <Pill quiet onClick={onImport}>
-          <Icon name="import" size="s" />
+          <Icon name="import-audio" size="s" />
           {t('import')}
         </Pill>
       </header>

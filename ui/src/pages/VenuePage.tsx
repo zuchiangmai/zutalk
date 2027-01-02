@@ -336,7 +336,7 @@ export function VenueView({
         {stageView ? (
           <footer className="venue-stage-dock">
             <span className={`venue-dock-status${venue.offline ? ' is-offline' : ''}`}>
-              <Icon name="upload" size="s" />
+              <Icon name="cloud-upload" size="s" />
               <span className="num">{dockSummary}</span>
             </span>
             <span className="spacer" />

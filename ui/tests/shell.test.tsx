@@ -718,6 +718,48 @@ describe('Guided setup', () => {
     expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, language: 'zh-Hans', record_only: true });
   });
 
+  it('keeps caption setup compact and searches each language picker independently', async () => {
+    const user = userEvent.setup();
+    const save = vi.fn(async () => true);
+    const dismiss = vi.fn();
+    render(<GettingStarted state={state} fresh dismiss={dismiss} save={save} />);
+    for (const name of ['Next', 'Next', 'Cloud captions']) fireEvent.click(button(name));
+    const spoken = screen.getByRole('combobox', { name: 'Spoken languages' });
+    const captions = screen.getByRole('combobox', { name: 'Caption languages' });
+    expect(spoken.textContent).toContain('Auto-detect');
+    expect(captions.textContent).toContain('English');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(screen.queryByPlaceholderText('Search languages')).toBeNull();
+    await user.click(spoken);
+    const search = await screen.findByPlaceholderText('Search languages');
+    await user.type(search, '日本語');
+    await user.click(await screen.findByRole('option', { name: 'Japanese' }));
+    expect(spoken.textContent).toBe('Japanese');
+    await user.keyboard('{Escape}');
+    expect(dismiss).not.toHaveBeenCalled();
+    await user.click(captions);
+    expect((await screen.findByPlaceholderText('Search languages') as HTMLInputElement).value).toBe('');
+    expect(screen.getByRole('option', { name: 'English' }).getAttribute('aria-disabled')).toBe('true');
+    for (const name of ['French', 'Spanish', 'German']) await user.click(screen.getByRole('option', { name }));
+    expect(captions.textContent).toContain('4/4');
+    expect(screen.getByRole('option', { name: 'Chinese' }).getAttribute('aria-disabled')).toBe('true');
+    await user.click(screen.getByRole('option', { name: 'Spanish' }));
+    await user.click(screen.getByRole('option', { name: 'Chinese' }));
+    await user.keyboard('{Escape}');
+    await user.click(spoken);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByPlaceholderText('Search languages')));
+    await user.click(await screen.findByRole('option', { name: 'Auto-detect' }));
+    expect(spoken.textContent).toBe('Auto-detect');
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    for (const name of ['Next', 'Next', 'Start using ZuTalk']) await user.click(button(name));
+    expect(save).toHaveBeenCalledExactlyOnceWith({
+      ...state.setup, spoken: [], shown: ['en', 'fr', 'de', 'zh'], record_only: false,
+    });
+  });
+
   it('prefills a reopened guide and discards the draft on Escape', async () => {
     const save = vi.fn(async () => true);
     const dismiss = vi.fn();

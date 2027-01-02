@@ -522,7 +522,7 @@ export function HomeView({
 
       <div className="stage-foot">
         <Pill quiet onClick={onImport}>
-          <Icon name="import" />
+          <Icon name="import-audio" />
           {t('import')}
         </Pill>
         <div className="stage-foot-end">

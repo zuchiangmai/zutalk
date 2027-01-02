@@ -182,7 +182,7 @@ export function AudioInputMenu({
         disabled={disabled}
         onClick={toggleOpen}
       >
-        <Icon name={micMuted ? 'monitor' : 'waveform'} />
+        <Icon name={micMuted ? 'monitor' : 'mic'} />
         {showLabel && <span className="home-choice-label">{t('device')}</span>}
         <span id={valueId} className="audio-select-label" title={label}>{label}</span>
         <Icon name="chevron-down" size="s" className="audio-select-caret" />
@@ -216,11 +216,7 @@ export function AudioInputMenu({
               onClick={() => selectChoice(choice)}
             >
               <span className="audio-menu-check" aria-hidden="true">
-                {choice.active ? (
-                  <Icon name="check" size="s" />
-                ) : choice.kind === 'system' ? (
-                  <Icon name="mic-off" size="s" />
-                ) : null}
+                {choice.active && <Icon name="check" size="s" />}
               </span>
               <span className="audio-menu-text">{choice.label}</span>
             </button>

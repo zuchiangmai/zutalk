@@ -2,6 +2,8 @@
   "guide.title": "시작하기",
   "guide.skip": "설정 건너뛰기",
   "guide.next": "다음",
+  "guide.captions": "자막 언어",
+  "guide.search": "언어 검색",
   "guide.back": "이전",
   "guide.access": "홈에서 녹음을 시작하세요. 요청 시 오디오 접근을 허용하세요.",
   "guide.cloud": "클라우드 자막은 잔액이 있는 계정으로 로그인하거나 개인 Soniox 키를 설정해야 합니다.",

@@ -20,20 +20,25 @@ import {
   IconDots,
   IconDownload,
   IconEyeOff,
-  IconFileExport,
-  IconFileImport,
+  IconCloudUpload,
+  IconFileArrowRight,
+  IconFileMusic,
   IconFileText,
   IconFlag,
   IconFolder,
+  IconFolderOpen,
   IconGripVertical,
   IconInfoCircle,
   IconKey,
   IconLanguage,
+  IconLayoutSidebarLeftCollapse,
+  IconLayoutSidebarLeftExpand,
   IconLock,
   IconMapPin,
   IconMaximize,
   IconMessageDots,
   IconMessageExclamation,
+  IconMicrophone,
   IconMicrophoneOff,
   IconMinimize,
   IconMinus,
@@ -53,25 +58,31 @@ import {
   IconSubtitles,
   IconSubtitlesOff,
   IconSun,
+  IconTextDecrease,
+  IconTextIncrease,
+  IconTextSize,
   IconTrash,
-  IconUpload,
   IconUser,
   IconUsers,
-  IconWaveSine,
+  IconWaveform,
   IconX,
 } from '@tabler/icons-react';
+import openrouterMark from './models/openrouter.svg';
+import qwenMark from './models/qwen.svg';
+import sonioxWordmark from './models/soniox-wordmark.svg';
 
 const icons = {
   'lock': IconLock,
   'plus': IconPlus,
   'search': IconSearch,
   'settings': IconSettings,
+  'mic': IconMicrophone,
   'mic-off': IconMicrophoneOff,
   'chevron-down': IconChevronDown,
   'chevron-left': IconChevronLeft,
   'chevron-right': IconChevronRight,
   'x': IconX,
-  'upload': IconUpload,
+  'cloud-upload': IconCloudUpload,
   'download': IconDownload,
   'broadcast': IconBroadcast,
   'users': IconUsers,
@@ -90,7 +101,7 @@ const icons = {
   'play': IconPlayerPlay,
   'undo': IconArrowBackUp,
   'trash': IconTrash,
-  'waveform': IconWaveSine,
+  'waveform': IconWaveform,
   'arrow-up': IconArrowUp,
   'arrow-up-right': IconArrowUpRight,
   'archive': IconArchive,
@@ -113,8 +124,9 @@ const icons = {
   'grip': IconGripVertical,
   'user': IconUser,
   'location': IconMapPin,
-  'import': IconFileImport,
-  'export': IconFileExport,
+  'import-audio': IconFileMusic,
+  'import-file': IconFolderOpen,
+  'export': IconFileArrowRight,
   'language': IconLanguage,
   'sliders': IconAdjustmentsHorizontal,
   'guide': IconBook2,
@@ -122,6 +134,11 @@ const icons = {
   'update': IconCircleArrowUp,
   'key': IconKey,
   'monitor': IconDeviceDesktop,
+  'text-size': IconTextSize,
+  'text-smaller': IconTextDecrease,
+  'text-larger': IconTextIncrease,
+  'sidebar-collapse': IconLayoutSidebarLeftCollapse,
+  'sidebar-expand': IconLayoutSidebarLeftExpand,
 } as const;
 
 export type IconName = keyof typeof icons;
@@ -146,6 +163,45 @@ export function Icon({ name, size = 'm', filled = false, label, className = '' }
       role={label ? 'img' : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
+    />
+  );
+}
+
+const SONIOX_WORDMARK_WIDTH_PER_HEIGHT = 100 / 17.35;
+
+const modelMarks = {
+  qwen: { src: qwenMark, widthPerHeight: 1 },
+  openrouter: { src: openrouterMark, widthPerHeight: 1 },
+  soniox: { src: sonioxWordmark, widthPerHeight: SONIOX_WORDMARK_WIDTH_PER_HEIGHT },
+} as const;
+
+type ModelName = keyof typeof modelMarks;
+
+const MODEL_MARK_PX = 20;
+
+const MODEL_MARK_INLINE_PX = 16;
+
+const MODEL_WORDMARK_PX = 12;
+
+/** Brand mark or wordmark of a named model or provider, tinted with the surrounding text color. */
+export function ModelMark({ model, inline = false }: { model: ModelName; inline?: boolean }) {
+  const mark = modelMarks[model];
+  const wordmark = mark.widthPerHeight !== 1;
+  const px = wordmark ? MODEL_WORDMARK_PX : inline ? MODEL_MARK_INLINE_PX : MODEL_MARK_PX;
+  return (
+    <span
+      className="model-mark"
+      data-model={model}
+      aria-hidden="true"
+      style={{
+        display: 'inline-block',
+        flex: 'none',
+        width: px * mark.widthPerHeight,
+        height: px,
+        background: 'currentColor',
+        mask: `url("${mark.src}") center / contain no-repeat`,
+        WebkitMask: `url("${mark.src}") center / contain no-repeat`,
+      }}
     />
   );
 }

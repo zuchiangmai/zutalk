@@ -1,4 +1,3 @@
-import { IconLayoutSidebarLeftExpand, IconPlus, IconSearch, IconSettings } from '@tabler/icons-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { LibraryFilter } from '$proto/LibraryFilter';
 import {
@@ -362,17 +361,17 @@ export function Shell() {
         {collapsed && !inSettings && !venueFullWindow && (
           <div className="compact-nav">
             <button type="button" className="icon-btn" aria-label={t('nav.expand')} title={t('nav.expand') + ' (⌘B / Ctrl+B)'} onClick={() => setCollapsed(false)}>
-              <IconLayoutSidebarLeftExpand size={19} />
+              <Icon name="sidebar-expand" />
             </button>
             <button type="button" className="icon-btn" aria-label={t('search')} title={t('search')} onClick={() => setPaletteOpen(true)}>
-              <IconSearch size={18} />
+              <Icon name="search" />
             </button>
             <button type="button" className="icon-btn" aria-label={t('nav.new')} title={t('nav.new')} onClick={() => go({ page: 'home' })}>
-              <IconPlus size={18} />
+              <Icon name="plus" />
             </button>
             <span className="spacer" />
             <button type="button" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')} onClick={() => go({ page: 'settings' })}>
-              <IconSettings size={18} />
+              <Icon name="settings" />
             </button>
           </div>
         )}

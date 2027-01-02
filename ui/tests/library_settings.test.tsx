@@ -386,6 +386,8 @@ describe('SettingsPage', () => {
     const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
     render(<SettingsPage section="general" />);
     expect(screen.getByText('Qwen3-0.6B')).toBeTruthy();
+    expect(document.querySelector('.title-model-icon .model-mark[data-model="qwen"]')).toBeTruthy();
+    expect(document.querySelector('.title-model-icon .tabler-icon-sparkles')).toBeNull();
     expect(screen.getByText(/Hugging Face.*347 MB/)).toBeTruthy();
     expect(screen.getByText('Titles use transcript excerpts on this Mac only.')).toBeTruthy();
     expect(screen.getByText('Manual by default')).toBeTruthy();
@@ -759,6 +761,10 @@ describe('SettingsPage', () => {
 
     const sonioxRow = screen.getByLabelText('Soniox key').closest('form')!;
     const openRouterRow = screen.getByLabelText('OpenRouter key').closest('form')!;
+    expect(sonioxRow.querySelector('.key-provider [data-model="soniox"]')).toBeTruthy();
+    expect(sonioxRow.querySelector('.key-provider .tabler-icon-waveform')).toBeNull();
+    expect(within(sonioxRow).getByText('Soniox')).toBeTruthy();
+    expect(openRouterRow.querySelector('.key-provider [data-model="openrouter"]')).toBeTruthy();
     expect(screen.queryByText('Granted')).toBeNull();
     expect(within(sonioxRow).getByText('Waiting for quota')).toBeTruthy();
     expect(within(openRouterRow).getByText('Waiting for quota')).toBeTruthy();
