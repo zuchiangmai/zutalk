@@ -431,6 +431,23 @@ impl App {
     }
 }
 
+/// Maximum time in milliseconds `App::drop` waits for a multi-thread core to drain before releasing `STORE`.
+const APP_DROP_WAIT_MS: u64 = 5_000;
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let wait = self.core.stop();
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            let _ = thread::spawn(move || {
+                let _ = handle.block_on(timeout(Duration::from_millis(APP_DROP_WAIT_MS), wait));
+            })
+            .join();
+        }
+    }
+}
+
 /// What a whole-session service was asked to transcribe, each body as it came.
 pub type Asked = Arc<Mutex<Vec<Value>>>;
 

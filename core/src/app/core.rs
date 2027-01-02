@@ -508,4 +508,19 @@ impl Core {
         .await;
         let _ = waited; // dropped: clean-exit wait budget elapsed; remaining teardown recovers on next boot
     }
+
+    /// Cancels the core's supervision tree and returns a future that resolves once all tasks end.
+    pub fn stop(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let root = self.root.clone();
+        root.cancel();
+        async move {
+            root.wait().await;
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.root.cancel();
+    }
 }

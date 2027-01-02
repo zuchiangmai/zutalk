@@ -34,7 +34,11 @@ if cargo nextest --version >/dev/null 2>&1; then
   perl -pe 's/\e\[[0-9;]*m//g' "$log" | awk '/Summary \[/ { sub(/^[[:space:]]+/, ""); line = $0 } END { if (line != "") print line }'
 else
   if ! cargo test --workspace --lib --bins --tests --quiet >"$log" 2>&1; then
-    awk '/^(test result|error|failures:|---- )|panicked|FAILED/ { print; if (++n >= 80) exit }' "$log"
+    awk '
+      /^(test result|error|failures:|---- )|FAILED/ { print; if (++n >= 120) exit; next }
+      /panicked/ { p = 6 }
+      p > 0 { print; p--; if (++n >= 120) exit }
+    ' "$log"
     rm -f "$log"
     exit 1
   fi
