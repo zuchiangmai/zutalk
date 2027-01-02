@@ -705,6 +705,22 @@ async fn boot_with_venue_enabled_stays_off_and_uploads_recovered_spool_in_backgr
             s.me.as_deref() == Some(ME) && s.venue.spaces.len() == 1 && s.venue.synced_reels == 1
         })
         .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let done = ["unclaimed", "other", "empty", "delivered", "missing"].iter().all(|name| {
+                fs::read(root.join(name).join("reel.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<ReelManifest>(&raw).ok())
+                    .is_some_and(|m| m.fatal_error.is_some())
+            });
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("all corrupt/unrelated spools marked fatal");
     for name in ["unclaimed", "other"] {
         let m: ReelManifest =
             serde_json::from_slice(&fs::read(root.join(name).join("reel.json")).unwrap()).unwrap();
