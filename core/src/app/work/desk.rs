@@ -3,9 +3,9 @@
 
 use super::local::DeferredAdopt;
 use super::{
-    BootOut, DIAGNOSE_KEPT_DIRS, DeskJob, Facts, Identity, ImportCancelMap, ImportSealOutcome,
-    OwnKeyOut, RecordingSealOutcome, Refreshed, SealTarget, SignedOut, Snapshot, Survey, SyncKind,
-    cancel_signing, code, fail, index_path, now, snapshot,
+    BootOut, DIAGNOSE_KEPT_DIRS, DeskJob, Facts, FileControls, Identity, ImportCancelMap,
+    ImportSealOutcome, OwnKeyOut, RecordingSealOutcome, Refreshed, SealTarget, SignedOut, Snapshot,
+    Survey, SyncKind, cancel_signing, code, fail, index_path, now, snapshot,
 };
 use crate::ai::write::{self, CommitTake};
 use crate::app::core::Config;
@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +51,11 @@ pub(super) struct ImportOpenItem {
     pub id: String,
     pub about: About,
     pub cancel: CancellationToken,
+}
+
+pub(super) struct PreparedFeedback {
+    pub install: Option<String>,
+    pub bundle: Option<Vec<u8>>,
 }
 
 pub(super) enum Job {
@@ -77,6 +82,9 @@ pub(super) enum Job {
     },
     DiscardLocal,
     Clip,
+    CopyText {
+        text: String,
+    },
     CopyTranscript {
         id: String,
         take: Option<u32>,
@@ -176,6 +184,15 @@ pub(super) enum Job {
         sound: Sound,
         captions: bool,
     },
+    PrepareFeedback {
+        spoken: Vec<String>,
+        shown: Vec<String>,
+        sound: Sound,
+        captions: bool,
+        include_diagnostics: bool,
+        attach_install: bool,
+        reply: oneshot::Sender<Result<PreparedFeedback, &'static str>>,
+    },
     IndexSync {
         kind: SyncKind,
         done: oneshot::Sender<ImportSealOutcome>,
@@ -191,7 +208,7 @@ impl DeskJob for Job {
             Job::ConfirmSignIn { .. } => "confirm_signin",
             Job::SignOut { .. } => "signout",
             Job::DiscardLocal => "discard_local",
-            Job::Clip | Job::CopyTranscript { .. } => "clip",
+            Job::Clip | Job::CopyText { .. } | Job::CopyTranscript { .. } => "clip",
             Job::RotationSaved => "rotation_saved",
             Job::Refresh { .. } => "refresh",
             Job::Change { .. } => "change",
@@ -213,6 +230,7 @@ impl DeskJob for Job {
             Job::CommitTake { .. } => "write.commit",
             Job::OwnKey { .. } => "own_key",
             Job::Diagnose { .. } => "diagnose",
+            Job::PrepareFeedback { .. } => "feedback.prepare",
             Job::IndexSync { .. } => "index.sync",
         }
     }
@@ -234,7 +252,7 @@ pub(super) enum DeskOut {
         deferred_adopt: Option<DeferredAdopt>,
     },
     Signed {
-        out: SignedOut,
+        out: Box<SignedOut>,
         start_claim: Option<Secret>,
         recover_host: Option<String>,
         deferred_adopt: Option<DeferredAdopt>,
@@ -272,11 +290,12 @@ pub(super) struct DeskEnv {
     pub local_shelf_lock: Arc<Mutex<()>>,
     pub import_cancels: ImportCancelMap,
     pub refine_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
-    pub file_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    pub file_cancels: FileControls,
     pub root: Tree,
     pub water: Reading<Water>,
     pub started_at: std::time::Instant,
     pub last_diagnose_ms: AtomicU64,
+    pub settings_writable: AtomicBool,
 }
 
 impl DeskEnv {
@@ -337,10 +356,16 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
         Job::Boot => run_boot(env),
         Job::Settings { setup } => {
             *env.keep_hint.lock().unwrap_or_else(PoisonError::into_inner) = setup.keep;
+            if !env.settings_writable.load(Ordering::Acquire) {
+                return Err("settings");
+            }
+            let path = config.data.join("settings.json");
             let json = serde_json::to_vec(&setup).map_err(|_| "settings")?;
-            fs::create_dir_all(&config.data)
-                .and_then(|()| fs::write(config.data.join("settings.json"), json))
-                .map_err(|_| "settings")?;
+            let bytes = match fs::read(&path) {
+                Ok(existing) => crate::rt::durable::preserve_unknown_json_keys(&json, &existing),
+                Err(_) => json,
+            };
+            crate::rt::durable::write(&path, &bytes).map_err(|_| "settings")?;
             Ok(DeskOut::Silent)
         }
         Job::Sign { who, why, made, keep, busy, initial_handle } => {
@@ -352,7 +377,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 None
             };
             let recover_host = if has_person { host::read_lock(&config.data) } else { None };
-            Ok(DeskOut::Signed { out, start_claim, recover_host, deferred_adopt })
+            Ok(DeskOut::Signed { out: Box::new(out), start_claim, recover_host, deferred_adopt })
         }
         Job::ConfirmSignIn { auth_gen, keep, busy } => {
             env.confirm_gen.store(auth_gen, Ordering::Release);
@@ -367,7 +392,7 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
                 run_sign(env, Who::Person(me), "sign_in", false, keep, &busy, Some(handle))?;
             let start_claim = env.invite.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let recover_host = host::read_lock(&config.data);
-            Ok(DeskOut::Signed { out, start_claim, recover_host, deferred_adopt })
+            Ok(DeskOut::Signed { out: Box::new(out), start_claim, recover_host, deferred_adopt })
         }
         Job::SignOut { keep, busy } => {
             cancel_signing(&env.signing, &env.pending_signin);
@@ -375,7 +400,12 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             let local = keys::local().map(|(me, _)| me);
             let (out, deferred_adopt) =
                 run_sign(env, Who::of(None, local), "sign_out", false, keep, &busy, None)?;
-            Ok(DeskOut::Signed { out, start_claim: None, recover_host: None, deferred_adopt })
+            Ok(DeskOut::Signed {
+                out: Box::new(out),
+                start_claim: None,
+                recover_host: None,
+                deferred_adopt,
+            })
         }
         Job::DiscardLocal => {
             let _local_guard = env.local_shelf_lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -449,6 +479,12 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             .ok_or("rotation.none")?;
             let key = keys::rotation_for(&person_did).map_err(code)?.ok_or("rotation.none")?;
             if !(config.clip)(&key) {
+                return Err("clip");
+            }
+            Ok(DeskOut::Copied)
+        }
+        Job::CopyText { text } => {
+            if !(config.clip)(&text) {
                 return Err("clip");
             }
             Ok(DeskOut::Copied)
@@ -983,10 +1019,43 @@ pub(super) fn run_desk_job(job: Job, env: &DeskEnv) -> Result<DeskOut, &'static 
             } else {
                 None
             };
-            Ok(DeskOut::OwnKey(OwnKeyOut { keys: keys_from, left, survey }))
+            Ok(DeskOut::OwnKey(OwnKeyOut {
+                restart_captions: service == Service::Soniox,
+                keys: keys_from,
+                left,
+                survey,
+            }))
         }
         Job::Diagnose { spoken, shown, sound, captions } => {
             run_diagnose(env, spoken, shown, sound, captions)
+        }
+        Job::PrepareFeedback {
+            spoken,
+            shown,
+            sound,
+            captions,
+            include_diagnostics,
+            attach_install,
+            reply,
+        } => {
+            let prepared = (|| -> Result<PreparedFeedback, &'static str> {
+                let install = attach_install
+                    .then(|| crate::app::reporting::ensure_install_id(&env.config.data))
+                    .flatten();
+                let bundle = if include_diagnostics {
+                    let snapshots =
+                        collect_diagnose_snapshots(env, spoken, shown, sound, captions)?;
+                    let stamp = wall_ms();
+                    let bytes = diagnostics::build_bytes(stamp, &env.config.logs(), snapshots)
+                        .map_err(|_| "diagnose")?;
+                    Some(bytes)
+                } else {
+                    None
+                };
+                Ok(PreparedFeedback { install, bundle })
+            })();
+            let _ = reply.send(prepared); // dropped: feedback caller ended on shutdown
+            Ok(DeskOut::Silent)
         }
         Job::IndexSync { kind, done } => {
             let (local_shelf, target) = run_index_sync(env, kind);
@@ -1310,13 +1379,13 @@ fn sound_code(sound: Sound) -> &'static str {
     }
 }
 
-fn run_diagnose(
+fn collect_diagnose_snapshots(
     env: &DeskEnv,
     spoken: Vec<String>,
     shown: Vec<String>,
     sound: Sound,
     captions: bool,
-) -> Result<DeskOut, &'static str> {
+) -> Result<[(&'static str, Vec<u8>); 4], &'static str> {
     let (who, keys) = {
         let id = env.identity.lock().unwrap_or_else(PoisonError::into_inner);
         let keys: BTreeMap<&'static str, From> =
@@ -1339,6 +1408,22 @@ fn run_diagnose(
     let water = env.water.now().1;
     let stats = env.root.stats().tally();
     let tasks = env.root.running();
+    Ok([
+        ("about.json", serde_json::to_vec_pretty(&facts).map_err(|_| "diagnose")?),
+        ("water.json", serde_json::to_vec_pretty(&*water).map_err(|_| "diagnose")?),
+        ("stats.json", serde_json::to_vec_pretty(&stats).map_err(|_| "diagnose")?),
+        ("tasks.json", serde_json::to_vec_pretty(&tasks).map_err(|_| "diagnose")?),
+    ])
+}
+
+fn run_diagnose(
+    env: &DeskEnv,
+    spoken: Vec<String>,
+    shown: Vec<String>,
+    sound: Sound,
+    captions: bool,
+) -> Result<DeskOut, &'static str> {
+    let snapshots = collect_diagnose_snapshots(env, spoken, shown, sound, captions)?;
 
     let base = env.config.data.join("diagnose");
     fs::create_dir_all(&base).map_err(|_| "diagnose")?;
@@ -1350,12 +1435,6 @@ fn run_diagnose(
     env.last_diagnose_ms.store(stamp, Ordering::Relaxed);
     let tmp = base.join(format!("{stamp}.tmp"));
     let dest = base.join(stamp.to_string());
-    let snapshots = [
-        ("about.json", serde_json::to_vec_pretty(&facts).map_err(|_| "diagnose")?),
-        ("water.json", serde_json::to_vec_pretty(&*water).map_err(|_| "diagnose")?),
-        ("stats.json", serde_json::to_vec_pretty(&stats).map_err(|_| "diagnose")?),
-        ("tasks.json", serde_json::to_vec_pretty(&tasks).map_err(|_| "diagnose")?),
-    ];
     let metadata_files = snapshots.len() + 2;
     fs::create_dir(&tmp).map_err(|_| "diagnose")?;
     let written = diagnostics::write(&tmp, stamp, &env.config.logs(), snapshots)
@@ -1395,9 +1474,13 @@ fn run_boot(env: &DeskEnv) -> Result<DeskOut, &'static str> {
 
     // Step 1: settings.json
     let t = std::time::Instant::now();
-    let setup = match fs::read(env.config.data.join("settings.json")) {
+    let settings_path = env.config.data.join("settings.json");
+    let settings = fs::read(&settings_path);
+    let first_run = settings.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let setup = match settings {
         Ok(json) => match serde_json::from_slice::<Setup>(&json) {
             Ok(mut setup) => {
+                env.settings_writable.store(true, Ordering::Release);
                 if setup.defaults_v < SETUP_DEFAULTS_VERSION {
                     if setup.defaults_v < 1 {
                         setup.caption.scenes.self_view.always_on_top = true;
@@ -1414,22 +1497,26 @@ fn run_boot(env: &DeskEnv) -> Result<DeskOut, &'static str> {
                 setup
             }
             Err(_) => {
+                env.settings_writable.store(false, Ordering::Release);
+                let _ = crate::rt::durable::backup_corrupt(&settings_path, &json); // dropped: best-effort corrupt settings backup
                 let ms = t.elapsed().as_millis() as u64;
                 warn!("boot.step", step = "settings", code = "settings", ms = ms);
                 boot_say.push("settings");
-                Setup::initial()
+                Setup { error_reporting: Some(false), ..Setup::initial() }
             }
         },
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            env.settings_writable.store(true, Ordering::Release);
             let ms = t.elapsed().as_millis() as u64;
             info!("boot.step", step = "settings", code = "ok", ms = ms);
             Setup::initial()
         }
         Err(_) => {
+            env.settings_writable.store(false, Ordering::Release);
             let ms = t.elapsed().as_millis() as u64;
             warn!("boot.step", step = "settings", code = "settings", ms = ms);
             boot_say.push("settings");
-            Setup::initial()
+            Setup { error_reporting: Some(false), ..Setup::initial() }
         }
     };
     *env.keep_hint.lock().unwrap_or_else(PoisonError::into_inner) = setup.keep;
@@ -1496,7 +1583,7 @@ fn run_boot(env: &DeskEnv) -> Result<DeskOut, &'static str> {
 
     let recover_host = if has_person { host::read_lock(&env.config.data) } else { None };
     Ok(DeskOut::Booted {
-        out: Box::new(BootOut { setup, signed, diagnostics }),
+        out: Box::new(BootOut { setup, signed, diagnostics, first_run }),
         start_create,
         start_claim,
         recover_host,
@@ -1670,7 +1757,17 @@ fn run_sign(
 
     let shelf_by = snap.shelf.as_ref().ok().map(|s| s.by().to_owned());
     Ok((
-        SignedOut { me, shelf_by, handle, rotation_unsaved, local_shelf, refreshed, survey, say },
+        SignedOut {
+            epoch: snap.keys.epoch.clone(),
+            me,
+            shelf_by,
+            handle,
+            rotation_unsaved,
+            local_shelf,
+            refreshed,
+            survey,
+            say,
+        },
         deferred_adopt,
     ))
 }

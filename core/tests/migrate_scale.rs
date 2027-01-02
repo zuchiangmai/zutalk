@@ -620,7 +620,7 @@ async fn scale_175_recordings_migration_with_adoption_topics_queries_idempotency
         ] {
             let reply = app
                 .core
-                .query(Query::Search { query: q.into(), limit: 20 })
+                .query(Query::Search { query: q.into(), limit: 20, tz_offset_min: 0 })
                 .await
                 .expect("search query");
             let QueryValue::Search(res) = reply.value else { panic!("expected Search") };

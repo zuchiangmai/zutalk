@@ -1,7 +1,7 @@
 //! Single-flight, cancellable local inference after recording, isolated from cloud work.
 
 use super::desk::Job;
-use super::local::{ProgressBook, ProgressLane};
+use super::local::{ProgressBook, ProgressLane, writing};
 use super::{Desk, index_path};
 use crate::ai::titles::{LocalTitles, ModelAction, TitleModelStatus};
 use crate::app::core::{Config, Voice};
@@ -205,10 +205,7 @@ impl TitlePool {
         let token = CancellationToken::new();
         jobs.active = Some((task.id.clone(), token.clone()));
         let pool = self.clone();
-        task.progress.set(
-            ProgressLane::Title,
-            Writing { id: task.id.clone(), step: "titling".into(), done: 0, of: 1 },
-        );
+        task.progress.set(ProgressLane::Title, Writing { of: 1, ..writing(&task.id, "titling") });
         self.tree.spawn("job.titles", async move {
             let guard = Finish(pool.clone(), task.id.clone(), task.progress.clone());
             let seq = task.next_seq.fetch_add(1, Ordering::Relaxed);

@@ -2,6 +2,7 @@
 import type { AuthFlow } from "./AuthFlow";
 import type { Device } from "./Device";
 import type { Diagnostics } from "./Diagnostics";
+import type { FeedbackState } from "./FeedbackState";
 import type { From } from "./From";
 import type { HostState } from "./HostState";
 import type { LocalShelf } from "./LocalShelf";
@@ -15,4 +16,8 @@ import type { VenueStatus } from "./VenueStatus";
  * Bounded app state sent whole whenever it changes (`PLAN.md` §2.4, `P2.md` §3.6.1).
  * Anything that grows with recordings or history is fetched through [`Query`], never held here.
  */
-export type State = { version: string, me: string | null, auth: AuthFlow, handle: string | null, rotation_unsaved: boolean, update: string | null, diagnostics: Diagnostics, title_model: TitleModelStatus, title_download_bytes?: number, update_status: UpdateStatus, keys: Array<[string, From]>, left: number | null, quota: Quota | null, setup: Setup, devices: Array<Device>, languages: Array<string>, exporters: Array<string>, host: HostState, unmoved: Array<[string, string]>, local_shelf: LocalShelf, captions: boolean, venue: VenueStatus, };
+export type State = { first_run?: boolean, mic_check?: string, version: string, me: string | null, auth: AuthFlow, handle: string | null, rotation_unsaved: boolean, update: string | null, update_notes?: string, restart_busy: boolean, diagnostics: Diagnostics, feedback: FeedbackState, title_model: TitleModelStatus, title_download_bytes?: number, update_status: UpdateStatus, keys: Array<[string, From]>, left: number | null, quota: Quota | null, setup: Setup, devices: Array<Device>, 
+/**
+ * Whether this system can capture what the computer plays, decided once at start.
+ */
+system_audio: boolean, languages: Array<string>, exporters: Array<string>, host: HostState, unmoved: Array<[string, string]>, local_shelf: LocalShelf, captions: boolean, venue: VenueStatus, };

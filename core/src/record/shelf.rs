@@ -66,6 +66,8 @@ pub struct About {
     pub preview: String, // its first words, for a list
     pub spoken: Vec<String>,
     pub shown: Vec<String>, // the languages its text is given in
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
     pub source: String,
     /// Which transcript is the recording's text: 0 is the live draft, each later take a
     /// whole-session transcription. Lines of other takes stay in the pack, unshown.

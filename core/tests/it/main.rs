@@ -23,8 +23,12 @@ mod city;
 mod clock;
 #[path = "../codec.rs"]
 mod codec;
+#[path = "../durable.rs"]
+mod durable;
 #[path = "../export.rs"]
 mod export;
+#[path = "../find.rs"]
+mod find;
 #[path = "../frame.rs"]
 mod frame;
 #[path = "../fuzz_invariants.rs"]
@@ -47,10 +51,14 @@ mod knowledge;
 mod lang;
 #[path = "../lines.rs"]
 mod lines;
+#[path = "../listen.rs"]
+mod listen;
 #[path = "../live.rs"]
 mod live;
 #[path = "../liveness.rs"]
 mod liveness;
+#[path = "../mic_choice.rs"]
+mod mic_choice;
 #[path = "../migrate.rs"]
 mod migrate;
 #[path = "../migrate_scale.rs"]
@@ -73,16 +81,22 @@ mod retain;
 mod shelf;
 #[path = "../signal.rs"]
 mod signal;
+#[path = "../silence_gate.rs"]
+mod silence_gate;
 #[path = "../stats.rs"]
 mod stats;
 #[path = "../supervise.rs"]
 mod supervise;
+#[path = "../system_audio.rs"]
+mod system_audio;
 #[path = "../takes.rs"]
 mod takes;
 #[path = "../tape.rs"]
 mod tape;
 #[path = "../tape2.rs"]
 mod tape2;
+#[path = "../telemetry.rs"]
+mod telemetry;
 #[path = "../titles.rs"]
 mod titles;
 #[path = "../topic.rs"]
@@ -97,5 +111,7 @@ mod view;
 mod view_scale;
 #[path = "../water.rs"]
 mod water;
+#[path = "../wav_bench.rs"]
+mod wav_bench;
 #[path = "../write.rs"]
 mod write;

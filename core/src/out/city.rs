@@ -18,7 +18,7 @@ use crate::out::audio;
 use crate::record::shelf::{FILING, Recording, Shelf};
 use crate::rt::queue::{self, Full};
 use crate::rt::stats::Counter;
-use crate::rt::supervise::{End, Tree, again};
+use crate::rt::supervise::{End, Tree, again_hurried};
 use reqwest::{
     Client, Response, StatusCode,
     header::{CONTENT_TYPE, DATE},
@@ -27,9 +27,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use zu::{Blob, Cid, Codec, Held, Path, Query, Record, Value};
@@ -97,12 +97,37 @@ const TAPE_RATE_HZ: u32 = 16_000;
 const LV_WINDOW_MS: u32 = 1_000;
 
 /// Progress step emitted while filing a recording to a city archive (`layers.sh`: keeps `out`
-/// independent of `app::proto`).
+/// independent of `app::proto`). While it waits to try again, `step` is the code of what it
+/// waits for and `wait_ms` how long the wait is; otherwise `wait_ms` is zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilingStep {
     pub step: String,
     pub done: u32,
     pub of: u32,
+    pub wait_ms: u64,
+}
+
+/// A filing the person took back before any of it was sent to the city.
+pub const CANCELLED: &str = "city.cancelled";
+/// A filing the person took back once its records had been sent: the city may hold some or all of
+/// them, a request under way may still land, and what it holds is in the open and stays there,
+/// since a city's archive takes no withdrawal from here.
+pub const CANCELLED_SENT: &str = "city.cancelled.sent";
+
+/// What the person may do to a filing under way: take it back (`withdrawn`, then `cancel`), or
+/// ask for its next try now (`hurry`). `cancel` alone ends it without a word, as a removal does.
+#[derive(Clone, Default)]
+pub(crate) struct FileControl {
+    pub cancel: CancellationToken,
+    pub withdrawn: Arc<AtomicBool>,
+    pub hurry: Arc<Notify>,
+}
+
+/// `filing` as it is kept once the person took it back: no audio went whole, and the state says
+/// whether its records had been sent to the city (`reached`).
+pub(crate) fn withdrawn(filing: Filing, reached: bool) -> (&'static str, Filing) {
+    let said = if reached { CANCELLED_SENT } else { CANCELLED };
+    (said, Filing { audio: false, state: said.into(), ..filing })
 }
 /// Audio goes as WAV files of this many ms each, well under what a host takes as one file.
 const PART: u32 = 5 * 60_000;
@@ -813,6 +838,8 @@ impl Filer {
 pub(crate) struct FileGate<'a> {
     pub bg: &'a Arc<Semaphore>,
     pub cancel: &'a CancellationToken,
+    pub withdrawn: &'a AtomicBool,
+    pub hurry: &'a Notify,
     pub seq: u64,
     pub jobs_done: &'a Counter,
     pub jobs_failed: &'a Counter,
@@ -836,7 +863,8 @@ pub async fn file(
 
 /// Like [`file`], acquiring the shared background semaphore per attempt (never held across retry
 /// sleeps), stopping on `gate.cancel`, and returning the updated [`Filing`] for single-writer
-/// `desk` commit without touching `filings.jsonl` off-`desk`.
+/// `desk` commit without touching `filings.jsonl` off-`desk`. A filing the person took back
+/// (`gate.withdrawn`) is returned as [`withdrawn`] keeps it; one cancelled otherwise is `None`.
 pub(crate) async fn file_job(
     tree: &Tree,
     filer: &Filer,
@@ -846,7 +874,7 @@ pub(crate) async fn file_job(
     tell: impl Fn(FilingStep) + Sync,
 ) -> Option<(&'static str, Filing)> {
     let (cancelled, said, filing) = file_inner(tree, filer, id, filing, Some(gate), tell).await;
-    if cancelled { None } else { Some((said, filing)) }
+    if cancelled && !gate.withdrawn.load(Relaxed) { None } else { Some((said, filing)) }
 }
 
 async fn file_inner(
@@ -857,13 +885,17 @@ async fn file_inner(
     gate: Option<FileGate<'_>>,
     tell: impl Fn(FilingStep) + Sync,
 ) -> (bool, &'static str, Filing) {
-    let (signed, sent) = (OnceCell::new(), AtomicUsize::new(0));
+    let (signed, sent, reached) = (OnceCell::new(), AtomicUsize::new(0), AtomicBool::new(false));
     let step = |step: &str, done: usize, of: usize| {
-        tell(FilingStep { step: step.into(), done: done as u32, of: of as u32 })
+        tell(FilingStep { step: step.into(), done: done as u32, of: of as u32, wait_ms: 0 })
     };
     let slot: Mutex<Option<OwnedSemaphorePermit>> = Mutex::new(None);
+    let never_hurried = Notify::new();
+    let hurry = gate.map_or(&never_hurried, |gate| gate.hurry);
     let (signed, sent, step, wanted, slot_ref) = (&signed, &sent, &step, &filing, &slot);
-    let filed = again(
+    let (reached_ref, tell_ref) = (&reached, &tell);
+    let filed = again_hurried(
+        hurry,
         move || async move {
             let held_permit = if let Some(gate) = gate {
                 let wait_at = tokio::time::Instant::now();
@@ -890,6 +922,7 @@ async fn file_inner(
                         sign(tree, filer, id, wanted).await
                     })
                     .await?;
+                reached_ref.store(true, Relaxed);
                 deliver(&filer.http, &origin, &papers.held).await?;
                 let tell = |n| step("filing", n, papers.texts.len());
                 texts(&filer.http, &origin, &papers.texts, &tell).await?;
@@ -908,9 +941,6 @@ async fn file_inner(
             } else {
                 attempt.await
             };
-            if let Err(End::Retry(code)) = attempt {
-                step(code, 0, 0); // what it waits for
-            }
             if let (Some(gate), Some((permit, started))) = (gate, held_permit) {
                 let ms = started.elapsed().as_millis() as u64;
                 match &attempt {
@@ -945,6 +975,7 @@ async fn file_inner(
         |why, wait_ms, n| {
             warn!("job.again", kind = "file", why = why, wait_ms = wait_ms, n = n);
             let _ = slot_ref.lock().unwrap_or_else(PoisonError::into_inner).take(); // dropped: release gate before sleeping
+            tell_ref(FilingStep { step: why.into(), done: 0, of: 0, wait_ms });
         },
     );
     let (cancelled, said) = if let Some(gate) = gate {
@@ -962,10 +993,14 @@ async fn file_inner(
             Err(End::Retry(code) | End::Fatal(code)) => (false, code),
         }
     };
+    if cancelled {
+        let (said, filing) = withdrawn(filing, reached.load(Relaxed));
+        return (true, said, filing);
+    }
     // Audio went only if there was some to go.
     filing.audio &= signed.get().is_none_or(|(_, named)| !named.is_empty());
     filing.state = said.into();
-    (cancelled, said, filing)
+    (false, said, filing)
 }
 
 /// Whether the event at `path` is still in the calendar: its record is there, not removed.

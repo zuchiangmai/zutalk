@@ -6,6 +6,7 @@
 use crate::capture::{Book, Entered};
 use crate::hear::{Hear, Out};
 use crate::line::Line;
+use crate::tap::{Feed, Tap};
 use crate::{Id, Level, error, info, warn};
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -86,6 +87,8 @@ pub(crate) struct Sink {
     /// Lines the writer has handed to the file, as of its last flush.
     flushed: Mutex<u64>,
     turned: Condvar,
+    /// Where lines that may be reported also go, once someone has asked for them.
+    feed: OnceLock<Feed>,
 }
 
 impl Sink {
@@ -94,9 +97,12 @@ impl Sink {
             return;
         }
         self.refused.fetch_add(refused, Ordering::Relaxed);
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (seq, t_ms) = (self.seq.fetch_add(1, Ordering::Relaxed) + 1, wall_ms());
+        if let Some(feed) = self.feed.get() {
+            feed.offer(line, t_ms, seq);
+        }
         // Full: this line is lost, counted, and said by the writer before its next.
-        match self.tx.try_send(Msg::Line(line.json(wall_ms(), seq))) {
+        match self.tx.try_send(Msg::Line(line.json(t_ms, seq))) {
             Ok(()) => self.sent.fetch_add(1, Ordering::Release),
             Err(_) => self.overflowed.fetch_add(1, Ordering::Relaxed),
         };
@@ -288,6 +294,7 @@ fn start(
         closed: AtomicBool::new(false),
         flushed: Mutex::new(0),
         turned: Condvar::new(),
+        feed: OnceLock::new(),
     });
     let writer = Writer {
         dir: dir.into(),
@@ -311,6 +318,15 @@ fn start(
 pub struct Guard {
     sink: Arc<Sink>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl Guard {
+    /// The reading end of what this log may report (`TELEMETRY`): from now on every such line
+    /// is also offered to it. Given once; `None` after.
+    pub fn tap(&self) -> Option<Tap> {
+        let (feed, tap) = Tap::open();
+        self.sink.feed.set(feed).is_ok().then_some(tap)
+    }
 }
 
 impl Drop for Guard {
@@ -409,14 +425,24 @@ fn hook() {
     }));
 }
 
-/// A source path a line may hold: this workspace's are relative already; another crate's is
-/// absolute, through the home folder and so a user's name, and keeps its last two parts.
+/// A source path a line may hold: workspace paths stay relative; absolute paths keep at most
+/// their last two parts, dropping the parent segment whenever it sits directly under `Users` or
+/// `home` so an OS username never enters logs.
 fn source(file: &str) -> String {
     let file = file.replace('\\', "/");
     let absolute = file.starts_with('/') || file.as_bytes().get(1) == Some(&b':');
     if !absolute {
         return file;
     }
-    let parts: Vec<&str> = file.rsplit('/').take(2).collect();
-    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+    let segments: Vec<&str> = file.split('/').filter(|part| !part.is_empty()).collect();
+    match segments.as_slice() {
+        [.., root, _user, leaf]
+            if root.eq_ignore_ascii_case("users") || root.eq_ignore_ascii_case("home") =>
+        {
+            (*leaf).to_owned()
+        }
+        [.., parent, leaf] => format!("{parent}/{leaf}"),
+        [leaf] => (*leaf).to_owned(),
+        [] => String::new(),
+    }
 }

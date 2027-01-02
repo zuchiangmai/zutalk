@@ -1,14 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { Session } from '$proto/Session';
-import {
-  clock,
-  go,
-  leaveSettings,
-  shortDid,
-  t,
-  useQuery,
-  type Route,
-} from '../bus';
+import { clock, go, leaveSettings, t, useQuery, type Route } from '../bus';
 import { Icon, type IconName } from '../ds/icons';
 
 export type SettingsSidebarProps = {
@@ -18,9 +10,6 @@ export type SettingsSidebarProps = {
   topicsCount: number;
   liveOutbound: boolean;
   hasUpdate: boolean;
-  version: string | null;
-  me: string | null;
-  handle: string | null;
   venueEnabled?: boolean;
   onGo: (route: Route) => void;
   onBack: () => void;
@@ -44,15 +33,11 @@ export function SettingsSidebar({
   topicsCount,
   liveOutbound,
   hasUpdate,
-  version,
-  me,
-  handle,
   venueEnabled = false,
   onGo,
   onBack,
 }: SettingsSidebarProps) {
-  const activeSection = route.page === 'settings' ? (route.section ?? 'account') : null;
-  const accountBadge = me ? (handle ? `@${handle}` : shortDid(me)) : t('identity.local');
+  const activeSection = route.page === 'settings' ? (route.section ?? 'general') : null;
 
   const navigation = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -71,26 +56,18 @@ export function SettingsSidebar({
 
   const items: NavEntry[] = [
     {
-      key: 'account',
-      label: t('s.identity'),
-      icon: 'users',
-      target: { page: 'settings', section: 'account' },
-      active: activeSection === 'account',
-      badge: accountBadge,
-    },
-    {
-      key: 'quota',
-      label: t('settings.quota_section'),
-      icon: 'sparkles',
-      target: { page: 'settings', section: 'quota' },
-      active: activeSection === 'quota',
-    },
-    {
       key: 'general',
       label: t('settings.nav.general'),
-      icon: 'settings',
+      icon: 'sliders',
       target: { page: 'settings', section: 'general' },
       active: activeSection === 'general',
+    },
+    {
+      key: 'account',
+      label: t('settings.account_group'),
+      icon: 'user',
+      target: { page: 'settings', section: 'account' },
+      active: activeSection === 'account' || activeSection === 'quota',
     },
     {
       key: 'captions',
@@ -108,6 +85,14 @@ export function SettingsSidebar({
       badge: topicsCount > 0 ? String(topicsCount) : null,
     },
     {
+      key: 'venue',
+      label: t('settings.nav.venue'),
+      icon: 'location',
+      target: { page: 'settings', section: 'venue' },
+      active: activeSection === 'venue',
+      badge: venueEnabled ? t('venue.on') : null,
+    },
+    {
       key: 'outbound',
       label: t('outbound.title'),
       icon: 'broadcast',
@@ -116,17 +101,9 @@ export function SettingsSidebar({
       dot: liveOutbound ? 'out' : null,
     },
     {
-      key: 'venue',
-      label: t('settings.nav.venue'),
-      icon: 'mic',
-      target: { page: 'settings', section: 'venue' },
-      active: activeSection === 'venue',
-      badge: venueEnabled ? t('venue.on') : null,
-    },
-    {
       key: 'system',
       label: t('settings.nav.system'),
-      icon: 'activity',
+      icon: 'info',
       target: { page: 'settings', section: 'system' },
       active: activeSection === 'system',
       dot: hasUpdate ? 'update' : null,
@@ -136,9 +113,14 @@ export function SettingsSidebar({
   return (
     <aside className="side settings-side" aria-label={t('nav.settings')}>
       <div className="settings-side-head">
-        <button type="button" className="settings-back-btn" onClick={onBack}>
-          <Icon name="chevron-left" size="s" />
-          <span>{t('identity.back')}</span>
+        <button
+          type="button"
+          className="settings-back-btn"
+          onClick={onBack}
+          aria-label={t('identity.back')}
+          title={t('identity.back')}
+        >
+          <Icon name="chevron-left" />
         </button>
         <h2 className="settings-side-title">{t('nav.settings')}</h2>
       </div>
@@ -152,7 +134,7 @@ export function SettingsSidebar({
             aria-current={item.active ? 'page' : undefined}
             onClick={() => onGo(item.target)}
           >
-            <Icon name={item.icon} size="s" />
+            <Icon name={item.icon} />
             <span className="settings-nav-label">{item.label}</span>
             {item.badge && <span className="settings-nav-meta">{item.badge}</span>}
             {item.dot === 'update' && <span className="side-update-dot" aria-hidden="true" />}
@@ -161,24 +143,17 @@ export function SettingsSidebar({
         ))}
       </nav>
 
-      <div className="side-foot">
-        {session && (
-          <button
-            type="button"
-            className="row on"
-            onClick={() => onGo({ page: 'live' })}
-          >
+      {session && (
+        <div className="side-foot">
+          <button type="button" className="row on" onClick={() => onGo({ page: 'live' })}>
             <span className="row-t">{session.event_title || t('nav.live')}</span>
             <span className="row-m">
               <span className={`dot${session.status.is === 'Paused' ? '' : ' live'}`} />
               <span className="num">{clock(liveElapsedMs)}</span>
             </span>
           </button>
-        )}
-        {version && (
-          <div className="settings-side-ver num">v{version}</div>
-        )}
-      </div>
+        </div>
+      )}
     </aside>
   );
 }
@@ -190,9 +165,6 @@ export function SettingsSidebarConnected({
   liveElapsedMs,
   liveOutbound,
   hasUpdate,
-  version,
-  me,
-  handle,
   venueEnabled,
 }: Omit<SettingsSidebarProps, 'topicsCount' | 'onGo' | 'onBack'>) {
   const topicsQuery = useQuery({ view: 'Topics' });
@@ -206,9 +178,6 @@ export function SettingsSidebarConnected({
       topicsCount={topicsCount}
       liveOutbound={liveOutbound}
       hasUpdate={hasUpdate}
-      version={version}
-      me={me}
-      handle={handle}
       venueEnabled={venueEnabled}
       onGo={go}
       onBack={leaveSettings}

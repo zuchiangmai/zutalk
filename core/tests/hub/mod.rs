@@ -240,6 +240,29 @@ impl App {
         timeout(Duration::from_secs(20), wait).await.expect("it came in time")
     }
 
+    /// Waits for `code` said about recording `id`, as the interface hears `Event::About`.
+    pub async fn notice_about(&mut self, code: &str, id: &str) {
+        let wait = async {
+            loop {
+                let (_, notices) = self.outlet.said.now();
+                let first = notices.next.saturating_sub(notices.codes.len() as u64);
+                if self.said_at < first {
+                    self.said_at = first;
+                }
+                while self.said_at < notices.next {
+                    let idx = (self.said_at - first) as usize;
+                    self.said_at += 1;
+                    if notices.codes[idx] == code {
+                        assert_eq!(notices.about.get(idx).map(String::as_str), Some(id));
+                        return;
+                    }
+                }
+                self.outlet.said.next().await.expect("the core runs");
+            }
+        };
+        timeout(Duration::from_secs(20), wait).await.expect("it came in time")
+    }
+
     pub async fn query(&self, q: Query) -> Result<QueryReply, &'static str> {
         self.core.query(q).await
     }
@@ -286,7 +309,7 @@ impl App {
     pub async fn search(&self, q: &str) -> SearchResult {
         match self
             .core
-            .query(Query::Search { query: q.into(), limit: 200 })
+            .query(Query::Search { query: q.into(), limit: 200, tz_offset_min: 0 })
             .await
             .expect("search query")
             .value

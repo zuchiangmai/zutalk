@@ -1,11 +1,13 @@
 import {
   useEffect,
+  useId,
   useRef,
   useState,
   type ButtonHTMLAttributes,
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { t } from '../bus/words';
 
 /** Armed inline confirmation resets to idle after 4 s to prevent accidental destructive taps (P3.md §3.4). */
 export const CONFIRM_ARM_TIMEOUT_MS = 4_000;
@@ -86,17 +88,19 @@ export type SegOption<T extends string> = { value: T; label: string };
 
 export type SegProps<T extends string> = {
   options: readonly SegOption<T>[];
-  value: T;
+  disabled?: boolean;
+  value: T | null;
   onChange: (value: T) => void;
   ariaLabel?: string;
 };
 
-export function Seg<T extends string>({ options, value, onChange, ariaLabel }: SegProps<T>) {
+export function Seg<T extends string>({ options, value, onChange, ariaLabel, disabled }: SegProps<T>) {
   return (
     <span className="seg" role="group" aria-label={ariaLabel}>
       {options.map((opt) => (
         <button
           key={opt.value}
+          disabled={disabled}
           type="button"
           className={`seg-i${opt.value === value ? ' on' : ''}`}
           aria-pressed={opt.value === value}
@@ -203,6 +207,13 @@ type LanguagePickerMenuProps = {
 
 /** Searchable popup menu for choosing from 60+ speech and translation languages. */
 export function LanguagePickerMenu({ items, searchLabel, onSelect, onClose }: LanguagePickerMenuProps) {
+  const listId = useId();
+  const searchable = items.length > 5;
+  const trigger = useRef<HTMLElement | null>(null);
+  const select = (code: string) => {
+    trigger.current?.focus();
+    onSelect(code);
+  };
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -228,6 +239,8 @@ export function LanguagePickerMenu({ items, searchLabel, onSelect, onClose }: La
   }, [needle, items.length]);
 
   useEffect(() => {
+    trigger.current = menuRef.current?.parentElement?.querySelector<HTMLButtonElement>('button.add')
+      ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     if (inputRef.current) {
       inputRef.current.focus();
     } else {
@@ -238,14 +251,15 @@ export function LanguagePickerMenu({ items, searchLabel, onSelect, onClose }: La
   useEffect(() => {
     const onPointerDown = (e: Event) => {
       const target = e.target;
-      if (menuRef.current && target instanceof Node && !menuRef.current.contains(target)) {
+      if (menuRef.current && target instanceof Node && !menuRef.current.contains(target) && !trigger.current?.contains(target)) {
         onCloseRef.current?.();
       }
     };
     const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         e.stopPropagation();
+        trigger.current?.focus();
         onCloseRef.current?.();
       }
     };
@@ -261,43 +275,35 @@ export function LanguagePickerMenu({ items, searchLabel, onSelect, onClose }: La
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      if (filtered.length > 0) {
-        const next = (safeIdx + 1) % filtered.length;
-        setActiveIdx(next);
-        itemRefs.current[next]?.scrollIntoView?.({ block: 'nearest' });
-      }
-      return;
-    }
-    if (e.key === 'ArrowUp') {
+      if (!filtered.length) return;
+      const next = (safeIdx + (e.key === 'ArrowDown' ? 1 : -1) + filtered.length) % filtered.length;
+      setActiveIdx(next);
+      if (!searchable) itemRefs.current[next]?.focus();
+      itemRefs.current[next]?.scrollIntoView?.({ block: 'nearest' });
+    } else if (e.key === 'Enter' && searchable && filtered[safeIdx]) {
       e.preventDefault();
-      if (filtered.length > 0) {
-        const next = (safeIdx - 1 + filtered.length) % filtered.length;
-        setActiveIdx(next);
-        itemRefs.current[next]?.scrollIntoView?.({ block: 'nearest' });
-      }
-      return;
-    }
-    if (e.key === 'Enter' && safeIdx >= 0 && filtered[safeIdx]) {
-      e.preventDefault();
-      onSelect(filtered[safeIdx].code);
-      return;
-    }
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose?.();
+      select(filtered[safeIdx].code);
     }
   };
 
   return (
-    <div ref={menuRef} className="pop menu lang-menu" role="menu" onKeyDown={handleKeyDown}>
-      {items.length > 5 && (
+    <div ref={menuRef} className="pop menu lang-menu" onKeyDown={handleKeyDown}
+      onBlur={e => {
+        if (e.relatedTarget instanceof Node && !e.currentTarget.contains(e.relatedTarget)
+          && !trigger.current?.contains(e.relatedTarget)) onCloseRef.current?.();
+      }}>
+      {searchable && (
         <div className="lang-menu-search">
           <input
             ref={inputRef}
             type="search"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls={listId}
+            aria-activedescendant={safeIdx < 0 ? undefined : listId + '-' + safeIdx}
             className="field"
             aria-label={searchLabel}
             placeholder={searchLabel}
@@ -306,7 +312,8 @@ export function LanguagePickerMenu({ items, searchLabel, onSelect, onClose }: La
           />
         </div>
       )}
-      <div className="lang-menu-list">
+      {!filtered.length && <div className="lang-menu-empty" role="status">{t('lang.no_results')}</div>}
+      <div id={listId} className="lang-menu-list" role={searchable ? 'listbox' : 'menu'} aria-label={searchLabel}>
         {filtered.map((item, idx) => (
           <button
             key={item.code}
@@ -314,12 +321,15 @@ export function LanguagePickerMenu({ items, searchLabel, onSelect, onClose }: La
               itemRefs.current[idx] = el;
             }}
             type="button"
-            role="menuitem"
+            id={listId + '-' + idx}
+            role={searchable ? 'option' : 'menuitem'}
+            aria-selected={searchable ? idx === safeIdx : undefined}
+            tabIndex={!searchable && idx === safeIdx ? 0 : -1}
             className={`menu-i${idx === safeIdx ? ' on' : ''}`}
             lang={item.code}
             dir="auto"
-            onMouseEnter={() => setActiveIdx(idx)}
-            onClick={() => onSelect(item.code)}
+            onMouseEnter={() => searchable && setActiveIdx(idx)}
+            onClick={() => select(item.code)}
           >
             <span>{item.nativeName}</span>
             {item.localizedName !== item.nativeName && (

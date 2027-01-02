@@ -4,6 +4,9 @@
 
 mod cloud;
 mod desk;
+
+/// End the optional local meter after thirty seconds even if the window disappears.
+const MIC_CHECK_MS: u64 = 30_000;
 mod local;
 mod titling;
 use self::titling::{TitlePool, TitleTask};
@@ -30,7 +33,7 @@ use crate::id::identity::{self, PendingSignIn};
 use crate::id::keys::{self, Chain, Ours, SIGN_IN_WAIT_MS, Secret, Service, SignIn, Who};
 use crate::knowledge::topic::{self, Topic};
 use crate::live::frame::Frame;
-use crate::out::city::{self, CitySpace, FileGate, Filer, Filing};
+use crate::out::city::{self, CitySpace, FileControl, FileGate, Filer, Filing};
 use crate::out::host::{self, Write};
 use crate::out::venue::{VENUE_SPOOL_DIR, VenueCmd, VenueConfigure, VenueHandle, VenuePorts};
 use crate::record::migrate;
@@ -76,6 +79,12 @@ const IMPORT_PROGRESS_BLOCKS: u64 = 10;
 pub const DIAGNOSE_KEPT_DIRS: usize = 3;
 /// Most recent rotated `*.jsonl` log files copied into one diagnose bundle (`P1.md` §3.13.6).
 pub const DIAGNOSE_LOG_FILES: usize = 2;
+/// Largest diagnostics ZIP accepted by `/v1/feedback` (matches server `BUNDLE_MAX_BYTES`).
+pub const FEEDBACK_BUNDLE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// HTTP timeout for uploading one piece of user feedback and its optional diagnostics ZIP.
+const FEEDBACK_TIMEOUT_MS: u64 = 30_000;
+/// Length of a feedback receipt returned by the server.
+const FEEDBACK_RECEIPT_CHARS: usize = 8;
 
 /// Safe summary written to `about.json` inside a diagnose bundle (`P1.md` §3.13.6).
 /// Constructed field by field from numbers, booleans, and static or plain-checked codes — never
@@ -210,6 +219,7 @@ pub(crate) struct Survey {
 
 /// Complete result of switching the signing identity on `desk` (carries no keys).
 pub(crate) struct SignedOut {
+    pub epoch: Arc<()>,
     pub me: Option<String>,
     pub shelf_by: Option<String>,
     pub handle: Option<String>,
@@ -222,6 +232,7 @@ pub(crate) struct SignedOut {
 
 /// Complete result of booting the core on `desk` (carries no keys or device names).
 pub(crate) struct BootOut {
+    pub first_run: bool,
     pub setup: Setup,
     pub signed: SignedOut,
     pub diagnostics: crate::app::diagnostics::Diagnostics,
@@ -229,6 +240,7 @@ pub(crate) struct BootOut {
 
 /// Result of updating an own service key on `desk`.
 pub(crate) struct OwnKeyOut {
+    pub restart_captions: bool,
     pub keys: Vec<(String, From)>,
     pub left: Option<u64>,
     pub survey: Option<Survey>,
@@ -570,17 +582,21 @@ impl Drop for ImportSlotGuard {
     }
 }
 
+/// The filings under way or waiting their turn, by recording id: each with the epoch the hub gave
+/// it and what the person may do to it.
+pub(crate) type FileControls = Arc<Mutex<BTreeMap<String, (u64, FileControl)>>>;
+
 struct FileJob {
     id: String,
     epoch: u64,
     seq: u64,
     filing: Filing,
     filer: Filer,
-    cancel: CancellationToken,
+    control: FileControl,
     tree: Tree,
     file_bg: Arc<Semaphore>,
     progress: Arc<ProgressBook>,
-    file_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    file_cancels: FileControls,
     index_sync: IndexSync,
     results: Tx<Msg>,
     jobs_done: Counter,
@@ -598,6 +614,13 @@ struct FilePool {
 }
 
 impl FilePool {
+    /// Takes the job of `id` out of the queue if it has not started.
+    fn take(&self, id: &str) -> Option<FileJob> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = state.queue.iter().position(|job| job.id == id)?;
+        state.queue.remove(at)
+    }
+
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit: limit.max(1),
@@ -618,7 +641,7 @@ impl FilePool {
                     state.queue.clear();
                     break;
                 }
-                if next.cancel.is_cancelled() {
+                if next.control.cancel.is_cancelled() {
                     let mut guard =
                         next.file_cancels.lock().unwrap_or_else(PoisonError::into_inner);
                     if guard.get(&next.id).is_some_and(|(e, _)| *e == next.epoch) {
@@ -655,7 +678,7 @@ impl FilePool {
                     state.queue.clear();
                     break;
                 }
-                if next.cancel.is_cancelled() {
+                if next.control.cancel.is_cancelled() {
                     let mut guard =
                         next.file_cancels.lock().unwrap_or_else(PoisonError::into_inner);
                     if guard.get(&next.id).is_some_and(|(e, _)| *e == next.epoch) {
@@ -679,7 +702,7 @@ struct FileGuard {
     pool: Arc<FilePool>,
     id: String,
     epoch: u64,
-    cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    cancels: FileControls,
     progress: Arc<ProgressBook>,
 }
 
@@ -706,26 +729,30 @@ fn spawn_file_task(pool: Arc<FilePool>, job: FileJob) {
             cancels: job.file_cancels,
             progress: job.progress.clone(),
         };
-        if job.cancel.is_cancelled() {
-            let sent =
-                job.results.send(Msg::Filed { id: job.id, epoch: job.epoch, said: None }).await;
-            let _ = sent; // dropped: the hub has ended
-            return;
-        }
         let gate = FileGate {
             bg: &job.file_bg,
-            cancel: &job.cancel,
+            cancel: &job.control.cancel,
+            withdrawn: &job.control.withdrawn,
+            hurry: &job.control.hurry,
             seq: job.seq,
             jobs_done: &job.jobs_done,
             jobs_failed: &job.jobs_failed,
         };
         let file_id = job.id.clone();
         let progress_cb = job.progress.clone();
-        let outcome = city::file_job(&job.tree, &job.filer, &job.id, job.filing, gate, |s| {
-            let w = Writing { id: file_id.clone(), step: s.step, done: s.done, of: s.of };
-            progress_cb.set(ProgressLane::File, w);
-        })
-        .await;
+        let outcome = if !job.control.cancel.is_cancelled() {
+            city::file_job(&job.tree, &job.filer, &job.id, job.filing, gate, |s| {
+                let retry_at_ms = (s.wait_ms > 0).then(|| now() + s.wait_ms as i64);
+                let w =
+                    Writing { done: s.done, of: s.of, retry_at_ms, ..writing(&file_id, &s.step) };
+                progress_cb.set(ProgressLane::File, w);
+            })
+            .await
+        } else if job.control.withdrawn.load(Ordering::Relaxed) {
+            Some(city::withdrawn(job.filing, false))
+        } else {
+            None
+        };
         let said = match outcome {
             Some((said, updated_filing)) => {
                 match job
@@ -836,7 +863,7 @@ fn spawn_import_task(pool: Arc<ImportPool>, job: ImportJob) {
                         let done = (blocks * u64::from(BLOCK_MS)).min(u64::from(u32::MAX)) as u32;
                         decode_progress.set(
                             ProgressLane::Import,
-                            Writing { id: decode_id.clone(), step: "decoding".into(), done, of: 0 },
+                            Writing { done, ..writing(&decode_id, "decoding") },
                         );
                     }
                 });
@@ -1013,6 +1040,7 @@ pub(crate) struct Work {
     frame: Reading<Frame>,
     frame_reg: Register<Frame>,
     level_reg: Register<SoundLevel>,
+    mic_check: Option<(Arc<()>, CancellationToken)>,
     identity: Arc<Mutex<Identity>>,
     signing: Arc<Mutex<Option<CancellationToken>>>,
     pending_signin: Arc<Mutex<Option<PendingSignIn>>>,
@@ -1026,7 +1054,7 @@ pub(crate) struct Work {
     title_bg: Arc<TitlePool>,
     import_cancels: ImportCancelMap,
     refine_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
-    file_cancels: Arc<Mutex<BTreeMap<String, (u64, CancellationToken)>>>,
+    file_cancels: FileControls,
     next_seq: Arc<AtomicU64>,
     host_live: Arc<Mutex<Option<ActiveHost>>>,
     host_busy: Register<bool>,
@@ -1038,11 +1066,29 @@ pub(crate) struct Work {
     warm_target: Arc<AtomicUsize>,
     warm_busy: Arc<AtomicBool>,
     venue: Arc<Mutex<Option<VenueHandle>>>,
+    telemetry_reset: Register<u64>,
+    feedback_origin: String,
     jobs_done: Counter,
     jobs_failed: Counter,
 }
 
 impl Work {
+    pub(crate) fn live_balance(&self, epoch: &Arc<()>) -> Option<(u64, crate::id::quota::Quota)> {
+        let keys = self.identity.try_lock().ok()?.keys.clone();
+        if !Arc::ptr_eq(epoch, &keys.epoch) {
+            return None;
+        }
+        let quota = keys.quota().filter(|q| q.live_intent)?;
+        Some((keys.left()?, quota))
+    }
+
+    pub(crate) fn sync_current_limit(&self, epoch: &Arc<()>) {
+        let snap = snapshot(&self.identity);
+        if Arc::ptr_eq(epoch, &snap.keys.epoch) {
+            sync_refine_limit(&self.refine_bg, &snap.keys);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: Arc<Config>,
@@ -1058,6 +1104,8 @@ impl Work {
         water: Reading<Water>,
         host_busy: Register<bool>,
         recording_busy: Register<bool>,
+        telemetry_reset: Register<u64>,
+        feedback_origin: String,
     ) -> Self {
         let frame = frame_reg.read();
         let stats = tree.stats();
@@ -1108,6 +1156,7 @@ impl Work {
             water,
             started_at: std::time::Instant::now(),
             last_diagnose_ms: AtomicU64::new(0),
+            settings_writable: AtomicBool::new(true),
         });
 
         let deliver_cfg = config.clone();
@@ -1197,6 +1246,7 @@ impl Work {
                                 });
                                 let _ = sent_id; // dropped: venue command queue shutting down
                             }
+                            let _ = results.send(Msg::Booted(out)).await; // dropped: the hub has ended
                             if let Some(adopt_task) = deferred_adopt {
                                 let desk = desk_holder
                                     .lock()
@@ -1262,7 +1312,6 @@ impl Work {
                                     &jobs_done,
                                     &jobs_failed,
                                     snap.keys.clone(),
-                                    refine_bg.clone(),
                                     token,
                                     results.clone(),
                                 );
@@ -1274,7 +1323,6 @@ impl Work {
                                     &jobs_failed,
                                     ours,
                                     snap.keys.clone(),
-                                    refine_bg.clone(),
                                     results.clone(),
                                     false,
                                 );
@@ -1288,11 +1336,11 @@ impl Work {
                                     http,
                                     config.directory.clone(),
                                     ours.me.did,
+                                    snap.keys.epoch.clone(),
                                     shelf.root().to_path_buf(),
                                     results.clone(),
                                 );
                             }
-                            let _ = results.send(Msg::Booted(out)).await; // dropped: the hub has ended
                         }
                         Ok(DeskOut::Signed { out, start_claim, recover_host, deferred_adopt }) => {
                             let snap = snapshot(&identity);
@@ -1306,6 +1354,7 @@ impl Work {
                                 });
                                 let _ = sent_id; // dropped: venue command queue shutting down
                             }
+                            let _ = results.send(Msg::Signed(Ok(*out))).await; // dropped: the hub has ended
                             if let Some(adopt_task) = deferred_adopt {
                                 let desk = desk_holder
                                     .lock()
@@ -1352,7 +1401,6 @@ impl Work {
                                     &jobs_done,
                                     &jobs_failed,
                                     snap.keys.clone(),
-                                    refine_bg.clone(),
                                     token,
                                     results.clone(),
                                 );
@@ -1364,7 +1412,6 @@ impl Work {
                                     &jobs_failed,
                                     ours,
                                     snap.keys.clone(),
-                                    refine_bg.clone(),
                                     results.clone(),
                                     false,
                                 );
@@ -1378,11 +1425,11 @@ impl Work {
                                     http,
                                     config.directory.clone(),
                                     ours.me.did,
+                                    snap.keys.epoch.clone(),
                                     shelf.root().to_path_buf(),
                                     results.clone(),
                                 );
                             }
-                            let _ = results.send(Msg::Signed(Ok(out))).await; // dropped: the hub has ended
                         }
                         Ok(DeskOut::Refreshed(refreshed)) => {
                             let _ = results.send(Msg::Refreshed(Ok(refreshed))).await; // dropped: the hub has ended
@@ -1407,14 +1454,12 @@ impl Work {
                         Ok(DeskOut::OwnKey(out)) => {
                             let snap = snapshot(&identity);
                             sync_refine_limit(&refine_bg, &snap.keys);
-                            if let Some(ref v) =
-                                *venue.lock().unwrap_or_else(PoisonError::into_inner)
+                            if out.restart_captions
+                                && let Some(ref v) =
+                                    *venue.lock().unwrap_or_else(PoisonError::into_inner)
+                                && let Err(code) = v.offer(VenueCmd::RestartCaptions)
                             {
-                                let sent_id = v.offer(VenueCmd::SetIdentity {
-                                    me: snap.ours.as_ref().map(|o| o.me.clone()),
-                                    keys: snap.keys.clone(),
-                                });
-                                let _ = sent_id; // dropped: venue command queue shutting down
+                                warn!("venue.captions", code = code);
                             }
                             let _ = results.send(Msg::OwnKeyDone(Ok(out))).await; // dropped: the hub has ended
                         }
@@ -1458,6 +1503,7 @@ impl Work {
             frame,
             frame_reg,
             level_reg,
+            mic_check: None,
             identity,
             signing,
             pending_signin,
@@ -1483,6 +1529,8 @@ impl Work {
             warm_target: Arc::new(AtomicUsize::new(0)),
             warm_busy: Arc::new(AtomicBool::new(false)),
             venue,
+            telemetry_reset,
+            feedback_origin,
             jobs_done,
             jobs_failed,
         }
@@ -1558,6 +1606,11 @@ impl Work {
                 }
             }
         });
+    }
+
+    /// Whether this system can capture what the computer plays, as the core was started.
+    pub(crate) fn system_audio(&self) -> bool {
+        self.config.system_audio
     }
 
     pub(crate) fn save_setup(&self, setup: Setup) -> Result<(), &'static str> {
@@ -1773,7 +1826,6 @@ impl Work {
             &self.jobs_failed,
             ours,
             snap.keys,
-            self.refine_bg.clone(),
             self.results.clone(),
             true,
         );
@@ -1785,7 +1837,13 @@ impl Work {
         keep: Option<u32>,
         busy: Vec<String>,
     ) -> Result<(), &'static str> {
-        self.desk.offer(Job::SignOut { keep, busy }).map(|_| ())
+        let keys = snapshot(&self.identity).keys;
+        self.desk.offer(Job::SignOut { keep, busy })?;
+        self.warm_target.store(0, Ordering::Release);
+        self.root.spawn("signout.warm", async move {
+            keys.retire_idle_warm().await;
+        });
+        Ok(())
     }
 
     pub(crate) fn discard_local(&self) -> Result<(), &'static str> {
@@ -1840,6 +1898,61 @@ impl Work {
         self.views.invalidate(ViewKind::Calendar, None);
     }
 
+    pub(crate) fn end_mic_check(&mut self, expected: Option<&Arc<()>>) -> bool {
+        let Some((id, cancel)) = &self.mic_check else { return false };
+        if expected.is_some_and(|e| !Arc::ptr_eq(e, id)) {
+            return false;
+        }
+        cancel.cancel();
+        self.mic_check = None;
+        self.level_reg.set(SoundLevel::default());
+        true
+    }
+
+    pub(crate) fn check_mic(&mut self, device: Option<String>) {
+        let cancel = CancellationToken::new();
+        let id = Arc::new(());
+        self.mic_check = Some((id.clone(), cancel.clone()));
+        let hear = self.config.hear.clone();
+        let tree = self.tree.clone();
+        let level = self.level_reg.clone();
+        let results = self.results.clone();
+        self.tree.spawn("capture.check", async move {
+            if cancel.is_cancelled() { return; }
+            let (end, done) = oneshot::channel();
+            let mut end = Some(end);
+            let active = cancel.clone();
+            let capture = hear(audio::Source::Mic { device }, crate::app::proto::Quality::Meeting.format(),
+                Box::new(move |block| {
+                    let reading = SoundLevel::of(&block.pcm);
+                    if !active.is_cancelled() { level.set(reading); }
+                }),
+                Box::new(move |notice| {
+                    if let Some(end) = end.take() {
+                        let error = match notice {
+                            audio::Notice::Restarted(c) | audio::Notice::Fatal(c) => Some(c),
+                            audio::Notice::Ended => None,
+                        };
+                        let _ = end.send(error); // dropped: the preview was already closed
+                    }
+                }), tree.stats());
+            let error = match capture {
+                Ok(hearing) => {
+                    let result = tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tree.cancelled() => return,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(MIC_CHECK_MS)) => None,
+                        notice = done => notice.ok().flatten(),
+                    };
+                    drop(hearing);
+                    result
+                }
+                Err(e) => Some(code(e)),
+            };
+            let _ = results.send(Msg::MicEnded(id,error)).await; // dropped: the hub shut down
+        });
+    }
+
     fn ensure_venue(&self) -> VenueHandle {
         let mut guard = self.venue.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ref existing) = *guard {
@@ -1861,7 +1974,7 @@ impl Work {
                     let _ = venue_results.offer(Msg::VenueStatus(Box::new(status))); // dropped: coalesced on next status tick if hub mail is full
                 }),
                 on_level: Arc::new(move |peak, rms| {
-                    venue_level.set(SoundLevel { peak, rms, at_ms: None });
+                    venue_level.set(SoundLevel { peak, rms, at_ms: None, sub_rms: None });
                 }),
                 on_notice: Arc::new(move |c| {
                     venue_said.say(c);
@@ -2370,6 +2483,104 @@ impl Work {
         self.desk.offer(Job::Diagnose { spoken, shown, sound, captions }).map(|_| ())
     }
 
+    pub(crate) fn copy_text(&self, text: String) -> Result<(), &'static str> {
+        self.desk.offer(Job::CopyText { text }).map(|_| ())
+    }
+
+    pub(crate) fn reset_telemetry_id(&self) {
+        self.telemetry_reset.change(|n| Some(n.wrapping_add(1)));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_feedback(
+        &self,
+        note: String,
+        include_diagnostics: bool,
+        attach_install: bool,
+        spoken: Vec<String>,
+        shown: Vec<String>,
+        sound: Sound,
+        captions: bool,
+    ) -> Result<(), &'static str> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.desk.offer(Job::PrepareFeedback {
+            spoken,
+            shown,
+            sound,
+            captions,
+            include_diagnostics,
+            attach_install,
+            reply: reply_tx,
+        })?;
+        let url = format!("{}/v1/feedback", self.feedback_origin.trim_end_matches('/'));
+        let results = self.results.clone();
+        self.tree.spawn("net.feedback", async move {
+            let outcome = async move {
+                let prepared = reply_rx.await.map_err(|_| "feedback.failed")??;
+                let encoded_bundle = match prepared.bundle {
+                    Some(bytes) if bytes.len() > FEEDBACK_BUNDLE_MAX_BYTES => {
+                        return Err("feedback.large");
+                    }
+                    Some(bytes) => {
+                        use base64::Engine;
+                        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+                    }
+                    None => None,
+                };
+                let mut payload = serde_json::json!({
+                    "v": 1,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "note": note,
+                });
+                if let Some(install) = prepared.install {
+                    payload["install"] = serde_json::json!(install);
+                }
+                if let Some(bundle) = encoded_bundle {
+                    payload["bundle"] = serde_json::json!(bundle);
+                }
+                let client = crate::rt::http::reporting_client(FEEDBACK_TIMEOUT_MS)
+                    .map_err(|_| "feedback.failed")?;
+                let answer = client
+                    .post(&url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|_| "feedback.network")?;
+                let status = answer.status();
+                let body: serde_json::Value =
+                    answer.json().await.unwrap_or(serde_json::Value::Null);
+                if status.is_success() {
+                    let receipt = body
+                        .get("receipt")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|r| r.len() == FEEDBACK_RECEIPT_CHARS)
+                        .ok_or("feedback.failed")?;
+                    return Ok(receipt.to_owned());
+                }
+                let code = match body.get("error").and_then(serde_json::Value::as_str) {
+                    Some("feedback.invalid") => "feedback.invalid",
+                    Some("feedback.large") => "feedback.large",
+                    Some("feedback.busy") => "feedback.busy",
+                    Some("feedback.full") => "feedback.full",
+                    _ if status == reqwest::StatusCode::TOO_MANY_REQUESTS => "feedback.busy",
+                    _ if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE => "feedback.large",
+                    _ if status == reqwest::StatusCode::SERVICE_UNAVAILABLE => "feedback.full",
+                    _ => "feedback.failed",
+                };
+                Err(code)
+            }
+            .await;
+            match &outcome {
+                Ok(_) => info!("feedback.sent", code = "ok", bundle = include_diagnostics),
+                Err(code) => warn!("feedback.sent", code = *code, bundle = include_diagnostics),
+            }
+            let _ = results.send(Msg::FeedbackDone(outcome)).await; // dropped: the hub has ended
+        });
+        Ok(())
+    }
+
     fn register_refine_cancel(&self, id: &str, epoch: u64) -> CancellationToken {
         let cancel = CancellationToken::new();
         let mut guard = self.refine_cancels.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2397,10 +2608,10 @@ impl Work {
         self.progress.remove(ProgressLane::Refine, id);
         self.views.set_active_refine(id.to_owned(), None);
         self.file_pool.cancel(id);
-        if let Some((_, cancel)) =
+        if let Some((_, control)) =
             self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner).remove(id)
         {
-            cancel.cancel();
+            control.cancel.cancel();
         }
         self.progress.remove(ProgressLane::File, id);
         self.title_bg.cancel(id);
@@ -2477,6 +2688,8 @@ impl Work {
         captions: Result<Vec<crate::live::lane::Stream>, &'static str>,
         mode: tokio::sync::watch::Receiver<crate::live::lane::Mode>,
         reconnect: tokio::sync::watch::Receiver<u64>,
+        mic: tokio::sync::watch::Receiver<Option<String>>,
+        caption_tree: Tree,
         frame: crate::rt::signal::Register<Frame>,
         session: crate::rt::signal::Register<Option<crate::app::proto::Session>>,
         level: crate::rt::signal::Register<crate::app::proto::Level>,
@@ -2500,6 +2713,8 @@ impl Work {
             captions,
             mode,
             reconnect,
+            mic,
+            caption_tree,
             shelf: shelf.clone(),
             keys: keys.clone(),
             config: self.config.clone(),
@@ -2707,11 +2922,11 @@ impl Work {
         let me = snap.ours.ok_or("sign_in.first")?.me;
         let shelf = snap.shelf?;
         let filer = Filer { http: self.http.clone(), me, shelf, tapes: self.config.tapes() };
-        let cancel = CancellationToken::new();
+        let control = FileControl::default();
         {
             let mut guard = self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, old)) = guard.insert(id.clone(), (epoch, cancel.clone())) {
-                old.cancel();
+            if let Some((_, old)) = guard.insert(id.clone(), (epoch, control.clone())) {
+                old.cancel.cancel();
             }
         }
         self.progress.queue(ProgressLane::File, &id);
@@ -2721,7 +2936,7 @@ impl Work {
             seq: self.alloc_seq(),
             filing,
             filer,
-            cancel,
+            control,
             tree: self.tree.clone(),
             file_bg: self.file_bg.clone(),
             progress: self.progress.clone(),
@@ -2731,6 +2946,50 @@ impl Work {
             jobs_done: self.jobs_done.clone(),
             jobs_failed: self.jobs_failed.clone(),
         });
+        Ok(())
+    }
+
+    /// Takes back the filing of `id` at the person's word. One under way ends itself and keeps how
+    /// far it got (`city.cancelled`, or `city.cancelled.sent` once its records were sent);
+    /// one still waiting its turn is taken out of the queue and kept as `city.cancelled`. Either
+    /// way the hub hears `Msg::Filed` with that code.
+    pub(crate) fn cancel_file(&self, id: &str) -> Result<(), &'static str> {
+        let queued = self.file_pool.take(id);
+        let control = {
+            let guard = self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get(id).map(|(_, control)| control.clone())
+        };
+        let control = control.ok_or("city.file.none")?;
+        control.withdrawn.store(true, Ordering::Relaxed);
+        control.cancel.cancel();
+        info!("file.cancel", rec = Id(id), queued = queued.is_some());
+        let Some(job) = queued else {
+            return Ok(());
+        };
+        {
+            let mut guard = self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.get(id).is_some_and(|(epoch, _)| *epoch == job.epoch) {
+                guard.remove(id);
+            }
+        }
+        self.progress.remove(ProgressLane::File, id);
+        self.tree.spawn("job.file", async move {
+            let (said, kept) = city::withdrawn(job.filing, false);
+            let synced = job.index_sync.filing_updated(job.id.clone(), job.filer.shelf, kept).await;
+            let said = Some(synced.err().unwrap_or(said));
+            let sent = job.results.send(Msg::Filed { id: job.id, epoch: job.epoch, said }).await;
+            let _ = sent; // dropped: the hub has ended
+        });
+        Ok(())
+    }
+
+    /// Ends the wait of the filing of `id` for its next try, at the person's word. A filing that
+    /// is trying right now is left to it.
+    pub(crate) fn hurry_file(&self, id: &str) -> Result<(), &'static str> {
+        let guard = self.file_cancels.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, control) = guard.get(id).ok_or("city.file.none")?;
+        control.hurry.notify_waiters();
+        info!("file.hurry", rec = Id(id));
         Ok(())
     }
 
@@ -2777,8 +3036,7 @@ impl Work {
             let outcome = tree
                 .blocking("job.move", move || {
                     let progress_step = |p: migrate::Progress| {
-                        let writing =
-                            Writing { id: p.id, step: p.step.into(), done: p.done, of: p.of };
+                        let writing = Writing { done: p.done, of: p.of, ..writing(&p.id, p.step) };
                         progress_cb.set_move(Some(writing));
                     };
                     migrate::run_report_with_helper(

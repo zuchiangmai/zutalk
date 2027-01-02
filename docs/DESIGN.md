@@ -61,7 +61,8 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。现场字幕逐�
 | 统计 | 每个核心一份的 `Stats`：无锁原子计数、高水位、固定 13 桶延迟分布和每条队列状态；每秒作 `Stats` 信号发布，每分钟把动过的行写入 `stats.summary` | `rt/stats.rs` |
 | 有名字的队列 | 全仓通道只经 `rt::queue`（`bounded` / `threads` / `fanout`）构造，写明带单位上限常量与 `Full` 策略（`Wait` / `Drop` / `Reject` / `End`），自动入统计并发边沿 `queue.full` / `queue.clear` | `rt/queue.rs` |
 | 树 | `Tree`：`TaskTracker` 加 `CancellationToken` 的具名监督树，统一 `spawn` / `keep` / `blocking`（及具名 `thread`），自动带走日志接收者并维护 `Tree::running()` 运行表 | `rt/supervise.rs` |
-| 自检包 | `Command::Diagnose` 在 desk 上原子写出 `<数据目录>/diagnose/<毫秒>/`（只留最新 3 份）：`about.json`、`water.json`、`stats.json`、`tasks.json` 与最近 2 份日志，按构造不含内容与秘密 | `app/work.rs` |
+| 自检包与一键反馈 | `Command::Diagnose` 在 desk 上原子写出 `<数据目录>/diagnose/<毫秒>/`（只留最新 3 份）：`about.json`、`water.json`、`stats.json`、`tasks.json`、`timeline.json`、`report.json` 与最近 2 份日志，二次脱敏后按构造不含内容、路径用户名、DID 与秘密；`Command::SendFeedback` 复用同一份脱敏 ZIP 与可选文字说明提交 `/v1/feedback` 并返回 8 位回执码 | `app/work.rs`、`app/diagnostics.rs` |
+| 遥测上报 | `zutalk-log` 通过有界旁路 `Tap` 仅放行 `TELEMETRY` 白名单事件；`app/reporting.rs` 维护独立随机 128 位安装编号（`<数据目录>/telemetry/install`）、有界发件箱与离线落盘、指数退避、崩溃补报与每日活跃心跳；新装默认开且在引导页明示，老用户确认前仅按旧方式发 `/v1/errors`，关闭即删本地编号与缓冲并通知 `/v1/telemetry/forget`（详述见 `docs/PRIVACY.md`） | `log/src/tap.rs`、`app/reporting.rs` |
 
 ## 4. 模块
 
@@ -71,18 +72,18 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。现场字幕逐�
 |---|---|---|
 | `log` | `log/src/lib.rs`、`log/src/line.rs`、`log/src/sink.rs`、`log/src/hear.rs`、`log/src/capture.rs` | 独立 crate `zutalk-log`：四个事件宏与 `Plain` 类型、平铺 JSONL 写线程 `log.writer` 与轮换、panic 钩子、测试捕获与任务/线程透传；全仓仅它依赖 `tracing` |
 | `rt` | `rt.rs`、`rt/signal.rs`、`rt/water.rs`、`rt/supervise.rs`、`rt/queue.rs`、`rt/stats.rs`、`rt/keep.rs` | 运行时地基（不认识业务）：最新值寄存器、水位线与 `judge`、具名监督树与重启上限、有名字有界队列、统计与分桶分布、泛型批量阻塞落盘部件 |
-| `capture` | `capture.rs`、`capture/audio.rs`、`capture/audio/file.rs`、`capture/clock.rs`、`capture/codec.rs`、`capture/tape.rs`、`capture/tape/coded.rs` | 麦克风/电脑声音（cpal）与音频文件；重采样、混音、补静音、具名线程与重开；宽档的 48 kHz 分轨；采集时钟与 `wall_clock_policy`；编码表（Opus、FLAC）；加密分钟块 `tape`（第一代 PCM、第二代编码）、静音补洞、崩溃截尾与销毁 |
+| `capture` | `capture.rs`、`capture/audio.rs`、`capture/audio/file.rs`、`capture/audio/os.rs`、`capture/clock.rs`、`capture/codec.rs`、`capture/tape.rs`、`capture/tape/coded.rs`、`capture/vad.rs` | 麦克风/电脑声音（cpal）与音频文件；重采样、混音、补静音、具名线程与重开；宽档的 48 kHz 分轨；采集时钟与 `wall_clock_policy`；编码表（Opus、FLAC）；加密分钟块 `tape`（第一代 PCM、第二代编码）、静音补洞、崩溃截尾与销毁；自适应噪声底与场馆模式 VAD、实时与精修共用的自适应静音门 `SilenceGate` |
 | `id` | `id.rs`、`id/keys.rs`、`id/identity.rs`、`id/quota.rs` | 身份（本机 `did:key` 与登录 `did:zu`，状态机 `Who` 与 `AuthFlow`）、两段式扫码确认、建号/恢复密钥找回与离线句柄缓存、按服务每日额度 `Quota` 解析与拉取、秘密文件与钥匙库、各服务钥匙来源（`From`）与 `Chain`、派生密钥、对服务器的签名请求、旧版邀请认领 |
-| `live` | `live.rs`、`live/wire.rs`、`live/lane.rs`、`live/frame.rs`、`live/lines.rs`、`live/lang.rs` | 实时连接端口 `Dial`、每栏一条 `lane`（重连、换钥匙、取钥匙时限、跳直播沿）、增量组帧器 `Composer` 与 8 KB `fit`、断句规则、各语言档案与逐字显现单位 |
+| `live` | `live.rs`、`live/wire.rs`、`live/lane.rs`、`live/frame.rs`、`live/lines.rs`、`live/lang.rs` | 实时连接端口 `Dial`、每栏一条 `lane`（重连、换钥匙、取钥匙时限、跳直播沿、共用自适应静音门与停顿判定）、增量组帧器 `Composer` 与 8 KB `fit`、断句规则、各语言档案与逐字显现单位 |
 | `record` | `record.rs`、`record/shelf.rs`、`record/notes.rs`、`record/takes.rs`、`record/adopt.rs`、`record/retain.rs`、`record/migrate.rs` | 书架（记录读写、改、删与撤销、`Writer`、O(1) 草稿写手 `DraftWriter` 与 `DraftGap`）；带时间/锚点的多条笔记 `notes`；多版本读取与精修状态机 `takes`；本机 `did:key` 首次登录重签领回与清理 `adopt`；音频保留与清扫 `retain`；0.8 交接搬运 `migrate` |
 | `knowledge` | `knowledge.rs`、`knowledge/glossary.rs`、`knowledge/topic.rs` | 本机知识库：`talk/topic` CRUD、固定 `always` 主题、旧 `talk/term` 无损迁移、零新 crate UTF-8 `.txt`/`.md`/`.csv`/`.tsv` 文件提取与建议词、脱敏 `TopicContext` 装配与现场/精修双路投影 |
-| `ai` | `ai.rs`、`ai/write.rs`、`ai/titles.rs` | 整场转写、整场翻译与检查（带主题上下文）、远端任务核对与清理、精修失败状态持久化；本机模型管理和标题推理 |
+| `ai` | `ai.rs`、`ai/write.rs`、`ai/titles.rs` | 整场转写（沿用共用自适应静音门对长静音段内侧置零）、整场翻译与检查（带主题上下文）、远端任务核对与清理、精修失败状态持久化；本机模型管理和标题推理 |
 | `out` | `out.rs`、`out/audio.rs`、`out/export.rs`、`out/host.rs`、`out/city.rs` | 导出器表（Markdown、SRT、VTT、音频）；音频原样封装（Ogg Opus、FLAC、WAV）；无盘主持直播房间状态机、内存持钥封帧与 `host.lock` 崩溃恢复；交城日历、集中 `ARCHIVE_TYPES` 归档表与分段音频 |
 | `view` | `view.rs`、`view/index.rs`、`view/transcript.rs`、`view/query.rs` | L3 可丢弃本机投影层：SQLite WAL + FTS5 `trigram` 索引与自动重建/对账/增量同步、64 行正文分块与纯函数对比、并发限 8 可取消 `ViewEngine` 与有界 `Invalidations` 环 |
 | `app` | `lib.rs`、`app.rs`、`app/core.rs`、`app/hub.rs`、`app/proto.rs`、`app/recording.rs`、`app/work.rs` | `Config`/`Core`/`Outlet` 入口（含 `Core::query`）；零 IO 状态机 `hub`（含 `Boot`）；瘦身后的协议 `proto`；一场录音的监督子树与状态机 `recording`；顺序 `desk`（单写 SQLite 同步）、导出、串行后台精修/交城/搬运与自检包 `work` |
 | `shell` | `app/src/lib.rs`、`app/src/main.rs`、`app/src/pump.rs`、`app/src/beat.rs`、`app/src/windows.rs`、`app/src/updates.rs` | 无锁全 async 的 Tauri 外壳：异步 `query` 命令、独占推送状态机 `Fan`（含 `Progress` 与 `Invalidate` 转发/溢出降级）、非阻塞主线程心跳 `Beat`、不查询主线程的字幕窗显隐、无锁更新任务 |
 | `ui` | `ui/src`（`bus/`、`ds/`、`shell/`、`pages/`、`captions/`、`viewer/`） | React 19 + TypeScript dsh 架构：主窗口两栏外壳、按需身份纸 `IdentitySheet`、设置页额度与领回区、字幕窗、观看页与 8 语字典 |
-| `server` | `server/src/lib.rs`、`server/src/main.rs`、`server/src/tasks.rs`、`server/src/ledger.rs`、`server/src/relay.rs`、`server/src/room.rs` | 具名任务监督 `Tasks`、授予/认领/取钥与按服务 UTC 每日额度账本（含 `POST /quota`）、登录中继、密文房间与结构化请求日志 |
+| `server` | `server/src/lib.rs`、`server/src/main.rs`、`server/src/tasks.rs`、`server/src/ledger.rs`、`server/src/relay.rs`、`server/src/room.rs`、`server/src/telemetry.rs`、`server/src/feedback.rs`、`server/src/alert.rs`、`server/src/ops.rs` | 具名任务监督 `Tasks`、授予/认领/取钥与按服务 UTC 每日额度账本（含 `POST /quota`）、登录中继、密文房间、白名单遥测入库与忘记、一键反馈收件、Telegram 告警与只读运维页 `/ops*` |
 
 ## 5. 补回的功能，各落在哪里
 
@@ -118,6 +119,7 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。现场字幕逐�
 - 设备回调只往环里写；泵线程只读环、按采集时钟补静音、混音，判定某个声源要重开时（停流、只送零）把理由发给那个声源的线程；
 - 声源线程先报 `Restarted`、定好下一次打开的时刻（按传入的时钟和 `Backoff`），再放手设备；关设备卡住，只卡这一个线程；
 - 停止：给泵发 `Stop`，泵交付完整的块后退出，并告诉各声源线程「结束了」；停止只等泵，不等任何设备调用；
+- 录音中改选麦克风（`Capture::choose_mic`）：选择是共享的一个值（`audio::Chosen`），只在声源线程打开设备时读，不进音频回调；持有麦克风的那个声源线程在一个 `TICK_MS` 内发现改选，立刻去开新设备。这不是故障：不退避、不报 `Restarted`、不计入 `capture.reopens`，只发 `capture.source.chosen`。旧设备开着、照常送声，直到新设备的环交到泵手里才关，所以切换不留静音洞；新设备打不开，就按普通故障处理（报 `Restarted`、退避重开），旧设备同时放手。点名的设备不在时按 `audio::pick_mic` 回退到系统默认设备。另一个声源（电脑声音）不动。只有来源结构不变（都是麦克风，或都是麦克风加电脑声音）时才这样切；结构变了要到下一次录音；
 - 暂停、继续、停止和声源的消息走同一条通道，按发生的顺序处理，暂停带着调用那一刻的时钟；
 - 系统声音仍是 cpal。代码里写明已知的情况：macOS 拒绝权限时照样把麦克风或 tap 打开、只送零，这不报 `denied`，由「只送零」的看门狗报 `audio.silent`，重建的间隔越来越长。
 
@@ -179,8 +181,8 @@ ZuTalk 把一场对话变成录音的人自己签名的文字。现场字幕逐�
 
 负责人定（2026-11-16）：新版作为旧版的更新装上之后，用 Tauri 官方的更新插件自己更新；发布时的做法在 `RELEASE.md`。
 
-- **外壳做 IO。** 启动时和之后每 6 小时，外壳看一次 `app/tauri.conf.json` 里唯一的地址，有更新的版本就下载并核对签名，再经 `Core::looked` 告诉枢纽：`State.update` 是那个版本号，界面顶栏出现「更新」。看不成就说一次 `update`，直到某次看得顺利。
-- **枢纽定什么时候装。** `Command::Update` 来时有录音就拒绝（`update.recording`）；没有才把枢纽的启动状态 `Boot` 切到 `Installing`，并交由 `Work` 在独立阻塞任务（`update.install`）里调外壳给的端口 `Config.install`：把下好的版本放到应用的位置，然后重启。`Installing` 期间枢纽照常应答别的消息，只拒绝 `Start` 与 `Import`（`update.installing`），因此安装期间同样不会开始新的录音；端口只在装不上时返回，枢纽将 `Boot` 切回 `Ready` 并说 `update.install`。
+- **外壳做 IO。** 启动时和之后每 6 小时检查一次，直到有可安装的版本。正式版只看 Latest，测试版同时检查预发布清单，选较新的版本。更新渠道在重新启动后生效。下载时向主窗口发送进度。外壳只保留一个完整缓存，重新启动后根据在线清单验证公钥签名及其绑定的版本，再经 `Core::report_update` 告知枢纽。右下角和设置页共用更新状态。用户可以让当前版本的提示静默 24 小时。
+- **枢纽定什么时候装。** 立即安装走 `Command::Update` 和 `Work` 的安装端口，成功后重启。退出安装只在本次进程有效，正常退出清理后用 `ReserveExitUpdate` 向枢纽申请独占安装阶段，装好后保持退出。录音、导入、主持、驻地、归档等工作未结束时不允许安装。两条路径都先切换到 `Boot::Installing`，安装期间拒绝新的录音。
 - **平台是数据。** 各平台的文件和签名写在 `latest.json` 里，由 `scripts/updates.py` 从构建好的文件生成；平台的差别是它 `KINDS` 表里的一行。
 - **从 Sparkle 跳过来。** 同一个 bundle id、同一个包名、构建号大于交接录音的 0.8.6（66；新版从 67 起）、整包 ad-hoc 签名；这几条写在配置里，由 `app/tests/updates.rs` 守着。新版在旧版 appcast 的 `zu` 频道上，0.8.6 写好交接才看得到它（§5.12，`RELEASE.md` §4）。
 
@@ -198,7 +200,7 @@ ZuTalk 通过 Zu 记录向城的档案馆提交转写稿、已有译文和说话
 - **日历刷新。** 进入主持页、打开归档核对或手动刷新时，重新读取目标城的日历。从其他应用切回主持窗口或已绑定活动的直播窗口时也刷新。若有多个请求，仅采用最新请求的结果。城和活动路径相同才更新选中项、主持页、二维码旁的标题及直播状态，保留原房间与链接。已归档和对外记录在匹配到当前城的活动时显示新名称，无法匹配时保留原归档标题。浏览其他城的历史记录不会自动访问该城。刷新不修改个人录音标题，也不改写或重交已签名的归档。
 - **日程。** 主持和归档共用 `CityEventPicker`。打开时优先定位到已选活动。没有选择时，主持看此刻，归档看开录时刻，导入文件从最近结束的场次找起。定位只移动视口，用户自己选定场次。日历刷新时保留搜索和浏览位置。
 - **显示与查找。** `bus/agenda.ts` 按活动时区计算当地日期，无可用时区时用设备时区。`CityAgenda` 连续显示过去和将来的场次，按日分组，时间不详的放在最后。按需渲染可见行，同时开场的活动分别列出起止时间、名称和场地。一个搜索框查完整日程，支持名称、曾用名、日期、时间和场地。只有通过旧名匹配时才附上曾用名。
-- **选城、选活动**都在录音的阅读页。人填城的地址（域名，本机试城可以是 `http://127.0.0.1:<端口>`），在「交到活动」核对目标城和活动。未绑定的录音需要用户选定活动。同一次归档中，改选活动会保留用户对音频的选择。等日历加载完成后，用户核对公开内容并按住提交，倒计时结束前可以撤销。长按或倒计时期间若活动信息变化，回到核对步骤。
+- **选城、选活动**都在录音的阅读页。人填城的地址（域名，本机试城可以是 `http://127.0.0.1:<端口>`），在「交到活动」核对目标城和活动。未绑定的录音需要用户选定活动。同一次归档中，改选活动会保留用户对音频的选择。等日历加载完成后，用户核对公开内容并按住提交，倒计时结束前可以撤销。长按或倒计时期间若活动信息变化，回到核对步骤。核对卡一次只给当前这一步：当前转写没有文字时只说缺文字稿并给「转写」，不读日历；选定活动之前不出现要交的内容、公开提示和按住交出；读日历的失败只写在选城那一行（带重试），不再另弹提示。
 - **交什么**：照城的软件 pol 读录音的格式（pol `kinds/tape.ts`；`DECISIONS.md` #6），本人签名，`to` 写城的 DID，键用一个随机的 `f`（path.md 要键随机，记录头是公开的），两条记录：
   - `tape/take`（键 `f`）：`event` 是活动的引用 `<主办人 DID>~<活动键>`；`title` 是活动的标题（没有就用录音的标题），按 UTF-16 长度截到 80；`start`、`end` 是墙钟毫秒；交音频时 `mime` 是第一段的类型（会议与第一代带子 `audio/wav`，播客 `audio/ogg`，母带 `audio/flac`）、`parts` 每段 `{n, file, size, t0, dur, mime, lv, blob}`（不交音频时两者都不写，之前交过的音频就不再被点名）；`speakers` 是 `{sp, name}`；`text` 点名文字稿文件，`translations` 每种译文点名一个文件（`{lang, file, size, blob}`）。
   - `arc/item`（键 `tape-f`）：`kind: "note"`、`title: "录音 · <同一标题>"`、`text: "时长 mm:ss"`、同一 `event`、`tags: ["录制"]`。pol 的档案馆靠这条笔记把录音放到活动页上。
@@ -207,8 +209,11 @@ ZuTalk 通过 Zu 记录向城的档案馆提交转写稿、已有译文和说话
 - **有没有音频**：和别处同一个事实 `tape::kept`（§5.8）。界面只在 `Row.audio` 为真时给「音频」开关；`city::sign` 真要读音频之前再问一次，所以交之前，音频被本人销毁或被留多久的规则清扫掉，就只交文字，`talk/filing` 记下没带音频。交到一半才被销毁的，上传停在 `tape`。
 - **认证**：不另登录。记录自带本人的签名，文件由记录点名，规范里这两种请求都不带别的凭证。
 - **本机记下的**：`talk/filing`（在 `filings.jsonl`，键是录音 id）记城、活动、要不要音频、`f` 和状态；状态是空（在交）、`city.filed`、或停下来的代码。改状态就是同一路径多一条记录。重启或重新登录时，上次未完成的提交标为 city.interrupted 并清除音频选项。精修后不会自动重交。需要更新时请在阅读页选择「重新归档」并核对内容。
-- **怎么交**：先现查活动还在不在，再把记录签好（一次交里各次重试送的都是同一批），分批送，主机的每个词照表 `WORDS` 读；然后一段段上传音频，记着哪几段已经送到，重试只补剩下的。会过去的（连不上、忙）按 `again` 越等越久地再试，界面的进度写着在等什么。
-- **失败是事实**：`city.address`、`city.unknown`、`city.unreachable`、`city.busy`、`city.event.gone`、`city.bad`、`city.big`、`city.full`、`city.deny`（文字稿或译文文件没被收下，也是城自己的话：`city.big`、`city.deny` 等）；文字到了、音频没收下是 `city.audio.big`、`city.audio.deny`。都在八种语言里有词。
+- **怎么交**：先现查活动还在不在，再把记录签好（一次交里各次重试送的都是同一批），分批送，主机的每个词照表 `WORDS` 读；然后一段段上传音频，记着哪几段已经送到，重试只补剩下的。会过去的（连不上、忙）按 `again_hurried` 越等越久地再试（60 秒起翻倍，最长一小时），界面的进度写着在等什么、下一次什么时候试（`Writing.retry_at_ms`，墙钟毫秒）。
+- **在交的可以催、可以停。** 阅读页的卡片在上传时显示进度和「取消」，在等的时候显示「连不上档案馆，将在 N 秒/分钟后重试」和「立即重试」「取消」。`Command::RetryFile` 只结束当前这一次等待，马上再试一次，退避的次数照旧累计；正在试的时候按不起作用。`Command::CancelFile` 停下这一次交出，包括正在传的音频：还没有向城送过任何记录，记为 `city.cancelled`；一旦开始送记录（城可能只收下一部分，取消时在路上的请求也可能照样落地），记为 `city.cancelled.sent`。城的档案馆不接受从这里撤回，所以后一种情况界面直说「已经送到档案馆的部分仍然公开，无法从这里撤回」，不假装撤回。两种状态都把音频选项清掉，都能再交，键 `f` 不变，再交会盖住同一条记录。还在排队的（等转写写完，或等上传名额）取消时直接记 `city.cancelled`。没有在交的录音收到这两条命令，回 `city.file.none`。
+- **结果只说一次。** 交出的结果由 `Voice::say_about` 带着录音 id 说出，界面收到的是 `Event::About { code, id }`。这场录音的卡片正展开在屏幕上时，只由卡片显示结果；不在这一页（或卡片收起）时才弹底部提示，提示带「打开」回到这场录音。
+- **对外页的档案馆列表**按范围取：`Query::Outbound { limit, offset }` 回 `OutboundList { rows, total }`（每页默认 50，最多 200），界面用 `virtua` 只挂载屏幕上的行，滚到哪一段取哪一段。
+- **失败是事实**：`city.address`、`city.unknown`、`city.unreachable`、`city.busy`、`city.event.gone`、`city.bad`、`city.big`、`city.full`、`city.deny`（文字稿或译文文件没被收下，也是城自己的话：`city.big`、`city.deny` 等）；文字到了、音频没收下是 `city.audio.big`、`city.audio.deny`。人自己停下的是 `city.cancelled`、`city.cancelled.sent`，没有在交时催或停是 `city.file.none`。都在八种语言里有词。
 - **同一座城再交**：沿用同一个 `f`，新签的记录和旧的在同一路径上并发，按 `at` 取新的；不带音频再交，`audio` 为空，旧的文件不再被点名，主机可以丢掉。
 
 测试：`core/tests/city.rs`，城是本机端口上的替身，按规范验签、查 `to`、只收被现行记录点名的文件；没有对真的城发过请求。
@@ -276,6 +281,10 @@ P2 将 `PLAN.md` §2（事实/视图/小状态/信号）与 `docs/build/phases/P
 - **录后回看（`view/overview.rs`、`record/levels.rs`）**
   - 先返回文字覆盖和已有的原文缺口。缺少音量数据时，后台通过 `Pass::Review` 读取音频，切换录音时取消未完成的读取。每场最多保留 48,000 个音量统计值，画面最多显示 180 格。最近使用的 8 场共用内存缓存，不额外保存音频或文字。命中前核对录音时长、分钟文件名、大小和修改时间。销毁音频时丢弃对应数据，切换书架时清空。
   - 现场稿配置了字幕语言，连续有声却没有原文时，即使整场一行字都没有，也标出「有声无原文」。声音达到门限的时间累计满 20 秒才标记，停顿达到 1.5 秒则重新计时。标记只描述收音和文字覆盖，不能据此认定当时开过字幕、服务出错或有人讲话。空白的导入音频、主动关闭字幕的录音和旧版迁移记录不作此推断。回看不会启动转写。
+- **回听（`view/listen.rs`、`record/listen.rs`、`ui/src/bus/listen.ts`）**
+  - 阅读页波形上播放已结束的录音。音频只经 `tape::Pass::Listen` 读出，走 L3 查询 `Query::Listen { id, stretch }`：一次只取一段 10 秒（`STRETCH_MS`），解成采集时钟的 16 kHz 单声道 PCM（两代带子一样），不落盘、不进日志，`Debug` 里也没有样本。越过带子末尾是空段，不是错误。
+  - 稳定错误码：没有音频 `listen.no_audio`，读不出 `listen.read`，正在录的那一条 `listen.under_way`，取不到钥匙 `keys.store`，设备放不了声音 `listen.output`（界面自己报）。
+  - 界面用 Web Audio 按段首尾相接排播，最多留 3 段解码结果，占用与录音长度无关；定位就是从目标所在的那一段取起。离开阅读页、切换录音或音频被销毁时停止并释放。回听走的是转写同一路 16 kHz 音频，不是播客、母带档的原始音质；要原始音质用导出。
 - **L3 查询引擎、小状态瘦身与外壳转发（`view/query.rs`、`app/core.rs`、`app/proto.rs`、`app/src/pump.rs`）**：
   - `State` 瘦身为 13 个定界字段，彻底移除 `library`、`open`、`hits`、`terms`、`city`、`writing`、`filing`、`moving` 与旧命令 `Open`/`Close`/`Search`。
   - 新增 `Outlet.progress`（`Progress { refine, filing, moving }`，≤ 3 槽）与 `Outlet.invalidated`（`Invalidations` 合并环，上限 `KEEP_INVALIDATIONS_EVENTS = 64`）。
@@ -318,7 +327,7 @@ P5 零新增外部依赖，把「离开设备」彻底收拢为无盘只留槽�
   - 开始投屏前须选定屏幕。字幕带允许穿透，舞台全屏保持不透明。个人窗避开投屏屏幕，单屏时暂时收起。目标屏断开即停止投屏，重新连接后需手动开启。字幕开启时，菜单栏显示可用操作。若快捷键注册成功，`⌃⌥⌘C` 找回字幕，单屏投屏时用于停止投屏。
   - 其他桌面平台沿用 `app/src/windows.rs` 的 `CaptionWindowTracker::diff` 和 `CaptionsWindow`。两条路径都经 `Command::CaptionGeometry` 回写窗口位置和尺寸。`RunEvent::ExitRequested` 异步等待 `gone`，上限由 `HOST_EXIT_WAIT_MS` 限制。
 - **界面主持流、按住交城、字幕窗场合与手机观众页（`ui/src/`）**：
-  - `HostPage`（开场前色带/白纸切换、记忆城日历、连续日程、纯 JSX SVG 二维码与放大弹窗、离页自动 `HostCancel`）、`LivePage` 色带与一键 `StopOutbound`、`FileArchiveCard`（`filePhaseStep` 1.4 s 按住 + 8 s 可撤销倒数环后再发 `Command::File`）、`OutboundPage`（现场对外状态 + `Query::Outbound` 列表）；
+  - `HostPage`（开场前色带/白纸切换、记忆城日历、连续日程、纯 JSX SVG 二维码与放大弹窗、离页自动 `HostCancel`）、`LivePage` 色带与一键 `StopOutbound`、`FileArchiveCard`（`filePhaseStep` 1.5 s 按住 + 8 s 可撤销倒数环后再发 `Command::File`）、`OutboundPage`（现场对外状态 + `Query::Outbound` 按范围取的虚拟列表）；
   - `CaptionScenesPanel` 提供桌面预览和样式设置。macOS 的 `CaptionOutputs` 管理个人与观众的显示语言、目标屏幕和投屏开关。手机 `ViewerPage` 保留单语聚焦渐隐与收到 `gone` 即刻清屏的行为。界面支持 8 种语言。
 
 测试包括 `server/tests/rooms.rs`、`core/tests/host.rs`（含双保险崩溃恢复 `host_crash_recovery_double_insurance_leaves_nothing_outside` 与全链路落盘隐私字节审计 `host_city_and_caption_secrets_never_reach_logs_diagnose_lock_or_settings`）、`core/tests/city.rs`、`app/tests/windows.rs`、`app/tests/native_panels.rs`、`ui/tests/host_outbound.test.tsx`、`ui/tests/captions_viewer.test.tsx`、`ui/tests/room.test.ts`。
@@ -335,9 +344,20 @@ P5 零新增外部依赖，把「离开设备」彻底收拢为无盘只留槽�
 
 - **带子第二代（`NNNNN.tape2`）。** 8 字节文件头（`ZTAP`、版本、档、编码器前瞻）；之后每条记录最多 10 块（1 秒），记录头写长度、块数、标记和随机盐，AES-256-GCM 封好，nonce 是起始块号与盐，AAD 带上文件头。一场录音的带子从头到尾一档；崩溃后续写的那一处打上「重新开始」标记，读的时候解码器在那里重置。旧录音仍是第一代 `.tape`，照读照续写；同一个文件夹两种都有是错误，不猜。
 - **宽路。** 播客、母带要 48 kHz：泵给每个声源再开一条 48 kHz 的路，现场的 16 kHz 由 48 kHz 降下来（每块 4800 样本正好 1600），两条路逐块对齐；代价是现场字幕晚 50 ms（`tests/audio.rs` 量着）。
-- **谁读带子。** 整场转写、导出、交城都只经 `tape::Pass`；宽档读给转写时先降回 16 kHz 并补偿降采样的延迟，所以记录的时间和母带对得上。
+- **谁读带子。** 整场转写、导出、交城、录后回看的音量统计和回听都只经 `tape::Pass`；宽档读给转写时先降回 16 kHz 并补偿降采样的延迟，所以记录的时间和母带对得上。
 
 测试：`core/tests/codec.rs`（三档、母带无损、Opus 起点与响度、体积）、`core/tests/tape2.rs`（往返、补洞、跨分钟、崩溃截尾与续写、续用原档、篡改、第一代续写、两种并存报错、销毁、旧设置是会议）、`core/tests/audio_export.rs`（外部解复用器打开、母带逐样本相等、Opus 起点）、`core/tests/city.rs`（母带、播客分段各自完整）、`ui/tests/exports.test.ts`、`ui/tests/library_settings.test.tsx`。
+
+### 5.20 自适应静音门（实时字幕与精修上传共用）
+
+原始录音（磁带）路径不做任何增益、降噪或滤波，保持原始音频可追溯；只在「判定是否送出实时音频或对精修 PCM 静音段内侧置零」两处复用同一套自适应静音判定（`capture/vad.rs` 中的 `SilenceGate`，与场馆模式 `Vad` 共用去直流 RMS 与 1 秒 20 ms 子帧包络的 `NoiseFloor`）：
+
+- **相对门限与绝对下限**：单块（100 ms）去直流 RMS 低于等于 `max(floor_db + 4.5 dB, -70.0 dBFS)` 时判为安静。`-70 dBFS` 绝对下限拦住纯数字静音、直流偏置与极低麦底噪，同时为 −55 至 −58 dBFS 的小声内置麦克风语音留出 12–15 dB 余量；`+4.5 dB` 相对余量高于稳态底噪 100 ms 块抖动（约 ±1.5 dB），并能放行仅高出稳态会场底噪 5–6 dB 的语音。噪声底上界沿用 `-28 dBFS`，高噪会场（如 −45 dBFS）可正常关门节省额度，而正常响度语音不会被当成底噪。
+- **持续时长与预录/边界留白**：连续安静满 3 秒（`SILENCE_GATE_BLOCKS = 30`）且度过冷启动最小样本窗（`SILENCE_WARMUP_BLOCKS = 5`）才关门。实时通道（`live/lane.rs`）关门时发 `finalize` 并切保活，恢复时补发 300 毫秒（`SILENCE_PREROLL_BLOCKS = 3`）预录；精修 PCM 上传（`ai/write.rs`）在静音段首尾各保留 300 毫秒原样不置零、仅将中间段置零。两处调用同一个 `SilenceGate::step`，判定完全一致。
+- **冷启动保守与底噪突变跟踪**：未观察到稳态底噪前初始噪声底保守取 `-74.5 dBFS`，录音一开始即小声说话不会被门掉；底噪骤降时按 `40 dB/s` 快速回落并重置未关门的安静计数，底噪骤升（如开空调、换房间）期间先放行，待 1 秒包络平缓且再持续 1 秒无调制稳态后以 `4 dB/s` 上追并在合理时间内重新关门。
+- **实时停顿判定同步**：`live/lane.rs` 内的 10 秒超长句与密钥交接停顿判定复用 `SilenceGate` 的单块安静结论（或低于近期电平 20 dB），避免小声连续讲话被旧的固定 RMS ≤ 100 阈值误判为持续停顿而提前切句。
+
+测试：`core/tests/silence_gate.rs`（小声语音放行与不置零、−45 dBFS 稳态底噪关门、稳态噪声中 +6 dB 语音重开与预录、冷启动保守、底噪突变上下追踪、正常音量回归对比、纯零与纯直流静音、10 秒小声不误切）、`core/tests/vad.rs`、`core/tests/live.rs`。
 
 ## 6. 各模块的大小（上限已取消）
 
@@ -420,7 +440,7 @@ Zu 内核另计：1,550 / 1,550（为造 `did:zu` 从 1,500 调高，负责人�
 
 ## 9. 没有证明的
 
-1. cpal 的回环只有真机能证明：macOS 14.6 以下没有进程 tap；Windows 是端点回环，cpal 不处理「静音缓冲」标志；Linux 只走 f32。`core/tests/audio.rs` 开头的手工清单要在三个系统上逐项跑。
+1. cpal 的回环只有真机能证明：macOS 14.6 以下没有进程 tap（`capture/audio/os.rs` 的版本表在启动时判定，结果是 `State.system_audio`：为假时界面不给系统音频选项，已存的 `System`/`Both` 回到麦克风并说 `audio.system.unsupported`，`Command::Setup` 再选也以同一代码拒绝）；Windows 是端点回环，cpal 不处理「静音缓冲」标志；Linux 只走 f32。`core/tests/audio.rs` 开头的手工清单要在三个系统上逐项跑。
 2. 设备关不掉时，那个声源的线程停在关设备上直到进程结束，这次录音里这个声源不再重开（泵照样给它补静音，另一个声源照录，停止不受影响）。也可以把卡住的设备交给另一个线程去关、让这个声源先重开，但那就违背「设备只在自己的线程上开、持、关」，这里没有做。没有真机上卡住的例子可测。
 3. 服务器重启后五分钟内，有人重放一条截获的槽写入，可以把槽换回那一帧（槽的时间不落盘）。帧是密文，只有拿着钥匙的人看得到旧字幕。
 4. 观看页依赖边缘把 `/r/*` 指向 `viewer.html`；仓库里只有开发时的替身（`ui/dev/rooms.ts`）。

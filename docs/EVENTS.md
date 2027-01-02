@@ -100,6 +100,10 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | 事件 | 级别 | 谁在什么时候发 | 字段 |
 |---|---|---|---|
 | `app.start` | info | 外壳装好日志后写出的第一行，记下运行环境与级别 | `version` `os` `arch` `level` |
+| `app.active` | info | 开启遥测时每个 UTC 日首次运行写出的每日活跃心跳 | `day`（UTC 日序号） |
+| `app.unclean_exit` | warn | 开启遥测时重启发现上次未正常退出，完成崩溃日志尾部补报后发出 | `version`（上次运行版本） `panicked`（是否含 panic） `events`（补报条数） |
+| `app.instance` | warn | 另一个实例已持有 `<data>/zutalk.lock`，或无法打开单实例锁文件 | `code`（`busy` / `error`） |
+| `app.exit` | warn | 退出排空看门狗超时，强制结束进程以防卡死关机或更新 | `code`（`timeout`） `budget_ms` |
 | `app.panic` | error | 进程 panic 钩子在任何线程 panic 时发出（不带消息文本），随后刷盘 | `thread`（无名时为 `unnamed`） `file`（工作区外仅留末两段） `line` |
 | `log.turned` | info | 日志写线程轮换文件后在新文件第一行写出（`seq = 0`） | `files`（当前保留文件数） |
 | `log.lost` | warn | 日志写线程发现上一行之后日志队列满过，在下一行前补写（`seq = 0`） | `n`（这段丢掉的行数） |
@@ -108,7 +112,7 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 
 | 事件 | 级别 | 谁在什么时候发 | 字段 |
 |---|---|---|---|
-| `queue.full` | warn | 有名字的队列首次从「有位」变成「满」时发一次（边沿触发） | `queue`（P1 全部 13 个：`capture.pump`、`capture.ended`、`capture.file`、`audio`、`tape`、`lane.events`、`draft`、`hub.mail`、`desk`、`write.wav`、`city.audio`、`shell.joins`、`shell.updates`） `policy`（`wait` / `drop` / `reject` / `end`） `capacity` |
+| `queue.full` | warn | 有名字的队列首次从「有位」变成「满」时发一次（边沿触发） | `queue`（P1 全部 14 个：`capture.pump`、`capture.ended`、`capture.file`、`audio`、`tape`、`lane.events`、`draft`、`hub.mail`、`desk`、`write.wav`、`city.audio`、`shell.joins`、`shell.updates`、`shell.power`） `policy`（`wait` / `drop` / `reject` / `end`） `capacity` |
 | `queue.clear` | info | 满过的队列重新成功放进元素（或广播读者追上）时发出 | `queue`（同上） `lost`（这段满期间退回或丢弃的个数） |
 | `task.start` | info | `Tree::spawn` 或 `Tree::keep` 在某棵树上起一个任务时发出 | `tree` `task` |
 | `task.end` | info；panic 时 error | 树上一个任务正常结束、被取消或 panic 被接住时发出 | `tree` `task` `code`（`done` / `cancelled` / `panic`） `ran_ms` |
@@ -144,8 +148,13 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `command.done` | info；被拒绝时 warn | hub 同步处理完一条界面命令时发出（带 IO 的命令随后看 `job.done`） | `kind`（`Command` 变体名） `code`（`ok` 或拒绝码） `took_us` |
 | `command.refused` | warn | `Core::send` 遇到 hub 邮箱满或已关闭，命令未能入队时发出 | `kind` `code`（`busy`） |
 | `hub.turn.slow` | warn | hub 单次消息处理超过预算 `HUB_TURN_BUDGET_US`（1000 µs）时发出 | `kind` `took_us` |
-| `notice.said` | info | 核心通过 `Voice::say` 向界面发出一条稳定提示代码时发出 | `code` |
-| `job.start` | info | `desk` 或 `Work` 的一件异步/阻塞活开始执行时发出 | `kind`（`boot`、`settings`、`sign`、`confirm_signin`、`signout`、`discard_local`、`signin`、`create`、`recover`、`quota`、`profile`、`claim`、`clip`、`rotation_saved`、`calendar`、`install`、`refresh`、`change`、`note`、`refine.prepare`、`remove`、`restore`、`term`、`topic.save`、`topic.remove`、`topic.import`、`topic.remember`、`title.pick`、`titles`、`destroy`、`export`、`export.write`、`export.audio`、`host.make`、`host.slot`、`host.gone`、`host.recover`、`file.begin`、`file`、`import.open`、`import`、`write.commit`、`own_key`、`diagnose`、`index.sync`、`sweep`、`write`、`move`） `job`（递增序号） `waited_ms` |
+| `report.unavailable` | warn | 出错统计或遥测批次发送失败，已按退避或丢弃策略处理 | 无 |
+| `telemetry.reset` | info | 用户在设置中重置随机安装编号，清掉本地旧编号并生成新编号后发出 | 无 |
+| `feedback.sent` | info；失败时 warn | 一键反馈提交结束时发出（绝不含说明正文、回执码或安装编号） | `code`（`ok` 或失败码） `bundle`（是否附带诊断包） |
+| `notice.said` | info | 核心通过 `Voice::say` 或 `Voice::say_about` 向界面发出一条稳定提示代码时发出 | `code` `rec`（只在提示关于某一场录音时有，如交城的结果） |
+| `file.cancel` | info | 用户用 `Command::CancelFile` 停下一场录音的交城时发出；结果随后看 `job.done(kind = "file")` 与 `notice.said` | `rec` `queued`（`true` 表示还在排队、尚未开始传） |
+| `file.hurry` | info | 用户用 `Command::RetryFile` 结束交城的退避等待、要求马上再试时发出 | `rec` |
+| `job.start` | info | `desk` 或 `Work` 的一件异步/阻塞活开始执行时发出 | `kind`（`boot`、`settings`、`sign`、`confirm_signin`、`signout`、`discard_local`、`signin`、`create`、`recover`、`quota`、`profile`、`claim`、`clip`、`rotation_saved`、`calendar`、`install`、`refresh`、`change`、`note`、`refine.prepare`、`remove`、`restore`、`term`、`topic.save`、`topic.remove`、`topic.import`、`topic.remember`、`title.pick`、`titles`、`destroy`、`export`、`export.write`、`export.audio`、`host.make`、`host.slot`、`host.gone`、`host.recover`、`file.begin`、`file`、`import.open`、`import`、`write.commit`、`own_key`、`diagnose`、`feedback.prepare`、`index.sync`、`sweep`、`write`、`move`） `job`（递增序号） `waited_ms` |
 | `job.done` | info；`code != "ok"` 时 warn | `desk` 或 `Work` 的一件活结束时发出 | `kind`（同上） `job` `code`（`ok` / `stale` / `cancelled` / `panic` 或失败码） `ms` |
 | `job.again` | warn | 后台或重试任务（`write`、`file`、`create`、`claim`）遇可恢复失败，退避等待下一次重试时发出 | `kind` `why` `wait_ms` `n` |
 | `import.start` | info | 后台文件导入池开始解码一条音频文件时发出 | `rec` |
@@ -157,10 +166,12 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `host.state` | info；失败退回 `Idle` 时 warn | 主持状态机 `HostState` 切换或对外开关变化时发出 | `from` `to`（`Idle` / `Arming` / `Armed` / `Live` / `Stopping`） `why` `outbound` `viewers` |
 | `host.room` | info；失败时 warn | 向服务器发送 `make`、`slot` 或 `gone` 请求结束时发出（不含房间 id 或密钥） | `action`（`make` / `slot` / `gone`） `code` `viewers` `ms` |
 | `host.recover` | info；失败时 warn | 启动或登录发现遗留 `host.lock` 后自动发 `gone` 清理结束时发出 | `code`（`ok` / `gone` 或失败码） |
+| `venue.captions` | warn | 更换语音密钥时驻场字幕重启命令未能入队 | `code` |
 | `venue.phase` | info | 驻场模式阶段 `VenuePhase` 发生转换（含静默窗、闭门断麦与收音启停）时发出 | `from` `to`（`Off` / `Quiet` / `Paused` / `Armed` / `Capturing`） `mic` |
-| `venue.reel` | info；缓冲池满时 warn | 驻场明文 `.ogg` 音卷新建、5 分钟封片、封卷或崩溃恢复时发出（不含场地名或路径） | `op`（`open` / `part` / `seal` / `recover` / `full`） `why` `parts` `ms` |
-| `venue.upload` | info；失败时 warn | 驻场后台上传任务向城邦主机递交 `tape/reel` 或流式 `.ogg` 分片结束时发出 | `code`（`ok` 或失败码） `parts` `bytes` `ms` |
+| `venue.reel` | info；缓冲池满时 warn | 驻场加密暂存的 Ogg 音卷新建、5 分钟封片、封卷或崩溃恢复时发出（不含场地名或路径） | `op`（`open` / `part` / `seal` / `recover` / `full` / `retry` / `failed`） `why` `parts` `ms` |
+| `venue.upload` | info；失败时 warn | 驻场后台上传任务向城邦主机递交 `tape/reel` 或已校验的 Ogg 分片结束时发出 | `code`（`ok` 或失败码） `parts` `bytes` `ms` |
 | `refine.state` | info；到 `Failed` 时 warn | 整场精修状态机 `RefineStatus` 切换时发出（`Draft` / `Refining` / `Refined` / `Failed`） | `rec` `from` `to` `why` `take` |
+| `tape.recover` | warn | 未封口录音自动恢复次数超过上限，跳过继续自动重试以防崩溃循环 | `rec` `code`（`exhausted`） `attempts` |
 | `migrate.helper.done` | info；失败时 warn | 一跳升级遇 0.8.5/0.8.6 未交接旧库时，后台调用随包内置 `zutalk-handover-08` 写出 `handover/` 结束时发出（绝不含路径或录音信息） | `code`（`ok` / `migrate.missing`） `exit`（仅失败时，子进程退出码） |
 | `migrate.repoint` | info；读写旧库失败时 warn | 0.8 旧库里仍记在改名前文件夹（Zulangue）下的音频块，被改指到 `ZuTalk/audio/` 下真实所在位置时发出；改指后会让 `zutalk-handover-08` 重新交接一次，补上曾因「音频不在数据文件夹」被跳过的录音（绝不含路径或录音信息） | `code`（`ok` / `migrate.db`） `rows`（改指的音频块数，仅 `ok`） |
 | `migrate.done` | info；有跳过项或失败时 warn | 0.8 资料库后台搬运任务（`job.move`）结束时发出（绝不含录音标题、id、路径或 DID） | `moved`（本次新搬入条数） `already`（书架已存在含墓碑条数） `skipped`（失败跳过条数） `code`（`ok` 或失败码） `ms` |
@@ -183,6 +194,7 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 |---|---|---|---|
 | `capture.source.open` | info | 采集声源线程成功打开一个音频输入设备时发出 | `source`（声源序号，0 起） `ms` |
 | `capture.source.broke` | warn | 某个音频声源中断，准备退避后重开时发出 | `source` `why` `wait_ms` |
+| `capture.source.chosen` | info | 录音进行中用户改选了麦克风，该声源线程发现后立即去开新设备时发出（不退避、不计入 `capture.reopens`、不发「已重连」提示；旧设备保持打开，直到新设备的音频送达采集泵） | `source` |
 | `capture.source.ended` | error | 某个音频声源遇到不可恢复错误（如无权限），放弃该声源时发出 | `source` `why` |
 | `capture.pad` | warn | 时钟策略（`wall_clock_policy`）决定补静音以对齐墙上时钟时发出 | `ms`（补的静音毫秒数） |
 | `capture.end` | error | 时钟策略判定落后超限（如合盖睡眠 > 60 秒）而主动结束采集时发出 | `why`（`asleep`） |
@@ -196,7 +208,9 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | 事件 | 级别 | 谁在什么时候发 | 字段 |
 |---|---|---|---|
 | `recording.start` | info | 一场录音建立并开始采集时发出 | `rec` `source`（`mic` / `system` / `both` / `file`） `lanes` `columns` `captions`（`live` / `file` / `captions.off` / `captions.no_key`） |
+| `recording.first_word` | info | 一场录音首次收到非空字幕词（定稿或草稿尾行）时发出一次，同时记入 `caption.start_ms` 与 `caption.first_ms` 延迟分布 | `rec` `start_ms`（从点击开始到首字毫秒数） `first_ms`（从首块音频到首字毫秒数） |
 | `recording.phase` | info；到 `Ended` 带失败代码时 error | 录音生命周期状态机 `Phase` 每次切换时发出（含上一阶段耗时） | `rec` `from` `to`（`Opening` / `Recording` / `Paused` / `Closing.Capture` / `Closing.Tape` / `Closing.Lanes` / `Closing.Frame` / `Closing.Draft` / `Sealing` / `Ended`） `why` `ms` |
+| `recording.mic` | info | 录音进行中设置里的麦克风变了、且声音来源结构与本场开始时相同，录音任务把新选择交给采集时发出 | `rec` `named`（`true` 指定了设备，`false` 跟随系统默认） `taken`（采集是否有可改选的麦克风声源） |
 | `recording.end` | info；带失败代码时 error | 一场录音彻底收尾（封好 tape 并落盘）后发出 | `rec` `code`（`done` 或结束原因码） `ms` |
 | `session.status` | info | 面向界面的录音状态句 `Status` 发生变化时发出 | `rec` `from` `to`（`Recording` / `Paused` / `AudioOnly` / `Connecting` / `Behind`） `why` |
 | `lane.open` | info；失败时 warn | 一条字幕 lane 每次尝试取钥匙并拨号连接服务后发出（成败都发） | `lane` `code`（`ok` 或失败码） `keys_ms` `dial_ms`（未到拨号为 0） |
@@ -215,6 +229,7 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 
 | 事件 | 级别 | 谁在什么时候发 | 字段 |
 |---|---|---|---|
+| `shell.power` | warn | Windows 防休眠请求或释放失败 | `code` |
 | `shell.join` | info | 一个窗口向外壳推送任务 `shell.pump` 订阅事件通道时发出 | `window` `replaced`（是否顶掉了该窗口旧通道） |
 | `shell.sink.gone` | warn | 某个窗口的通道已关闭或发送时 panic，被推送任务移出订阅表时发出 | `window` `why`（`closed` / `panic`） |
 | `shell.captions` | info；失败时 warn | 外壳按 `State.captions` 变化向字幕窗投递显隐请求后发出 | `shown` `code`（`ok` / `missing` / `failed`） |
@@ -223,6 +238,10 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `shell.main_thread.stalled` | warn | 外壳主线程心跳超过 `BEAT_STALLED_MS`（2000 ms）未回时发出（每次停滞仅一条） | `waited_ms` |
 | `shell.main_thread.back` | info | 停滞的主线程终于执行完那次心跳回调时发出 | `stalled_ms` |
 | `ui.frame.gap` | warn | 界面每秒回报中 `gaps > 0`（两次 rAF 间隔超 250 ms）时外壳写出 | `window` `gap_ms` `n` |
+| `update.channel` | warn | 读取更新渠道失败，使用正式版 | `code`（`read`） |
+| `update.exit` | info；出错时 warn | 退出时更新已推迟、失败或退出任务已关闭 | `code`（`deferred` / `failed` / `closed`） |
+| `update.cache` | info；出错时 warn | 已验证缓存命中、写入失败或清理失败 | `code`（`hit` / `write` / `clear`） |
+| `update.progress` | warn | 主窗口未收到下载进度 | `code`（`emit`） |
 | `update.look` | info；出错时 warn | 外壳 `updates` 任务查了一次新版本后发出 | `code`（`none` / `ready` / `update`） |
 
 ### 服务器
@@ -230,6 +249,7 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | 事件 | 级别 | 谁在什么时候发 | 字段 |
 |---|---|---|---|
 | `server.start` | info | 服务器装好日志后写出的第一行 | `version` |
+| `client.errors` | info | 版本、系统、架构、预定义错误码及计数。服务端接收匿名汇总，不含身份及原始日志 | `version` `os` `arch` `code` `count` |
 | `server.request` | info；状态 ≥ 500 时 warn | 服务器答完一个 HTTP 请求时由中间件发出（不带路径参数与正文） | `route`（`ROUTES` 表代码，未命中为 `none`） `status` `ms` |
 | `server.sweep` | debug | 服务器执行一次过期房间清扫后发出 | `ms` `removed` |
 | `server.cities` | info | 服务器启动时读完 `ZUTALK_CITIES` 后发出 | `cities`（所服务城的个数） |
@@ -237,6 +257,17 @@ grep '"snap":1' <数据目录>/logs/zutalk.jsonl
 | `grant.refuse` | info | 额度验签通过、但签名者不被认时发出 | `code`（`coordinator` / `city` / `city-doc` / `city-host` / `directory`） |
 | `city.fetch` | info；失败时 warn | 服务器取完一座城的治理链（在受监督任务 `city.fetch` 里）后发出 | 成功：`code`=`ok` `records` `invitations` `discarded`（验签不过而丢掉的） `verified`（这次新验的） `terms` `ms`；失败：`code` `ms` |
 | `city.fork` | warn | 取到的治理链有分叉（两条记录列同一条为前一条，主机出错）时发出 | `forks` |
+| `server.watch` | info | 服务器启动时读完监控、告警与来源头配置后发出 | `pages` `bot` `header` |
+| `telemetry.batch` | info | 服务器收下并入库一批客户端遥测事件后发出（不含安装编号与地址） | `events` `added` `dropped` `fresh` |
+| `telemetry.full` | warn | 服务器当日遥测总条数达到上限，拒绝后续批次时发出 | `events` |
+| `telemetry.forget` | info | 服务器响应安装删除请求并清除其名下事件后发出 | `events` |
+| `telemetry.sweep` | info | 监控任务清理到期原始事件、不活跃安装、旧日汇总与到期反馈后发出 | `events` `installs` `daily` `feedback` |
+| `telemetry.watch` | warn | 监控任务轮询汇总、清理或告警失败时发出 | `code` |
+| `feedback.kept` | info | 服务器收下一份用户反馈及可选诊断包后发出（不含说明正文、回执码与安装编号） | `note_bytes` `bundle_bytes` `numbered` |
+| `alert.raised` | info | 告警规则触发一条新崩溃、错误突增、上报中断或日报时发出 | `rule`（`crash` / `spike` / `silent` / `digest`） `sent` |
+| `alert.dropped` | warn | 每小时告警条数达到上限，丢弃后续告警时发出 | `rule` |
+| `alert.unsent` | warn | 向通知机器人投递告警失败时发出（只记状态码，不记带密钥的地址） | `rule` `status` |
+| `ops.refused` | warn | 监控页同一来源每分钟输错口令次数超限时发出 | `code`（`busy`） |
 
 ## 出了事先看什么
 

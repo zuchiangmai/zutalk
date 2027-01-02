@@ -612,7 +612,7 @@ impl Bench {
     pub async fn search(&self, q: &str) -> SearchResult {
         match self
             .core
-            .query(Query::Search { query: q.into(), limit: 200 })
+            .query(Query::Search { query: q.into(), limit: 200, tz_offset_min: 0 })
             .await
             .expect("search query")
             .value

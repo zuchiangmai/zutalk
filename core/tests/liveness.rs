@@ -334,7 +334,9 @@ async fn nothing_said_or_secret_reaches_the_log() {
         op: NoteOp::Edit { key: note_key, text: secret_note_edit.into() },
     });
 
-    let _ = bench.query(Query::Search { query: secret_query.into(), limit: 50 }).await;
+    let _ = bench
+        .query(Query::Search { query: secret_query.into(), limit: 50, tz_offset_min: 0 })
+        .await;
     let _ = bench.query(Query::Recording { id: rec_id.clone() }).await;
     let _ = bench.query(Query::Transcript { id: rec_id.clone(), take: Some(0), chunk: 0 }).await;
     let _ = bench.query(Query::LibrarySummary { tz_offset_min: 480 }).await;
@@ -868,9 +870,18 @@ async fn a_recording_says_when_it_starts_how_it_goes_and_when_it_ends() {
         .collect();
     assert_eq!(all_rec1.first(), Some(&"recording.start"));
     assert_eq!(all_rec1.last(), Some(&"recording.end"));
+    let first_words: Vec<_> = bench
+        .seen()
+        .of("recording.first_word")
+        .into_iter()
+        .filter(|l| l.text("rec") == Some(rec1.as_str()))
+        .collect();
+    assert_eq!(first_words.len(), 1, "{first_words:?}");
     let non_phase: Vec<&str> = all_rec1
         .into_iter()
-        .filter(|&code| code != "recording.phase" && code != "topic.context")
+        .filter(|&code| {
+            code != "recording.phase" && code != "topic.context" && code != "recording.first_word"
+        })
         .collect();
     assert_eq!(
         non_phase,
@@ -2063,7 +2074,7 @@ async fn a_stop_keeps_everything_said_and_recorded() {
         .seen()
         .of("task.end")
         .into_iter()
-        .filter(|l| l.text("tree") == Some("recording"))
+        .filter(|l| matches!(l.text("tree"), Some("recording" | "captions")))
         .collect();
     assert_eq!(rec_ends.len(), 5, "expected 5 recording task.end events, got {rec_ends:?}");
     let mut task_names: Vec<&str> = rec_ends.iter().filter_map(|l| l.text("task")).collect();
@@ -2191,7 +2202,7 @@ async fn a_recording_without_a_key_has_no_lanes_and_stops_the_same_way() {
         .seen()
         .of("task.end")
         .into_iter()
-        .filter(|l| l.text("tree") == Some("recording"))
+        .filter(|l| matches!(l.text("tree"), Some("recording" | "captions")))
         .collect();
     let mut task_names: Vec<&str> = rec_ends.iter().filter_map(|l| l.text("task")).collect();
     task_names.sort_unstable();
@@ -2908,7 +2919,9 @@ async fn five_minute_recording_with_twenty_commands_measures_hub_turns() {
                 change: Change::Title { text: format!("Renamed {i}") },
             }),
             1 => {
-                let _ = bench.query(Query::Search { query: "findme".into(), limit: 50 }).await;
+                let _ = bench
+                    .query(Query::Search { query: "findme".into(), limit: 50, tz_offset_min: 0 })
+                    .await;
                 bench.send(Command::Note {
                     id: existing.into(),
                     op: NoteOp::Add {
@@ -3121,7 +3134,9 @@ async fn a_diagnosis_holds_nothing_that_was_said_and_no_secret() {
         id: rec_id.clone(),
         change: Change::Title { text: secret_title.into() },
     });
-    let _ = bench.query(Query::Search { query: secret_query.into(), limit: 50 }).await;
+    let _ = bench
+        .query(Query::Search { query: secret_query.into(), limit: 50, tz_offset_min: 0 })
+        .await;
     tokio::time::sleep(Duration::from_millis(60_000)).await;
 
     bench.stop_recording().await;
@@ -3666,7 +3681,7 @@ async fn two_minute_recording_tally_matches_the_table() {
     let rec_id = bench.start_recording().await;
 
     tokio::time::sleep(Duration::from_millis(60_000)).await;
-    let _ = bench.query(Query::Search { query: "w000".into(), limit: 50 }).await;
+    let _ = bench.query(Query::Search { query: "w000".into(), limit: 50, tz_offset_min: 0 }).await;
     bench.send(Command::Export {
         id: rec_id.clone(),
         exporter: "markdown".into(),
@@ -3737,6 +3752,8 @@ async fn two_minute_recording_tally_matches_the_table() {
         "tape.batch_ms",
         "draft.batch_ms",
         "caption.lag_ms",
+        "caption.start_ms",
+        "caption.first_ms",
         "lane.keys_ms",
         "lane.dial_ms",
         "desk.wait_ms",

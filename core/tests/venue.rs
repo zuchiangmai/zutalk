@@ -1,5 +1,5 @@
 //! End-to-end tests for Venue Mode: `space/item` lookup with HTTP `Date` clock-offset alignment,
-//! `tape/reel` signing, Ogg CRC-32 `.ogg.part` power-loss recovery, plaintext `.ogg` spooling,
+//! `tape/reel` signing, Ogg CRC-32 `.ogg.part` power-loss recovery, authenticated audio spooling,
 //! `< 50 ms` hot space switching without microphone reopen, `Pause 30m` physical mic release,
 //! and incremental `POST /.well-known/zu-recs` + `PUT /.well-known/zu-blob/<cid>` background sync.
 
@@ -34,8 +34,8 @@ use zutalk_core::rt::http;
 use zutalk_core::rt::stats::Stats;
 use zutalk_core::rt::supervise::End;
 
-const CITY: &str = "did:zu:venuecityvenuecityvenue";
-const ORGANIZER: &str = "did:zu:organizer";
+const CITY: &str = "did:zu:citycitycitycitycitycity";
+const ORGANIZER: &str = "did:zu:hosthosthosthosthosthost";
 
 fn key(by: &str) -> SecretKey {
     SecretKey::from_seed(&[if by == ME { 5 } else { 9 }; 32])
@@ -75,6 +75,7 @@ impl CityHold {
 impl Respond for VenueCity {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let mut hold = self.0.lock().unwrap();
+        crate::common::capture_archive_request(request);
         let (method, path) = (request.method.as_str(), request.url.path());
         let param = |name: &str| {
             request.url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
@@ -303,8 +304,10 @@ async fn spaces_query_sorts_active_spaces_and_parses_http_date_clock_offset() {
     assert_eq!(body_json["terms"], json!(["Zuzalu", "ZuChiangMai"]));
 }
 
-#[test]
-fn power_loss_ogg_part_truncates_to_last_valid_crc_page_and_stamps_eos() {
+#[tokio::test]
+async fn power_loss_ogg_part_truncates_to_last_valid_crc_page_and_stamps_eos() {
+    let _guard = STORE.lock().await;
+    signed_in();
     let tmp = tempfile::tempdir().unwrap();
     let spool = tmp.path().join(VENUE_SPOOL_DIR);
     let reel_dir = spool.join("1800000000000-deadbeef");
@@ -355,15 +358,20 @@ fn power_loss_ogg_part_truncates_to_last_valid_crc_page_and_stamps_eos() {
     assert!(final_ogg.is_file());
 
     let raw = fs::read(&final_ogg).unwrap();
-    let mut reader = PacketReader::new(Cursor::new(&raw));
-    let mut packets = 0usize;
-    while let Some(pkt) = reader.read_packet().unwrap() {
-        packets += 1;
-        if pkt.last_in_stream() {
-            break;
-        }
-    }
-    assert!(packets >= 100, "recovered Ogg stream must decode cleanly with EOS page");
+    assert!(raw.starts_with(b"ZVEN"));
+    assert_eq!(recover_spool(&spool), 0);
+    assert_eq!(raw, fs::read(&final_ogg).unwrap());
+    let mut padded = raw.clone();
+    padded.extend_from_slice(&[0; 64]);
+    fs::write(&part_path, padded).unwrap();
+    assert_eq!(recover_spool(&spool), 0);
+    assert!(!part_path.exists());
+    assert_eq!(raw, fs::read(&final_ogg).unwrap());
+    let mut broken = raw.clone();
+    broken[24] ^= 1;
+    fs::write(&final_ogg, &broken).unwrap();
+    assert!(recover_ogg_part_file(&final_ogg).is_err());
+    assert_eq!(fs::read(&final_ogg).unwrap(), broken);
 
     let saved: ReelManifest =
         serde_json::from_slice(&fs::read(reel_dir.join("reel.json")).unwrap()).unwrap();
@@ -377,13 +385,13 @@ fn power_loss_ogg_part_truncates_to_last_valid_crc_page_and_stamps_eos() {
 
     let empty_part = reel_dir.join("001.ogg.part");
     fs::write(&empty_part, b"corrupt").unwrap();
-    assert!(recover_ogg_part_file(&empty_part).unwrap().is_none());
-    assert!(!empty_part.exists());
+    assert!(recover_ogg_part_file(&empty_part).is_err());
+    assert!(empty_part.exists());
     assert_ne!(ogg_page_crc32(b"OggS\x00\x02"), 0);
 }
 
 #[tokio::test]
-async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pause_and_uploads() {
+async fn venue_mode_spools_encrypted_ogg_hot_switches_space_releases_mic_on_pause_and_uploads() {
     let _guard = STORE.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     signed_in();
@@ -486,6 +494,8 @@ async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pa
     app.send(Command::VenueStart);
     let armed = app.until(|s| s.venue.phase == VenuePhase::Armed).await;
     assert_eq!(armed.venue.space_name, "Main Stage");
+    app.send(Command::Update);
+    app.notice("update.recording").await;
     assert_eq!(mic.opens.load(Ordering::Acquire), mic_opens_before_venue + 1);
     assert_eq!(mic.active.load(Ordering::Acquire), 1);
 
@@ -514,6 +524,9 @@ async fn venue_mode_spools_unencrypted_ogg_hot_switches_space_releases_mic_on_pa
 
     let capturing = app.until(|s| s.venue.phase == VenuePhase::Capturing).await;
     assert_eq!(capturing.venue.space_name, "Main Stage");
+    let dir =
+        fs::read_dir(tmp.path().join(VENUE_SPOOL_DIR)).unwrap().next().unwrap().unwrap().path();
+    assert!(fs::read(dir.join("0000.ogg.part")).unwrap().starts_with(b"ZVEN"));
 
     let workshop_path = armed.venue.spaces[1].path.clone();
     let switch_started = Instant::now();
@@ -626,40 +639,50 @@ async fn boot_with_venue_enabled_stays_off_and_uploads_recovered_spool_in_backgr
     }
     Mock::given(any()).respond_with(city.clone()).mount(&server).await;
 
-    let spool_dir = tmp.path().join(VENUE_SPOOL_DIR).join("1800000000000-crashboot");
-    fs::create_dir_all(&spool_dir).unwrap();
-    let format = named("meeting").unwrap();
-    let mut enc = Encoder::new(format).unwrap();
-    let delay = enc.delay().unwrap();
-    let part_path = spool_dir.join("0000.ogg.part");
-    {
-        let out_file = fs::File::create(&part_path).unwrap();
-        let mut ogg = OggOpus::new(out_file, format, delay).unwrap();
-        for b in 0..20u32 {
-            let floats: Vec<f32> =
-                speech_pcm(b).into_iter().map(|s| f32::from(s) / 32_768.0).collect();
-            let coded = enc.block(b, &floats).unwrap();
-            for pkt in opus_packets(&coded).unwrap() {
-                ogg.push(pkt).unwrap();
-            }
-        }
+    let (spool_dir, crash_manifest) = seed_interrupted_reel(tmp.path(), &server.uri());
+    let root = spool_dir.parent().unwrap();
+    for (name, by) in [("unclaimed", None), ("other", Some(ORGANIZER.to_owned()))] {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        let foreign = ReelManifest {
+            reel_key: name.into(),
+            by,
+            fatal_error: Some("city.bad".into()),
+            state: ReelState::Sealed,
+            ..crash_manifest.clone()
+        };
+        fs::write(dir.join("reel.json"), serde_json::to_vec(&foreign).unwrap()).unwrap();
     }
-    let crash_manifest = ReelManifest {
-        reel_key: "1800000000000-crashboot".into(),
-        city: server.uri(),
-        city_did: CITY.into(),
-        space: format!("{ORGANIZER}~main-stage"),
-        space_name: "Main Stage".into(),
-        start: 1_800_000_000_000,
-        end: 1_800_000_002_000,
-        state: ReelState::Recording,
-        spoken: vec!["zh".into()],
-        shown: vec!["zh".into(), "en".into()],
-        terms: vec!["RecoveredTerm".into()],
-        ..ReelManifest::default()
-    };
-    fs::write(spool_dir.join("reel.json"), serde_json::to_vec(&crash_manifest).unwrap()).unwrap();
-
+    for name in ["empty", "delivered", "missing"] {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        let mut older = ReelManifest {
+            reel_key: name.into(),
+            start: crash_manifest.start - 5_000,
+            end: crash_manifest.start - 1_000,
+            state: ReelState::Sealed,
+            ..crash_manifest.clone()
+        };
+        if name != "empty" {
+            older.parts.push(zutalk_core::out::venue::SpoolPartMeta {
+                n: 0,
+                file_name: "0000.ogg".into(),
+                cid: Cid::of(Codec::Raw, b"missing").to_string(),
+                size: 7,
+                t0: 0,
+                dur: 4000,
+                lv: String::new(),
+            });
+        }
+        if name == "delivered" {
+            older.uploaded_mask = 1;
+            older.sealed_delivered = true;
+        }
+        if name != "missing" {
+            fs::write(dir.join("leftover.tmp"), b"keep").unwrap();
+        }
+        fs::write(dir.join("reel.json"), serde_json::to_vec(&older).unwrap()).unwrap();
+    }
     let mut persisted = Setup::initial();
     persisted.venue = VenueSetup {
         enabled: true,
@@ -682,7 +705,25 @@ async fn boot_with_venue_enabled_stays_off_and_uploads_recovered_spool_in_backgr
             s.me.as_deref() == Some(ME) && s.venue.spaces.len() == 1 && s.venue.synced_reels == 1
         })
         .await;
+    for name in ["unclaimed", "other"] {
+        let m: ReelManifest =
+            serde_json::from_slice(&fs::read(root.join(name).join("reel.json")).unwrap()).unwrap();
+        assert_eq!(m.fatal_error.as_deref(), Some("city.bad"));
+        assert!(!synced.venue.transfers.iter().any(|row| row.reel_key == name));
+    }
     assert_eq!(synced.venue.phase, VenuePhase::Off, "boot must never auto-enter VenuePhase::Armed");
+    for name in ["empty", "delivered", "missing"] {
+        let dir = root.join(name);
+        let older: ReelManifest =
+            serde_json::from_slice(&fs::read(dir.join("reel.json")).unwrap()).unwrap();
+        assert_eq!(older.fatal_error.as_deref(), Some("venue.recovery"));
+        if name == "missing" {
+            assert_eq!(older.uploaded_mask, 0);
+            assert_eq!(older.last_at, 0);
+        } else {
+            assert_eq!(fs::read(dir.join("leftover.tmp")).unwrap(), b"keep");
+        }
+    }
     assert_eq!(mic.opens.load(Ordering::Acquire), 0, "boot must never open microphone");
     assert_eq!(mic.active.load(Ordering::Acquire), 0);
 
@@ -700,4 +741,284 @@ async fn boot_with_venue_enabled_stays_off_and_uploads_recovered_spool_in_backgr
     assert_eq!(body_json["shown"], json!(["zh", "en"]));
     assert_eq!(body_json["terms"], json!(["RecoveredTerm"]));
     assert_eq!(hold.files.len(), 1);
+    let file = zu::Blob::of(hold.files.values().next().unwrap(), "audio/ogg").unwrap();
+    let progress = sign_reel(
+        &Me { did: ME.into(), key: Arc::new(key(ME)) },
+        CITY,
+        &crash_manifest.reel_key,
+        &ReelSpec {
+            space: crash_manifest.space,
+            space_name: Some(crash_manifest.space_name),
+            state: ReelState::Recording,
+            start: crash_manifest.start,
+            end: crash_manifest.end,
+            spoken: crash_manifest.spoken,
+            shown: crash_manifest.shown,
+            terms: crash_manifest.terms,
+            parts: vec![ReelPart { t0: 0, dur: 2000, lv: String::new(), file }],
+        },
+        crash_manifest.end,
+    )
+    .unwrap();
+    if let Some(dir) = std::env::var_os("ZUTALK_ARCHIVE_FIXTURES") {
+        fs::write(
+            std::path::Path::new(&dir).join("recording.cbor"),
+            zu::query::answer(&progress, None),
+        )
+        .unwrap();
+    }
+    let mut reader = PacketReader::new(Cursor::new(hold.files.values().next().unwrap()));
+    let mut packets = 0;
+    while let Some(pkt) = reader.read_packet().unwrap() {
+        packets += 1;
+        if pkt.last_in_stream() {
+            break;
+        }
+    }
+    assert!(packets >= 50);
+}
+
+#[tokio::test]
+async fn recovery_keeps_orphans_and_reconciles_a_finalized_first_part() {
+    let _guard = STORE.lock().await;
+    signed_in();
+    let root = tempfile::tempdir().unwrap();
+    let format = named("meeting").unwrap();
+    let mut encoder = Encoder::new(format).unwrap();
+    let mut ogg = OggOpus::new(Vec::new(), format, encoder.delay().unwrap()).unwrap();
+    for i in 0..25 {
+        let samples: Vec<_> = speech_pcm(i).into_iter().map(|v| f32::from(v) / 32768.0).collect();
+        for packet in opus_packets(&encoder.block(i, &samples).unwrap()).unwrap() {
+            ogg.push(packet).unwrap();
+        }
+    }
+    let plain = ogg.finish().unwrap();
+    for name in ["missing", "broken", "renamed"] {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("0000.ogg"), &plain).unwrap();
+        if name == "broken" {
+            fs::write(dir.join("reel.json"), b"{").unwrap();
+        }
+        if name == "renamed" {
+            fs::write(dir.join("0001.ogg.part"), []).unwrap();
+            fs::write(dir.join("reel.json"), br#"{"reel_key":"renamed","parts":[]}"#).unwrap();
+        }
+    }
+    assert_eq!(recover_spool(root.path()), 1);
+    assert_eq!(recover_spool(root.path()), 0);
+    for name in ["missing", "broken", "renamed"] {
+        let part = root.path().join(name).join("0000.ogg");
+        let data = fs::read(&part).unwrap();
+        assert!(data.starts_with(b"ZVEN"));
+        assert_eq!(
+            recover_ogg_part_file(&part).unwrap().unwrap().2.cid,
+            Cid::of(Codec::Raw, &plain)
+        );
+    }
+    assert!(!root.path().join("renamed/0001.ogg.part").exists());
+    fs::write(root.path().join("renamed/0001.ogg.part"), b"ZVEN\x01").unwrap();
+    assert_eq!(recover_spool(root.path()), 0);
+    assert!(!root.path().join("renamed/0001.ogg.part").exists());
+    let manifest: ReelManifest =
+        serde_json::from_slice(&fs::read(root.path().join("renamed/reel.json")).unwrap()).unwrap();
+    assert_eq!(manifest.state, ReelState::Sealed);
+    assert_eq!(manifest.parts.len(), 1);
+    assert_eq!(manifest.parts_uploaded(), 0);
+}
+
+#[tokio::test]
+async fn stopping_venue_settles_three_lanes_once_even_if_the_socket_is_offline() {
+    settle_three_lanes(false).await;
+}
+
+#[tokio::test]
+async fn changing_the_speech_key_releases_the_venue_lease_without_stopping_capture() {
+    settle_three_lanes(true).await;
+}
+
+async fn settle_three_lanes(change_key: bool) {
+    let _guard = STORE.lock().await;
+    crate::hub::store(true);
+    let tmp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(crate::pol_host::PolCalls::default()));
+    let pol = crate::pol_host::mock_pol_host(calls.clone()).await;
+    let server = MockServer::start().await;
+    let city = VenueCity::default();
+    city.0.lock().unwrap().seed_space("main", json!({ "name": "Main" }), 100);
+    Mock::given(any()).respond_with(city).mount(&server).await;
+    let mic = FakeMic::default();
+    let mut cfg = config_on(tmp.path(), &pol.uri());
+    cfg.hear = mic.hear();
+    let mut app = App::with(cfg);
+    let initial = app.until(|s| s.left == Some(720_000)).await;
+    let mut setup = initial.setup.clone();
+    setup.shown = vec!["zh".into(), "en".into(), "th".into()];
+    setup.venue = VenueSetup {
+        enabled: true,
+        city: server.uri(),
+        quiet_hours_on: false,
+        live_captions: true,
+        ..VenueSetup::default()
+    };
+    app.send(Command::Setup { setup });
+    app.until(|s| !s.setup.venue.space.is_empty()).await;
+    app.send(Command::VenueStart);
+    app.until(|s| s.venue.phase == VenuePhase::Armed).await;
+    for i in 0..85 {
+        mic.push_block(i * 100, if i < 20 { ambient_pcm(i) } else { speech_pcm(i) });
+    }
+    app.until(|s| s.venue.phase == VenuePhase::Capturing).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !calls.lock().unwrap().live.iter().any(|(_, lanes, _)| *lanes == 3) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("three lanes leased");
+    if change_key {
+        app.send(Command::OwnKey { service: "soniox".into(), key: Some("sk-fresh".into()) });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while calls.lock().unwrap().settled.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("key change returned the previous lease");
+        app.until(|s| s.venue.phase == VenuePhase::Capturing).await;
+    }
+    app.send(Command::VenueStop);
+    app.until(|s| s.venue.phase == VenuePhase::Off).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while calls.lock().unwrap().settled.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("venue lease returned");
+    assert_eq!(calls.lock().unwrap().settled, vec![("sess-pol-1".to_owned(), 0)]);
+}
+
+fn seed_interrupted_reel(
+    data: &std::path::Path,
+    origin: &str,
+) -> (std::path::PathBuf, ReelManifest) {
+    let spool_dir = data.join(VENUE_SPOOL_DIR).join("1800000000000-crashboot");
+    fs::create_dir_all(&spool_dir).unwrap();
+    let format = named("meeting").unwrap();
+    let mut enc = Encoder::new(format).unwrap();
+    let delay = enc.delay().unwrap();
+    let part_path = spool_dir.join("0000.ogg.part");
+    {
+        let out_file = fs::File::create(&part_path).unwrap();
+        let mut ogg = OggOpus::new(out_file, format, delay).unwrap();
+        for b in 0..20u32 {
+            let floats: Vec<f32> =
+                speech_pcm(b).into_iter().map(|s| f32::from(s) / 32_768.0).collect();
+            let coded = enc.block(b, &floats).unwrap();
+            for pkt in opus_packets(&coded).unwrap() {
+                ogg.push(pkt).unwrap();
+            }
+        }
+    }
+    let crash_manifest = ReelManifest {
+        by: Some(ME.into()),
+        reel_key: "1800000000000-crashboot".into(),
+        city: origin.to_owned(),
+        city_did: CITY.into(),
+        space: format!("{ORGANIZER}~main-stage"),
+        space_name: "Main Stage".into(),
+        start: 1_800_000_000_000,
+        end: 1_800_000_002_000,
+        state: ReelState::Recording,
+        spoken: vec!["zh".into()],
+        shown: vec!["zh".into(), "en".into()],
+        terms: vec!["RecoveredTerm".into()],
+        ..ReelManifest::default()
+    };
+    fs::write(spool_dir.join("reel.json"), serde_json::to_vec(&crash_manifest).unwrap()).unwrap();
+
+    (spool_dir, crash_manifest)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switch_during_reel_post_hides_the_old_queue_and_only_its_owner_can_resume() {
+    use zutalk_core::id::keys::Chain;
+    use zutalk_core::out::venue::{VenueCmd, VenueHandle, VenuePorts};
+    use zutalk_core::rt::signal::Register;
+    use zutalk_core::rt::supervise::Tree;
+    let _guard = STORE.lock().await;
+    signed_in();
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let city = VenueCity::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let posts = attempts.clone();
+    Mock::given(any())
+        .respond_with(move |req: &Request| {
+            let response = city.respond(req);
+            if req.method.as_str() == "POST" && posts.fetch_add(1, Ordering::SeqCst) == 0 {
+                response.set_delay(Duration::from_millis(600))
+            } else {
+                response
+            }
+        })
+        .mount(&server)
+        .await;
+    let (spool, _) = seed_interrupted_reel(tmp.path(), &server.uri());
+    let config = config_on(tmp.path(), &server.uri());
+    let tree = Tree::root("test", Stats::new());
+    let handle = VenueHandle::start(
+        &tree,
+        VenuePorts {
+            data: tmp.path().into(),
+            realtime: config.realtime,
+            http: http::client().unwrap(),
+            hear: config.hear,
+            dial: config.dial,
+            frame: Register::new(Default::default()),
+            on_status: Arc::new(|_| {}),
+            on_level: Arc::new(|_, _| {}),
+            on_notice: Arc::new(|_| {}),
+        },
+    );
+    let sign = |did: &str| {
+        handle
+            .offer(VenueCmd::SetIdentity {
+                me: Some(Me { did: did.into(), key: Arc::new(key(did)) }),
+                keys: Arc::new(Chain::new(None)),
+            })
+            .unwrap()
+    };
+    sign(ME);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while attempts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sign(ORGANIZER);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let other = handle.status();
+    assert_eq!((other.queued_bytes, other.queued_segments, other.synced_reels), (0, 0, 0));
+    assert!(other.transfers.is_empty());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    let pending: ReelManifest =
+        serde_json::from_slice(&fs::read(spool.join("reel.json")).unwrap()).unwrap();
+    assert_eq!(pending.by.as_deref(), Some(ME));
+    assert_eq!((pending.uploaded_mask, pending.last_at), (0, 0));
+    assert!(server.received_requests().await.unwrap().iter().all(|r| r.method.as_str() != "PUT"));
+    sign(ME);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.status().synced_reels == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(!spool.exists());
+    tree.cancel();
+    tree.wait().await;
 }

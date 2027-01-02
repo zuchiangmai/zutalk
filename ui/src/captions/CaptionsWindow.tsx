@@ -277,8 +277,11 @@ export function CaptionsWindowView({
     onSelectScene('Stage');
   }, [isFullscreen, onSelectScene]);
 
+  const mac = navigator.platform.startsWith('Mac');
+  const presentationKeys = mac ? '⌃⌘' : 'Ctrl+Shift+';
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         if (menuOpen) {
           e.preventDefault();
@@ -296,7 +299,7 @@ export function CaptionsWindowView({
           return;
         }
       }
-      if (e.ctrlKey && e.metaKey && !e.altKey && !e.shiftKey) {
+      if (e.ctrlKey && !e.altKey && (mac ? e.metaKey && !e.shiftKey : e.shiftKey && !e.metaKey)) {
         const key = e.key.toLowerCase();
         if (key === 'f') {
           e.preventDefault();
@@ -309,7 +312,7 @@ export function CaptionsWindowView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isPresentation, menuOpen, onClose, restoreWindow, toggleBanner, toggleFilled]);
+  }, [mac, isPresentation, menuOpen, onClose, restoreWindow, toggleBanner, toggleFilled]);
 
   const columns = frame?.columns ?? [];
   const visible = review?.columns ?? columns;
@@ -334,7 +337,7 @@ export function CaptionsWindowView({
 
   const alpha = effectiveBgAlpha(style);
   const opacityPct = opacityPercent(style);
-  const bgColor = style.light ? `rgba(255, 255, 255, ${alpha})` : `rgba(1, 42, 31, ${alpha})`;
+  const bgColor = style.light ? `rgba(255, 255, 255, ${alpha})` : `rgba(28, 30, 31, ${alpha})`;
   const rootStyle = {
     background: bgColor,
     '--cap-font-px': `${fontPx}px`,
@@ -665,11 +668,11 @@ export function CaptionsWindowView({
             <hr />
             <button type="button" role="menuitem" className="menu-i" onClick={toggleFilled}>
               <span>{isFullscreen ? t('captions.restore') : t('captions.fill_screen')}</span>
-              <kbd className="cap-kbd">⌃⌘F</kbd>
+              <kbd className="cap-kbd">{presentationKeys}F</kbd>
             </button>
             <button type="button" role="menuitem" className="menu-i" onClick={toggleBanner}>
               <span>{scene === 'Band' ? t('captions.restore') : t('captions.top_banner')}</span>
-              <kbd className="cap-kbd">⌃⌘B</kbd>
+              <kbd className="cap-kbd">{presentationKeys}B</kbd>
             </button>
           </div>
         )}

@@ -6,6 +6,7 @@
 //! leave a short tail on the file that was being written.
 
 pub mod coded;
+pub(crate) mod venue;
 
 use crate::capture::clock::{BLOCK, Block};
 use crate::capture::codec::Format;
@@ -56,6 +57,8 @@ pub enum Pass {
     Write,
     /// To export the audio because the person asked for it.
     Export,
+    /// To play a finished recording back to the person on this device, one stretch at a time.
+    Listen,
     /// To file the recording with its audio in a city's archive, the one place audio may stay.
     City,
 }
@@ -460,6 +463,37 @@ pub(crate) fn revision(dir: &Path) -> io::Result<Option<u64>> {
     Ok(Some(hash.finish()))
 }
 
+/// Maximum automatic recovery attempts per tape before stopping to prevent crash-loops.
+pub const RECOVERY_MAX_TIMES: u32 = 3;
+/// Sidecar marker tracking automatic recovery attempts for an unsealed tape directory.
+const RECOVERY_ATTEMPTS_FILE: &str = "recover.attempts";
+
+/// Increments and persists the recovery attempt count inside `dir`, returning the new count.
+pub fn note_recovery_attempt(dir: &Path) -> io::Result<u32> {
+    let path = dir.join(RECOVERY_ATTEMPTS_FILE);
+    let prior = match fs::read_to_string(&path) {
+        Ok(text) => text.trim().parse::<u32>().unwrap_or(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    let next = prior.saturating_add(1);
+    crate::rt::durable::write(&path, next.to_string().as_bytes())?;
+    Ok(next)
+}
+
+/// Returns `true` when `attempts` has exceeded [`RECOVERY_MAX_TIMES`].
+pub const fn recovery_exhausted(attempts: u32) -> bool {
+    attempts > RECOVERY_MAX_TIMES
+}
+
+/// Removes the recovery attempt marker after a tape recovers cleanly.
+pub fn clear_recovery_attempts(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join(RECOVERY_ATTEMPTS_FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Deletes the audio for good: every minute, then the folder, unless something else is in it
 /// (a write's journal that still owes the service a deletion). Gone already is gone.
 pub fn destroy(dir: &Path) -> io::Result<()> {
@@ -471,6 +505,7 @@ pub fn destroy(dir: &Path) -> io::Result<()> {
     for minute in coded::minutes(dir)? {
         fs::remove_file(dir.join(format!("{minute:05}.{}", coded::EXTENSION)))?;
     }
+    let _ = clear_recovery_attempts(dir); // dropped: marker may not exist
     match fs::remove_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         done => done,

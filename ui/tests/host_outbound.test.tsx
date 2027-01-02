@@ -84,7 +84,7 @@ function startCalendarBus(rows: OutboundRow[] = [], host: State['host'] = { is: 
   const stop = startBus({
     send: async command => { commands.push(command); },
     query: async query => {
-      if (query.view === 'Outbound') return { version, value: { view: 'Outbound', data: rows } };
+      if (query.view === 'Outbound') return { version, value: { view: 'Outbound', data: { rows: rows.slice(query.offset, query.offset + query.limit), total: rows.length } } };
       await delay;
       return { version, value: { view: 'Calendar', data: calendar } };
     },
@@ -290,6 +290,25 @@ describe('City event renames', () => {
     }
   });
 
+  it('does not create an audience room when personal cloud captions are disabled', () => {
+    const commands: Command[] = [];
+    const stop = startBus({
+      send: async command => { commands.push(command); },
+      listen(on) {
+        on({ kind: 'State', is: { ...EMPTY, me: 'did:zu:host',
+          setup: { ...EMPTY.setup, record_only: true, shown: ['en', 'th'] } } });
+        return () => {};
+      },
+    });
+    try {
+      render(<HostPage />);
+      expect(commands.filter(c => c.do === 'HostArm')).toEqual([{ do: 'HostArm', captions: false, event: null }]);
+      expect(screen.getByText(/Turn on cloud captions to share/)).toBeTruthy();
+    } finally {
+      stop();
+    }
+  });
+
   it('updates the host banner, picker and QR without rearming, including after a warm re-entry', async () => {
     const host: State['host'] = {
       is: 'Armed', event: SAMPLE_EVENT, captions: true, viewers: 2, link: 'https://zutalk.example/r/demo',
@@ -355,7 +374,8 @@ describe('City event renames', () => {
       expect(screen.getByText(`${FILING.city} · ${FILING.title}`)).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: 'Re-file' }));
       expect(bus.commands).toEqual([city, city]);
-      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+      expect(screen.queryByRole('button', { name: 'Hold to file' })).toBeNull();
+      expect(screen.queryByText(/transcript, translations and speaker names/i)).toBeNull();
     } finally {
       bus.stop();
     }
@@ -422,7 +442,7 @@ describe('City event renames', () => {
       expect(bus.commands).toEqual([other]);
       await bus.refresh({ ...RENAMED, address: other.address });
       expect(screen.queryByText(RENAMED.events[0].title)).toBeNull();
-      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+      expect(screen.queryByRole('button', { name: 'Hold to file' })).toBeNull();
       expect(bus.commands).toEqual([other, city]);
       await bus.refresh(SAMPLE_CALENDAR);
       expect(screen.getByText(SAMPLE_EVENT.title)).toBeTruthy();
@@ -443,7 +463,7 @@ describe('City event renames', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Load calendar' }));
       expect(screen.getByDisplayValue(address)).toBeTruthy();
       await bus.refresh({ ...RENAMED, address });
-      expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+      expect(screen.queryByRole('button', { name: 'Hold to file' })).toBeNull();
       expect(bus.commands.filter(command => command.do === 'City')).toEqual([city, { do: 'City', address }]);
     } finally {
       bus.stop();
@@ -684,7 +704,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
 
     expect(container.querySelector('header.band')).toBeNull();
     expect(container.querySelector('header.top')).toBeTruthy();
-    expect(screen.getByText('On this device only')).toBeTruthy();
+    expect(screen.getByText('Not shared with viewers')).toBeTruthy();
     expect(screen.queryByRole('img', { name: 'QR code for the link' })).toBeNull();
   });
 
@@ -715,7 +735,6 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
           link: 'https://zutalk.example/r/aaaa1111bbbb2222cccc3333dddd4444#key',
           viewers: 12,
         }}
-        update={null}
         onPause={vi.fn()}
         onResume={vi.fn()}
         onStop={onStop}
@@ -723,7 +742,6 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         onToggleCaptions={vi.fn()}
         onAddNote={vi.fn()}
         onRemoveNote={vi.fn()}
-        onUpdate={vi.fn()}
         onStopOutbound={onStopOutbound}
       />,
     );
@@ -753,20 +771,23 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(button('File to an event').textContent).toContain('File to an event');
     fireEvent.click(button('File to an event'));
     expect(screen.getByText('Choose an event')).toBeTruthy();
-    expect(button('Hold to file').hasAttribute('disabled')).toBe(true);
-    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByText(/transcript, translations and speaker names/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Hold to file' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Include audio' })).toBeNull();
+    expect(screen.queryByText(/transcript, translations and speaker names/i)).toBeNull();
+    expect(screen.queryByText('Choose a city first')).toBeNull();
     await act(async () => { fireEvent.click(button('Event')); });
     fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
+    expect(button('Hold to file').hasAttribute('disabled')).toBe(false);
+    expect(screen.getByText(/transcript, translations and speaker names/i)).toBeTruthy();
     expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByText(/audio can’t be removed/i)).toBeTruthy();
     expect(screen.getByText(/approx\. .* MB/)).toBeTruthy();
     fireEvent.click(button('Text only'));
     fireEvent.click(button('Don’t file'));
     fireEvent.click(button('File to an event'));
-    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     await act(async () => { fireEvent.click(button('Event')); });
     fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
+    expect(button('Include audio').getAttribute('aria-pressed')).toBe('true');
     fireEvent.pointerDown(button('Hold to file'));
     act(() => { vi.advanceTimersByTime(HOLD_TO_FILE_MS); });
     expect(screen.getByText('Transcript · Full audio')).toBeTruthy();
@@ -840,10 +861,11 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     act(() => { vi.advanceTimersByTime(FILE_GRACE_MS); });
     expect(props.onConfirmFile).not.toHaveBeenCalled();
     expect(screen.queryByText(/Filing in/)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Don’t file' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Hold to file' }) === null).toBe(change === 'event');
   });
 
-  it('FileArchiveView_requires_1400ms_hold_and_8s_undo_cancels_before_dispatch', async () => {
+  it('FileArchiveView_requires_1500ms_hold_and_8s_undo_cancels_before_dispatch', async () => {
     vi.useFakeTimers();
     const onConfirmFile = vi.fn();
 
@@ -914,7 +936,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(onConfirmFile).toHaveBeenCalledWith(SAMPLE_CALENDAR.events[0].path, false);
   });
 
-  it('FileArchiveView_resets_and_cancels_grace_when_recording_id_changes', () => {
+  it('FileArchiveView_resets_and_cancels_grace_when_recording_id_changes', async () => {
     vi.useFakeTimers();
     const onConfirmFileA = vi.fn(() => Promise.resolve(true));
     const onConfirmFileB = vi.fn(() => Promise.resolve(true));
@@ -944,7 +966,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Text only' }));
-    // Hold 1.4 s on recording A -> enters 8 s grace window.
+    // Hold 1.5 s on recording A -> enters 8 s grace window.
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Hold to file' }));
     act(() => {
       vi.advanceTimersByTime(HOLD_TO_FILE_MS);
@@ -1024,6 +1046,9 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       />,
     );
     expect(screen.queryByText('Filed')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Hold to file' })).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Event' })); });
+    fireEvent.click(screen.getByRole('option', { name: /Earlier workshop/ }));
     expect(screen.getByRole('button', { name: 'Hold to file' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Include audio' }).getAttribute('aria-pressed')).toBe('true');
   });
@@ -1043,7 +1068,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
       onRequireSignIn: vi.fn(),
     };
     const { rerender } = render(<FileArchiveView {...props} calendar={null} />);
-    expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Hold to file' })).toBeNull();
 
     rerender(<FileArchiveView {...props} refining />);
     expect(screen.getByRole('button', { name: 'Hold to file' }).hasAttribute('disabled')).toBe(true);
@@ -1142,7 +1167,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
     expect(screen.getByText('Filed')).toBeTruthy();
     expect(screen.getByText('Transcript · Full audio')).toBeTruthy();
     expect(screen.getByText('Not sent')).toBeTruthy();
-    expect(screen.getByText('The city’s server could not be reached'.replace('’', "'"))).toBeTruthy();
+    expect(screen.getByText('Couldn’t reach this address. Check the address and your network')).toBeTruthy();
 
     fireEvent.click(screen.getByText('Community kitchen sharing').closest('button')!);
     expect(onOpenRecording).toHaveBeenCalledWith('rec-filed');
@@ -1275,7 +1300,7 @@ describe('P5-04 hosting, filing, and outbound flows', () => {
         onSetup={onSetup}
       />,
     );
-    expect(screen.getByText('Auto')).toBeTruthy();
+    expect(screen.getByText('Auto-detect')).toBeTruthy();
     expect((screen.getByRole('button', { name: '中文' }) as HTMLButtonElement).disabled).toBe(true);
 
     // Inline error state with Retry button.

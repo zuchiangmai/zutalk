@@ -4,6 +4,8 @@
 mod beat;
 #[path = "../diagnostics.rs"]
 mod diagnostics;
+#[path = "../instance.rs"]
+mod instance;
 #[cfg(target_os = "macos")]
 #[path = "../native_panels.rs"]
 mod native_panels;

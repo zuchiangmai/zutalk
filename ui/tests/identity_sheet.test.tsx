@@ -126,7 +126,6 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     expect(identitySheetStep('check', createdUnsaved)).toBe('closed');
     expect(identitySheetStep('recover', createdUnsaved)).toBe('closed');
 
-    // Idle while signed out leaves current step untouched.
     const idleSignedOut: IdentitySheetEvent = {
       is: 'AuthChanged',
       auth: { is: 'Idle' },
@@ -134,7 +133,7 @@ describe('IdentitySheet bus state machine and UI flows', () => {
       rotationUnsaved: false,
     };
     for (const s of steps) {
-      expect(identitySheetStep(s, idleSignedOut)).toBe(s);
+      expect(identitySheetStep(s, idleSignedOut)).toBe(s === 'check' ? 'ask' : s);
     }
 
     // Pure helpers: shortDid & validateHandleInput.
@@ -181,13 +180,12 @@ describe('IdentitySheet bus state machine and UI flows', () => {
 
     const { container } = render(<Shell />);
 
-    // Click sidebar local identity entry to open Ask.
-    fireEvent.click(screen.getByRole('button', { name: 'Local only' }));
+    // The single account entry goes directly to QR sign-in from Settings.
+    expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(screen.getByRole('button', { name: /Account/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     expect(screen.getByRole('dialog')).toBeTruthy();
-    expect(screen.getByText('Welcome to ZuTalk')).toBeTruthy();
-
-    // Click "Sign in with QR" -> dispatches SignIn.
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in with QR' }));
     expect(sent).toContainEqual({ do: 'SignIn' });
 
     // Core pushes Scanning with QR url + expires_at -> renders SVG QR and countdown.
@@ -234,7 +232,10 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Doesn’t match' }));
     expect(sent).toContainEqual({ do: 'CancelSignIn' });
 
-    // Re-enter Check and confirm sign-in.
+    const beforeRetry = sent.filter(cmd => cmd.do === 'SignIn').length;
+    act(() => emit({ kind: 'State', is: { ...baseState, auth: { is: 'Idle' } } }));
+    act(() => emit({ kind: 'State', is: { ...baseState, auth: { is: 'Idle' } } }));
+    expect(sent.filter(cmd => cmd.do === 'SignIn').length).toBe(beforeRetry + 1);
     act(() => {
       emit({
         kind: 'State',
@@ -413,14 +414,13 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     expect(screen.getByText('Welcome to ZuTalk')).toBeTruthy();
   });
 
-  it('creating_and_recovering_disable_back_and_dismiss_cancels_auth', () => {
+  it('creating_and_recovering_prevent_dismissal_during_commit', () => {
     const baseState: State = { ...EMPTY, me: null, auth: { is: 'Creating' } };
     const { bus, sent, emit } = makeTestBus(baseState);
     stopBus = startBus(bus);
 
     render(<Shell />);
 
-    // Creating: Back button must be disabled, and clicking Close (×) must dispatch CancelSignIn.
     act(() => {
       openIdentitySheet('create');
     });
@@ -428,10 +428,10 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     expect(createBack.disabled).toBe(true);
 
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-    expect(sent).toContainEqual({ do: 'CancelSignIn' });
-    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(sent).not.toContainEqual({ do: 'CancelSignIn' });
+    expect(screen.getByRole('dialog')).toBeTruthy();
 
-    // Recovering: Back button must be disabled, and pressing Close (×) must dispatch CancelSignIn.
     sent.length = 0;
     act(() => {
       emit({
@@ -444,8 +444,9 @@ describe('IdentitySheet bus state machine and UI flows', () => {
     expect(recoverBack.disabled).toBe(true);
 
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-    expect(sent).toContainEqual({ do: 'CancelSignIn' });
-    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(sent).not.toContainEqual({ do: 'CancelSignIn' });
+    expect(screen.getByRole('dialog')).toBeTruthy();
   });
 
   it('login_qr_uses_iso_quiet_zone_and_integer_module_scale_for_long_relay_urls', () => {

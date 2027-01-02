@@ -112,6 +112,31 @@ describe('bus channel and state semantics', () => {
     expect(sessionSource.getSnapshot()).toBe(session);
   });
 
+  it('keeps recording controls but drops old captions and the result when the owner changes', () => {
+    const session: Session = {
+      id: 'a-recording', started: 100, status: { is: 'Recording' }, outbound: false,
+      viewers: 0, event_title: null,
+    };
+    const frame = (seq: number) => take({ kind: 'Signal', is: {
+      seq, signal: { of: 'Frame', is: { t_audio: 500, columns: [] } },
+    } });
+    take({ kind: 'State', is: { ...EMPTY, me: 'did:zu:a' } });
+    take({ kind: 'Signal', is: { seq: 1, signal: { of: 'Session', is: session } } });
+    frame(1);
+    expect(frameSource.getSnapshot()).not.toBeNull();
+    take({ kind: 'State', is: EMPTY });
+    take({ kind: 'State', is: { ...EMPTY, me: 'did:zu:b' } });
+    frame(2);
+    expect(frameSource.getSnapshot()).toBeNull();
+    expect(routeSource.getSnapshot()).toEqual({ page: 'live' });
+    take({ kind: 'Signal', is: { seq: 2, signal: { of: 'Session', is: null } } });
+    expect(overviewSource.getSnapshot()).toBeNull();
+    expect(routeSource.getSnapshot()).toEqual({ page: 'home' });
+    take({ kind: 'Signal', is: { seq: 3, signal: { of: 'Session', is: { ...session, id: 'b-recording' } } } });
+    frame(3);
+    expect(frameSource.getSnapshot()).not.toBeNull();
+  });
+
   it('uses the capture clock and releases the previous overview at the next session', () => {
     const session: Session = {
       id: 'first', started: 100, status: { is: 'Recording' }, outbound: false,
@@ -659,7 +684,7 @@ describe('QueryCache', () => {
               value: {
                 view: 'Search',
                 data: {
-                  hits: [{ recording_id: 'r1', kind: 'Title', key: 'title', lang: 'en', snippet: q.query }],
+                  hits: [{ recording_id: 'r1', kind: 'Title', key: 'title', lang: 'en', snippet: q.query, title: '', started: 0 }],
                   truncated: false,
                 },
               },
@@ -718,8 +743,8 @@ describe('QueryCache', () => {
     expect(cancelledSlots).toEqual([]);
 
     // 4. Two rapid Search queries still preempt each other (Search slot stays immediate).
-    const q1 = cache.sourceFor({ view: 'Search', query: 'old', limit: 20 });
-    const q2 = cache.sourceFor({ view: 'Search', query: 'new', limit: 20 });
+    const q1 = cache.sourceFor({ view: 'Search', query: 'old', limit: 20, tz_offset_min: 0 });
+    const q2 = cache.sourceFor({ view: 'Search', query: 'new', limit: 20, tz_offset_min: 0 });
     unsubs.push(q1.subscribe(() => {}), q2.subscribe(() => {}));
     await flush();
 
@@ -860,7 +885,7 @@ describe('mockBus contract across all 10 queries and key commands', () => {
         expect(recentDrafts.value.data.rows.every((r) => r.draft)).toBe(true);
       }
 
-      const search = await bus.query!({ view: 'Search', query: 'Thailand', limit: 20 });
+      const search = await bus.query!({ view: 'Search', query: 'Thailand', limit: 20, tz_offset_min: 0 });
       expect(search.value.view).toBe('Search');
       if (search.value.view === 'Search') {
         expect(search.value.data.hits.some((h) => h.kind === 'Note')).toBe(true);
@@ -885,10 +910,11 @@ describe('mockBus contract across all 10 queries and key commands', () => {
       const calendar = await bus.query!({ view: 'Calendar' });
       expect(calendar.value.view).toBe('Calendar');
 
-      const outbound = await bus.query!({ view: 'Outbound' });
+      const outbound = await bus.query!({ view: 'Outbound', limit: 0, offset: 0 });
       expect(outbound.value.view).toBe('Outbound');
       if (outbound.value.view === 'Outbound') {
-        expect(outbound.value.data.length).toBeGreaterThan(0);
+        expect(outbound.value.data.rows.length).toBeGreaterThan(0);
+        expect(outbound.value.data.total).toBe(outbound.value.data.rows.length);
       }
 
       // Note Add / Edit / Remove
@@ -952,6 +978,9 @@ describe('mockBus contract across all 10 queries and key commands', () => {
       const ok = await importFiles();
       expect(ok).toBe(true);
       expect(lastOptions).toMatchObject({ multiple: true, directory: false });
+      const offered = (lastOptions as { filters?: { extensions: string[] }[] } | null)?.filters?.[0].extensions ?? [];
+      expect(offered).toEqual(expect.arrayContaining(['wav', 'mp3', 'm4a', 'flac', 'ogg']));
+      expect(offered).not.toContain('zip');
       expect(routeSource.getSnapshot()).toEqual({ page: 'library', month: null });
       expect(sessionSource.getSnapshot()?.id).toBe(beforeSession?.id);
       expect(progressSource.getSnapshot().imports.length).toBe(2);

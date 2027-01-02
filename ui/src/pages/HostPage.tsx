@@ -1,3 +1,4 @@
+import { VoiceWave } from '../ds/VoiceWave';
 import { useEffect, useRef, useState } from 'react';
 import type { Calendar } from '$proto/Calendar';
 import type { CityEvent } from '$proto/CityEvent';
@@ -25,7 +26,7 @@ import { Button, LanguagePickerMenu, Pill, Tag } from '../ds/primitives';
 import { QrCode } from '../ds/QrCode';
 import { AudioInputMenu } from './AudioInputMenu';
 import { CityEventPicker } from './CityEventPicker';
-import { MAX_CAPTION_COLUMNS } from './HomePage';
+import { cloudCaptions, MAX_CAPTION_COLUMNS, setCloudCaptions } from '../bus/captionSetup';
 
 /** Shortens an audience URL for display while keeping the host and masked prefix/fragment visible. */
 export function shortenAudienceLink(url: string): string {
@@ -107,12 +108,11 @@ export function HostView({
   const viewers = host.is === 'Armed' || host.is === 'Live' ? host.viewers : 0;
   const eventTitle = activeHostEvent?.title ?? null;
 
+  const cloudEnabled = cloudCaptions(setup);
   const activeSpoken = setup.spoken;
   const remainingSpoken = languages.filter((lang) => !activeSpoken.includes(lang));
 
-  const activeShown = (
-    setup.shown.length > 0 ? setup.shown : setup.spoken.length > 0 ? setup.spoken : ['zh', 'en']
-  ).slice(0, MAX_CAPTION_COLUMNS);
+  const activeShown = setup.shown.slice(0, MAX_CAPTION_COLUMNS);
   const remainingShown = languages.filter((lang) => !activeShown.includes(lang));
   const shownAtCap = activeShown.length >= MAX_CAPTION_COLUMNS;
 
@@ -192,7 +192,7 @@ export function HostView({
           disabled={recording || host.is === 'Arming'}
           onClick={onStart}
         >
-          <Icon name="mic" />
+          <VoiceWave size="button" artwork={host.is !== 'Arming'} stage={host.is === 'Arming' ? 'connecting' : 'recording'} />
         </button>
         <div className="stage-t">{t('host.start')}</div>
 
@@ -226,6 +226,7 @@ export function HostView({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                 <Pill
+                  disabled={!captionsOn && !cloudEnabled}
                   active={captionsOn}
                   aria-pressed={captionsOn}
                   onClick={handleToggleCaptions}
@@ -233,6 +234,7 @@ export function HostView({
                   <Icon name="captions" size="s" />
                   {t('host.captions_toggle')}
                 </Pill>
+                {!captionsOn && !cloudEnabled && <span className="k">{t('privacy.share_requires_cloud')}</span>}
                 {captionsOn && host.is === 'Arming' && <Tag>{t('host.arming')}</Tag>}
                 {captionsOn && host.is === 'Armed' && (
                   <Tag>
@@ -280,14 +282,25 @@ export function HostView({
         </div>
 
         <div className="setup" style={{ maxWidth: 560, marginTop: 18, padding: '0 20px' }}>
+          <div className="home-data-use">{t(cloudEnabled ? 'privacy.soniox' : 'privacy.record_only')}</div>
+          {onSetup && (
+            <>
+              <span className="set-k">{t('privacy.cloud')}</span>
+              <div className="set-v">
+                <Pill active={cloudEnabled} aria-label={t('privacy.cloud')}
+                  aria-pressed={cloudEnabled} disabled={recording || captionsOn}
+                  onClick={() => onSetup(setCloudCaptions(setup, !cloudEnabled))}>
+                  {t(cloudEnabled ? 'venue.on' : 'venue.off')}
+                </Pill>
+              </div>
+            </>
+          )}
           <span className="set-k">{t('setup.spoken')}</span>
           <div className="set-v">
             {onSetup ? (
               <>
                 {activeSpoken.length === 0 ? (
-                  <Pill active aria-pressed={true}>
-                    {t('captions.size.Auto')}
-                  </Pill>
+                  <span className="tag">{t('setup.spoken_auto')}</span>
                 ) : (
                   activeSpoken.map((lang) => (
                     <Pill
@@ -305,6 +318,7 @@ export function HostView({
                   <Pill
                     add
                     aria-label={t('lang.add', t('setup.spoken'))}
+                    aria-expanded={langPicker === 'spoken'}
                     onClick={() => setLangPicker((prev) => (prev === 'spoken' ? null : 'spoken'))}
                   >
                     <Icon name="plus" size="s" />
@@ -324,7 +338,7 @@ export function HostView({
                 )}
               </>
             ) : activeSpoken.length === 0 ? (
-              <span className="pill on">{t('captions.size.Auto')}</span>
+              <span className="pill on">{t('setup.spoken_auto')}</span>
             ) : (
               activeSpoken.map((lang) => (
                 <span key={lang} className="pill on">
@@ -357,6 +371,7 @@ export function HostView({
                   <Pill
                     add
                     aria-label={t('lang.add', t('setup.shown'))}
+                    aria-expanded={langPicker === 'shown'}
                     onClick={() => setLangPicker((prev) => (prev === 'shown' ? null : 'shown'))}
                   >
                     <Icon name="plus" size="s" />
@@ -392,6 +407,7 @@ export function HostView({
                 <AudioInputMenu
                   setup={setup}
                   devices={devices}
+                  systemAudio={state.system_audio}
                   onSetup={onSetup}
                   onRefreshDevices={onRefreshDevices}
                   onOpen={() => setLangPicker(null)}
@@ -471,7 +487,7 @@ export function HostPage() {
     }
     if (!armedOnEntryRef.current && state.host.is === 'Idle') {
       armedOnEntryRef.current = true;
-      void send({ do: 'HostArm', event: null, captions: true });
+      void send({ do: 'HostArm', event: null, captions: cloudCaptions(state.setup) });
     }
   }, [state]);
 

@@ -13,9 +13,10 @@ use crate::out::city::Filing;
 use crate::record::shelf::{ContentTag, FILING, LINE, RECORDING, Said, Shelf, TitleBy};
 use crate::record::takes::{self, RefineFailure, TakeInfo};
 use crate::rt::stats::Stats;
+use crate::view::dates::{self, DateAsk};
 use rusqlite::{Connection, InterruptHandle, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,19 @@ pub const SEARCH_DEFAULT_HITS: u32 = 100;
 pub const SEARCH_MAX_HITS: u32 = 200;
 /// Maximum UTF-8 byte length kept for each stored search snippet (`P2.md` §3.4).
 pub const SEARCH_SNIPPET_MAX_BYTES: usize = 240;
+/// Most space-separated terms one search intersects; a person types a handful, and each term
+/// is one more subquery, so the terms past this many are not read.
+pub const SEARCH_MAX_PARTS: usize = 8;
+/// Default number of hits in one page of a find within one recording: more than a screen of
+/// transcript rows ever marks at once.
+pub const FIND_PAGE_DEFAULT_HITS: u32 = 100;
+/// Hard ceiling on hits returned by one page of a find within one recording (I3).
+pub const FIND_PAGE_MAX_HITS: u32 = 200;
+/// Longest find text compared, in characters; a person looks for a word or a phrase, and the
+/// rest of a pasted paragraph is not read.
+pub const FIND_TEXT_MAX_CHARS: usize = 200;
+/// Shortest term the trigram index can answer; a shorter one is a substring scan.
+const SEARCH_TRIGRAM_MIN_CHARS: usize = 3;
 
 /// Evenly distributed seeks include both ends without scanning a long take.
 const TITLE_WINDOWS: i64 = 8;
@@ -204,7 +218,37 @@ pub struct LibrarySummary {
     pub months: Vec<MonthCount>,
 }
 
-/// Optional filters applied to monthly and recent library queries.
+/// The order a library page is read in. Each is a row here: the `ORDER BY` it stands for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum LibrarySort {
+    /// Latest started first.
+    #[default]
+    Newest,
+    /// Earliest started first.
+    Oldest,
+    /// Longest first; equal lengths latest first.
+    Longest,
+    /// By title, letter case apart; recordings with no title come last, latest first.
+    Title,
+}
+
+impl LibrarySort {
+    /// The SQL ordering this sort stands for; every one ends on `id` so pages never overlap.
+    pub const fn order_sql(self) -> &'static str {
+        match self {
+            LibrarySort::Newest => "started DESC, id ASC",
+            LibrarySort::Oldest => "started ASC, id ASC",
+            LibrarySort::Longest => "length_ms DESC, started DESC, id ASC",
+            LibrarySort::Title => {
+                "(title = '') ASC, title COLLATE NOCASE ASC, started DESC, id ASC"
+            }
+        }
+    }
+}
+
+/// Optional filters and ordering applied to monthly and recent library queries; no `sort`
+/// reads latest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(default)]
@@ -214,6 +258,8 @@ pub struct LibraryFilter {
     pub filed_only: bool,
     pub language: Option<String>,
     pub tag: Option<String>,
+    #[ts(optional)]
+    pub sort: Option<LibrarySort>,
 }
 
 /// One bounded page of library rows.
@@ -236,7 +282,9 @@ pub enum SearchHitKind {
     Note,
 }
 
-/// One bounded search hit pointing to a recording and matching item key.
+/// One bounded search hit pointing to a recording and matching item key. `title` and `started`
+/// are the recording's own, so a hit can say where it came from; a recording found by its date
+/// is a `Title` hit whose `snippet` is its title, empty when it has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SearchHit {
@@ -245,6 +293,9 @@ pub struct SearchHit {
     pub key: String,
     pub lang: String,
     pub snippet: String,
+    pub title: String,
+    #[ts(type = "number")]
+    pub started: i64,
 }
 
 /// Bounded full-text search reply.
@@ -253,6 +304,26 @@ pub struct SearchHit {
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub truncated: bool,
+}
+
+/// One place the find text occurs in one recording's transcript: the line's position in its
+/// take, its key, and whether the original (`Line`) or the `lang` translation matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FindHit {
+    pub seq: u32,
+    pub kind: SearchHitKind,
+    pub key: String,
+    pub lang: String,
+}
+
+/// One range of a recording's find hits in transcript order, and how many there are in all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FindPage {
+    pub total: u32,
+    pub offset: u32,
+    pub hits: Vec<FindHit>,
 }
 
 /// Lightweight projection row used by background survey and retention checks (`O(1)` SQLite scan,
@@ -312,9 +383,35 @@ impl Reader {
         query_library_recent(&self.0, filter, limit, offset)
     }
 
-    /// Full-text search across titles, current-take lines, translations, and notes.
+    /// Full-text search across titles, current-take lines, translations, and notes. Terms are
+    /// split at white space and a recording must answer every one of them.
     pub fn search(&self, query: &str, limit: u32) -> Result<SearchResult, &'static str> {
-        query_search(&self.0, query, limit)
+        query_search(&self.0, query, limit, 0)
+    }
+
+    /// [`Reader::search`] that also reads each term as a date in the caller's timezone
+    /// (`tz_offset_min`, positive east of UTC) and matches recordings started within it.
+    pub fn search_in_zone(
+        &self,
+        query: &str,
+        limit: u32,
+        tz_offset_min: i32,
+    ) -> Result<SearchResult, &'static str> {
+        query_search(&self.0, query, limit, tz_offset_min)
+    }
+
+    /// One range of the places `text` occurs in the lines and translations of recording `id`,
+    /// in transcript order. Only the recording's current take is indexed for text, so any
+    /// other `take` has no hits. The whole text is one phrase, compared the way search compares.
+    pub fn find(
+        &self,
+        id: &str,
+        take: u32,
+        text: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<FindPage, &'static str> {
+        query_find(&self.0, id, take, text, limit, offset)
     }
 
     /// Total number of indexed lines for `(id, take)`.
@@ -984,7 +1081,18 @@ impl Index {
     }
 
     pub fn search(&self, query: &str, limit: u32) -> Result<SearchResult, &'static str> {
-        query_search(&self.conn, query, limit)
+        query_search(&self.conn, query, limit, 0)
+    }
+
+    /// [`Index::search`] that also reads each term as a date in the caller's timezone
+    /// (`tz_offset_min`, positive east of UTC) and matches recordings started within it.
+    pub fn search_in_zone(
+        &self,
+        query: &str,
+        limit: u32,
+        tz_offset_min: i32,
+    ) -> Result<SearchResult, &'static str> {
+        query_search(&self.conn, query, limit, tz_offset_min)
     }
 
     pub fn take_line_count(&self, id: &str, take: u32) -> Result<u32, &'static str> {
@@ -1386,56 +1494,14 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-// ---- Civil calendar math (Howard Hinnant's exact O(1) epoch-day formulas) ----
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400; // [0, 399]
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
-}
-
-const MS_PER_MIN: i64 = 60_000; // milliseconds in one minute for timezone offsets
-const MS_PER_DAY: i64 = 86_400_000; // milliseconds in one UTC day
-
-fn year_month_of(started_ms: i64, tz_offset_min: i32) -> (i64, u32) {
-    let local_ms = started_ms.saturating_add(i64::from(tz_offset_min) * MS_PER_MIN);
-    let days = local_ms.div_euclid(MS_PER_DAY);
-    let (year, month, _) = civil_from_days(days);
-    (year, month)
-}
-
 fn month_bounds_utc_ms(month: &str, tz_offset_min: i32) -> Option<(i64, i64)> {
     let (y_str, m_str) = month.split_once('-')?;
     let year: i64 = y_str.parse().ok()?;
-    let m: u32 = m_str.parse().ok()?;
-    if !(1..=12).contains(&m) {
+    let month: u32 = m_str.parse().ok()?;
+    if !(1..=12).contains(&month) {
         return None;
     }
-    let (next_year, next_month) = if m == 12 { (year + 1, 1) } else { (year, m + 1) };
-    let tz_ms = i64::from(tz_offset_min) * MS_PER_MIN;
-    let start = days_from_civil(year, m, 1).saturating_mul(MS_PER_DAY).saturating_sub(tz_ms);
-    let end =
-        days_from_civil(next_year, next_month, 1).saturating_mul(MS_PER_DAY).saturating_sub(tz_ms);
-    Some((start, end))
+    dates::spans(DateAsk::Month { year, month }, tz_offset_min, year..=year).first().copied()
 }
 
 // ---- Read query implementations shared by `Index` and `Reader` ----
@@ -1494,7 +1560,7 @@ fn query_library_summary(
     let mut total = 0u32;
     while let Some(row) = rows.next().map_err(|_| "index")? {
         let started: i64 = row.get(0).map_err(|_| "index")?;
-        let ym = year_month_of(started, tz_offset_min);
+        let ym = dates::local_year_month(started, tz_offset_min);
         *counts.entry(ym).or_insert(0) += 1;
         total = total.saturating_add(1);
     }
@@ -1573,7 +1639,8 @@ fn query_library_page(
     let select_sql = format!(
         "SELECT id, started, length_ms, title, preview, spoken, take, audio, filed_state, \
                 refine_error, title_by, tags_json, topics_json \
-         FROM recordings{where_sql} ORDER BY started DESC, id ASC LIMIT ? OFFSET ?"
+         FROM recordings{where_sql} ORDER BY {} LIMIT ? OFFSET ?",
+        filter.sort.unwrap_or_default().order_sql()
     );
     let mut select_params = base_params;
     select_params.push(rusqlite::types::Value::Integer(i64::from(limit)));
@@ -1624,31 +1691,177 @@ fn hit_kind_from_str(s: &str) -> SearchHitKind {
     }
 }
 
-fn query_search(conn: &Connection, query: &str, limit: u32) -> Result<SearchResult, &'static str> {
+struct TermAsk {
+    text: String,
+    trigram: bool,
+    spans: Vec<(i64, i64)>,
+}
+
+fn recorded_years(
+    conn: &Connection,
+    tz_offset_min: i32,
+) -> Result<std::ops::RangeInclusive<i64>, &'static str> {
+    let ends: (Option<i64>, Option<i64>) = conn
+        .query_row("SELECT MIN(started), MAX(started) FROM recordings", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(|_| "index")?;
+    Ok(match ends {
+        (Some(first), Some(last)) => {
+            dates::local_year(first, tz_offset_min)..=dates::local_year(last, tz_offset_min)
+        }
+        #[allow(clippy::reversed_empty_ranges)]
+        _ => 1..=0,
+    })
+}
+
+fn search_terms(
+    conn: &Connection,
+    norm: &str,
+    tz_offset_min: i32,
+) -> Result<Vec<TermAsk>, &'static str> {
+    let words: Vec<(&str, Option<DateAsk>)> = norm
+        .split_whitespace()
+        .take(SEARCH_MAX_PARTS)
+        .map(|word| (word, dates::parse(word)))
+        .collect();
+    let years = if words.iter().any(|(_, ask)| ask.is_some()) {
+        Some(recorded_years(conn, tz_offset_min)?)
+    } else {
+        None
+    };
+    Ok(words
+        .into_iter()
+        .map(|(word, ask)| {
+            let trigram = word.chars().count() >= SEARCH_TRIGRAM_MIN_CHARS;
+            TermAsk {
+                text: if trigram {
+                    format!("\"{}\"", word.replace('"', "\"\""))
+                } else {
+                    word.to_owned()
+                },
+                trigram,
+                spans: match (ask, &years) {
+                    (Some(ask), Some(years)) => dates::spans(ask, tz_offset_min, years.clone()),
+                    _ => Vec::new(),
+                },
+            }
+        })
+        .collect())
+}
+
+struct SearchSql {
+    by_text: String,
+    by_date: Option<String>,
+    values: Vec<rusqlite::types::Value>,
+}
+
+/// Every term is one numbered text parameter, then two per date span, then the row limit. A
+/// document is a hit when it matches any term; its recording must answer every term, by text
+/// or by the date it started.
+fn search_sql(terms: &[TermAsk], fetch: i64) -> SearchSql {
+    use rusqlite::types::Value;
+    let mut values: Vec<Value> = terms.iter().map(|t| Value::Text(t.text.clone())).collect();
+    let mut matched = Vec::new();
+    let mut every = Vec::new();
+    let mut dated = Vec::new();
+    for (n, term) in terms.iter().enumerate() {
+        let at = n + 1;
+        let (source, within) = if term.trigram {
+            (
+                format!("SELECT rowid FROM search_fts WHERE search_fts MATCH ?{at}"),
+                format!(
+                    "SELECT x.recording_id FROM search_docs x WHERE x.doc_id IN \
+                     (SELECT rowid FROM search_fts WHERE search_fts MATCH ?{at})"
+                ),
+            )
+        } else {
+            (
+                format!("SELECT doc_id FROM search_docs WHERE instr(norm_text, ?{at}) > 0"),
+                format!(
+                    "SELECT x.recording_id FROM search_docs x WHERE instr(x.norm_text, ?{at}) > 0"
+                ),
+            )
+        };
+        matched.push(source);
+        let mut any = vec![format!("r.id IN ({within})")];
+        for (start, end) in &term.spans {
+            values.push(Value::Integer(*start));
+            values.push(Value::Integer(*end));
+            let span =
+                format!("(r.started >= ?{} AND r.started < ?{})", values.len() - 1, values.len());
+            dated.push(span.clone());
+            any.push(span);
+        }
+        every.push(format!("({})", any.join(" OR ")));
+    }
+    values.push(Value::Integer(fetch));
+    let limit = values.len();
+    let every = if terms.len() > 1 { every.join(" AND ") } else { String::new() };
+    let by_text = format!(
+        "WITH m(doc_id) AS ({}) \
+         SELECT d.recording_id, d.kind, d.item_key, d.lang, d.snippet, r.title, r.started \
+         FROM m \
+         JOIN search_docs d ON d.doc_id = m.doc_id \
+         JOIN recordings r ON r.id = d.recording_id \
+         {}{every} \
+         ORDER BY r.started DESC, d.doc_id ASC \
+         LIMIT ?{limit}",
+        matched.join(" UNION "),
+        if every.is_empty() { "" } else { "WHERE " },
+    );
+    let by_date = (!dated.is_empty()).then(|| {
+        format!(
+            "SELECT r.id, r.title, r.started FROM recordings r \
+             WHERE ({}){}{every} \
+             ORDER BY r.started DESC, r.id ASC \
+             LIMIT ?{limit}",
+            dated.join(" OR "),
+            if every.is_empty() { "" } else { " AND " },
+        )
+    });
+    SearchSql { by_text, by_date, values }
+}
+
+/// One list, newest recording first: a recording found by its date leads its own text hits,
+/// and is left out when its title already matched as text.
+fn merge_hits(by_date: Vec<SearchHit>, by_text: Vec<SearchHit>) -> Vec<SearchHit> {
+    let titled: HashSet<String> = by_text
+        .iter()
+        .filter(|hit| hit.kind == SearchHitKind::Title)
+        .map(|hit| hit.recording_id.clone())
+        .collect();
+    let mut text = by_text.into_iter().peekable();
+    let mut out = Vec::new();
+    for hit in by_date.into_iter().filter(|hit| !titled.contains(&hit.recording_id)) {
+        while let Some(newer) = text.next_if(|t| t.started > hit.started) {
+            out.push(newer);
+        }
+        out.push(hit);
+    }
+    out.extend(text);
+    out
+}
+
+fn query_search(
+    conn: &Connection,
+    query: &str,
+    limit: u32,
+    tz_offset_min: i32,
+) -> Result<SearchResult, &'static str> {
     let norm = profile("").key(query);
-    let norm = norm.trim();
-    if norm.is_empty() {
+    let terms = search_terms(conn, &norm, tz_offset_min)?;
+    if terms.is_empty() {
         return Ok(SearchResult::default());
     }
     let cap = if limit == 0 { SEARCH_DEFAULT_HITS } else { limit.min(SEARCH_MAX_HITS) };
-    let fetch = i64::from(cap) + 1;
+    let sql = search_sql(&terms, i64::from(cap) + 1);
 
-    let mut hits = Vec::new();
-    if norm.chars().count() >= 3 {
-        let fts_match = format!("\"{}\"", norm.replace('"', "\"\""));
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT d.recording_id, d.kind, d.item_key, d.lang, d.snippet \
-                 FROM search_fts \
-                 JOIN search_docs d ON d.doc_id = search_fts.rowid \
-                 JOIN recordings r ON r.id = d.recording_id \
-                 WHERE search_fts MATCH ?1 \
-                 ORDER BY r.started DESC, d.doc_id ASC \
-                 LIMIT ?2",
-            )
-            .map_err(|_| "index")?;
+    let mut by_text = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(&sql.by_text).map_err(|_| "index")?;
         let rows = stmt
-            .query_map(params![fts_match, fetch], |r| {
+            .query_map(rusqlite::params_from_iter(sql.values.iter()), |r| {
                 let kind: String = r.get(1)?;
                 Ok(SearchHit {
                     recording_id: r.get(0)?,
@@ -1656,44 +1869,133 @@ fn query_search(conn: &Connection, query: &str, limit: u32) -> Result<SearchResu
                     key: r.get(2)?,
                     lang: r.get(3)?,
                     snippet: r.get(4)?,
+                    title: r.get(5)?,
+                    started: r.get(6)?,
                 })
             })
             .map_err(|_| "index")?;
         for row in rows {
-            hits.push(row.map_err(|_| "index")?);
-        }
-    } else {
-        // FTS5 trigram indexes >= 3-char grams; fall back to normalized substring scan for 1-2 chars.
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT d.recording_id, d.kind, d.item_key, d.lang, d.snippet \
-                 FROM search_docs d \
-                 JOIN recordings r ON r.id = d.recording_id \
-                 WHERE instr(d.norm_text, ?1) > 0 \
-                 ORDER BY r.started DESC, d.doc_id ASC \
-                 LIMIT ?2",
-            )
-            .map_err(|_| "index")?;
-        let rows = stmt
-            .query_map(params![norm, fetch], |r| {
-                let kind: String = r.get(1)?;
-                Ok(SearchHit {
-                    recording_id: r.get(0)?,
-                    kind: hit_kind_from_str(&kind),
-                    key: r.get(2)?,
-                    lang: r.get(3)?,
-                    snippet: r.get(4)?,
-                })
-            })
-            .map_err(|_| "index")?;
-        for row in rows {
-            hits.push(row.map_err(|_| "index")?);
+            by_text.push(row.map_err(|_| "index")?);
         }
     }
 
+    let mut by_date = Vec::new();
+    if let Some(by_date_sql) = &sql.by_date {
+        let mut stmt = conn.prepare_cached(by_date_sql).map_err(|_| "index")?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(sql.values.iter()), |r| {
+                let id: String = r.get(0)?;
+                let title: String = r.get(1)?;
+                Ok(SearchHit {
+                    recording_id: id.clone(),
+                    kind: SearchHitKind::Title,
+                    key: id,
+                    lang: String::new(),
+                    snippet: truncate_utf8(&title, SEARCH_SNIPPET_MAX_BYTES).to_owned(),
+                    title,
+                    started: r.get(2)?,
+                })
+            })
+            .map_err(|_| "index")?;
+        for row in rows {
+            by_date.push(row.map_err(|_| "index")?);
+        }
+    }
+
+    let mut hits = merge_hits(by_date, by_text);
     let truncated = hits.len() > cap as usize;
     hits.truncate(cap as usize);
     Ok(SearchResult { hits, truncated })
+}
+
+fn query_find(
+    conn: &Connection,
+    id: &str,
+    take: u32,
+    text: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<FindPage, &'static str> {
+    let asked: String = text.trim().chars().take(FIND_TEXT_MAX_CHARS).collect();
+    let norm = profile("").key(&asked);
+    let norm = norm.trim();
+    if norm.is_empty() {
+        return Ok(FindPage::default());
+    }
+    let tx = conn.unchecked_transaction().map_err(|_| "index")?;
+    let current: Option<i64> = tx
+        .query_row("SELECT take FROM recordings WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()
+        .map_err(|_| "index")?;
+    if current != Some(i64::from(take)) {
+        return Ok(FindPage::default());
+    }
+
+    let mut found: Vec<(u32, bool, String, String)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT item_key, kind, lang FROM search_docs \
+                 WHERE recording_id = ?1 AND kind IN ('line', 'translation') \
+                   AND instr(norm_text, ?2) > 0",
+            )
+            .map_err(|_| "index")?;
+        let rows = stmt
+            .query_map(params![id, norm], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })
+            .map_err(|_| "index")?;
+        for row in rows {
+            let (key, kind, lang) = row.map_err(|_| "index")?;
+            if let Some((line_take, seq)) = takes::parse_key(id, &key)
+                && line_take == take
+            {
+                found.push((seq, kind == "translation", lang, key));
+            }
+        }
+    }
+    found.sort();
+    let total = found.len().min(u32::MAX as usize) as u32;
+    let cap = if limit == 0 { FIND_PAGE_DEFAULT_HITS } else { limit.min(FIND_PAGE_MAX_HITS) };
+
+    let mut hits = Vec::new();
+    {
+        let mut at_seq = tx
+            .prepare_cached(
+                "SELECT line_key FROM take_lines WHERE recording_id = ?1 AND take = ?2 AND seq = ?3",
+            )
+            .map_err(|_| "index")?;
+        let mut by_key = tx
+            .prepare_cached(
+                "SELECT seq FROM take_lines \
+                 WHERE recording_id = ?1 AND take = ?2 AND line_key = ?3 LIMIT 1",
+            )
+            .map_err(|_| "index")?;
+        for (key_seq, translated, lang, key) in
+            found.into_iter().skip(offset as usize).take(cap as usize)
+        {
+            let there: Option<String> = at_seq
+                .query_row(params![id, i64::from(take), i64::from(key_seq)], |r| r.get(0))
+                .optional()
+                .map_err(|_| "index")?;
+            let seq = if there.as_deref() == Some(key.as_str()) {
+                Some(key_seq)
+            } else {
+                by_key
+                    .query_row(params![id, i64::from(take), &key], |r| r.get::<_, i64>(0))
+                    .optional()
+                    .map_err(|_| "index")?
+                    .map(|seq| seq.max(0) as u32)
+            };
+            if let Some(seq) = seq {
+                let kind =
+                    if translated { SearchHitKind::Translation } else { SearchHitKind::Line };
+                hits.push(FindHit { seq, kind, key, lang });
+            }
+        }
+    }
+    tx.commit().map_err(|_| "index")?;
+    Ok(FindPage { total, offset, hits })
 }
 
 fn said_from_sqlite(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Said)> {

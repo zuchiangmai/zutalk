@@ -148,7 +148,7 @@ impl<S: Sink> Fan<S> {
                 }
                 *slot = Some(stamped.clone());
             }
-            Event::Invalidate(_) | Event::Notice(_) => {}
+            Event::Invalidate(_) | Event::Notice(_) | Event::About { .. } => {}
         }
 
         let mut gone = Vec::new();
@@ -185,6 +185,7 @@ struct PumpState<S> {
     frame_seq: u64,
     session_seq: u64,
     level_seq: u64,
+    menu_second: Option<u32>,
     progress_seq: u64,
     water_seq: u64,
     stats_seq: u64,
@@ -207,6 +208,7 @@ impl<S: Sink> PumpState<S> {
             frame_seq: 0,
             session_seq: 0,
             level_seq: 0,
+            menu_second: None,
             progress_seq: 0,
             water_seq: 0,
             stats_seq: 0,
@@ -311,6 +313,15 @@ impl<S: Sink> PumpState<S> {
             return;
         }
         self.level_seq = seq;
+        let second = level.at_ms.map(|ms| ms / 1_000);
+        if second != self.menu_second {
+            self.menu_second = second;
+            if second.is_some()
+                && let CaptionOutput::Native(refresh) = &self.output
+            {
+                refresh();
+            }
+        }
         self.push_event(Event::Signal(Stamped { seq, signal: Signal::Level(level) }));
     }
 
@@ -366,8 +377,13 @@ impl<S: Sink> PumpState<S> {
         let first = notices.next.saturating_sub(notices.codes.len() as u64);
         let start = self.said_at.max(first);
         if notices.next > start {
-            for code in &notices.codes[(start - first) as usize..] {
-                self.push_event(Event::Notice(code.clone()));
+            let from = (start - first) as usize;
+            for (code, at) in notices.codes[from..].iter().zip(from..) {
+                let id = notices.about.get(at).filter(|id| !id.is_empty());
+                self.push_event(match id {
+                    Some(id) => Event::About { code: code.clone(), id: id.clone() },
+                    None => Event::Notice(code.clone()),
+                });
             }
             self.said_at = notices.next;
         }

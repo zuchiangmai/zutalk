@@ -3,5 +3,6 @@
 /**
  * The codes said lately, oldest first, and the number the next one will have. At most
  * [`Notices::KEEP_CODES`] are kept: a reader that falls further behind misses the oldest.
+ * `about` runs beside `codes`: the id of the recording a code is about, or empty.
  */
-export type Notices = { next: number, codes: Array<string>, };
+export type Notices = { next: number, codes: Array<string>, about: Array<string>, };

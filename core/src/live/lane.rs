@@ -4,13 +4,14 @@
 //! lost is told as a gap, and the lane carries on from the live edge.
 
 use crate::capture::clock::{BLOCK, Block, RATE};
-use crate::id::keys::{Keys, Service};
+use crate::capture::vad::{SILENCE_PREROLL_BLOCKS, SilenceGate};
+use crate::id::keys::{Chain, Keys, LiveMeter, Service};
 use crate::live::frame::MAX_COLUMNS;
 use crate::live::lines::{Assembler, Boundary, Line, Token};
 use crate::live::wire::{Dial, Wire};
 use crate::rt::queue::{FanoutRx, RecvError, Tx};
 use crate::rt::stats::{Counter, Spread, Stats};
-use crate::rt::supervise::{End, Part, Restarts, supervise_counted};
+use crate::rt::supervise::{End, Part, Restarts, Tree, supervise_counted};
 use crate::rt::water::Gauge;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -48,12 +49,12 @@ const BEHIND_MS: u32 = 15_000;
 const HAND_OVER_LEAD_MS: u64 = 60_000;
 /// …and with this much left, whether a pause came or not. 0.8's handover margin.
 const HAND_OVER_MARGIN_MS: u64 = 15_000;
-/// Consecutive quiet audio before live captions pause sending audio and emit keepalives (3 s).
-const SILENCE_GATE_MS: u32 = 3_000;
-/// Blocks kept while silence-gated so speech onset after a long pause is never clipped (300 ms).
-const SILENCE_PREROLL_BLOCKS: usize = 3;
-/// RMS ceiling (~-52 dBFS) below soft speech used to gate dead silence and steady low room noise.
-pub const SILENCE_RMS_MAX: f64 = 80.0;
+/// Relative RMS drop ratio (-20 dB = 0.1x) below recent vocal level marking a mid-speech pause.
+const PAUSE_DROP_RATIO: f64 = 0.1;
+/// Exponential smoothing weight retained per 100 ms block for the recent vocal level tracker.
+const PAUSE_LEVEL_KEEP: f64 = 0.95;
+/// Legacy fixed RMS ceiling (~-50 dBFS) kept for the stateless [`quiet`] helper.
+const QUIET_LEGACY_RMS_MAX: f64 = 100.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct Setup {
@@ -139,6 +140,38 @@ pub enum Mode {
     Recording,
     Paused,
     Stopped,
+}
+
+/// Bound unsaved live usage after a crash without writing the key store on each audio block.
+const CHECKPOINT_MS: u64 = 5_000;
+
+/// One off-path checkpoint worker per recording, shared by all caption streams.
+pub(crate) fn checkpoint_usage(
+    tree: &Tree,
+    keys: Arc<Chain>,
+    run: u64,
+    mut mode: watch::Receiver<Mode>,
+) {
+    let worker = tree.clone();
+    tree.spawn("live.checkpoint", async move {
+        loop {
+            tokio::select! {
+                _ = mode.wait_for(|m| *m == Mode::Stopped) => break,
+                _ = tokio::time::sleep(Duration::from_millis(CHECKPOINT_MS)) => {}
+            }
+            if keys.live_sent_seconds() == 0 {
+                continue;
+            }
+            let chain = keys.clone();
+            match worker.blocking("live.receipt", move || chain.checkpoint_live(run)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("job.done", kind = "settle", job = 0u64, code = "keys.store", ms = 0u64)
+                }
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,16 +330,21 @@ pub fn block_rms(pcm: &[i16]) -> f64 {
     (power / pcm.len().max(1) as f64).sqrt()
 }
 
-fn quiet_with_rms(rms: f64, level: &mut f64) -> bool {
-    let quiet = rms <= 100.0 || rms <= *level * 0.1;
-    *level = if *level == 0.0 { rms } else { *level * 0.95 + rms * 0.05 };
+fn pause_with_rms(rms: f64, block_quiet: bool, level: &mut f64) -> bool {
+    let quiet = block_quiet || rms <= *level * PAUSE_DROP_RATIO;
+    *level = if *level == 0.0 {
+        rms
+    } else {
+        *level * PAUSE_LEVEL_KEEP + rms * (1.0 - PAUSE_LEVEL_KEEP)
+    };
     quiet
 }
 
 /// Whether a block is a pause in the speech: near silence, or 20 dB under the level lately,
 /// which `level` keeps from block to block. A cut there falls between words.
 pub fn quiet(pcm: &[i16], level: &mut f64) -> bool {
-    quiet_with_rms(block_rms(pcm), level)
+    let rms = block_rms(pcm);
+    pause_with_rms(rms, rms <= QUIET_LEGACY_RMS_MAX, level)
 }
 
 /// Whether to have the service close a line open for `open_ms`, the audio `quiet_ms` into a
@@ -325,8 +363,7 @@ struct Feed {
     asked: u32,               // `sent` when it was last asked to finalize
     hush: u32,                // ms of pause the audio ends in
     level: f64,               // how loud it has been lately
-    quiet_ms: u32,
-    gated: bool,
+    gate: SilenceGate,
     preroll: VecDeque<Arc<Block>>,
 }
 
@@ -599,7 +636,7 @@ async fn open<K: Keys>(mut lane: OwnedMutexGuard<Lane<K>>) -> Result<Conn<K>, En
         let hello = config(lease.key.expose(), &lane.kind, &lane.setup).to_string();
         let opening = lane.edge == 0;
         let (cap, feed) = (lease.session_cap, Feed::default());
-        let mut conn = Conn { lane, ws, feed, dialed, cap, ending: None, wake: dialed, opening };
+        let mut conn = Conn { opened_ms: crate::capture::clock::wall_ms(), lane, meter: lease.meter, ws, feed, dialed, cap, ending: None, wake: dialed, opening };
         tokio::select! {
             biased;
             _ = stop_mode.wait_for(|m| *m == Mode::Stopped) => return Err(End::Done),
@@ -679,9 +716,11 @@ impl<K: Keys> Lane<K> {
 
 struct Conn<K> {
     lane: OwnedMutexGuard<Lane<K>>,
+    meter: Option<LiveMeter>,
     ws: Wire,
     feed: Feed,
     dialed: Instant,
+    opened_ms: u64,
     cap: Option<Duration>, // how long the key lets one connection last
     ending: Option<End>,   // the audio is over: how this ends once the last words are in
     wake: Instant,         // the next keepalive while paused; the end of the wait when ending
@@ -692,7 +731,7 @@ impl<K> Drop for Conn<K> {
     fn drop(&mut self) {
         self.lane.gauges.heard.because("");
         // Text is accounted for as far as the service got, not as far as it was sent.
-        if self.feed.sent > 0 {
+        if self.feed.sent > 0 && self.feed.heard < self.feed.sent {
             self.lane.edge = self.lane.edge.min(self.feed.capture(self.feed.heard));
         }
     }
@@ -722,7 +761,7 @@ impl<K: Keys> Conn<K> {
         self.lane.kick.mark_unchanged();
         let mut kick_open = true;
         loop {
-            let asleep = self.lane.paused || self.feed.gated || self.ending.is_some();
+            let asleep = self.lane.paused || self.feed.gate.is_gated() || self.ending.is_some();
             let Lane { audio, mode, kick, .. } = &mut *self.lane;
             tokio::select! {
                 biased;
@@ -788,7 +827,10 @@ impl<K: Keys> Conn<K> {
 
     fn due(&self, pause: bool) -> bool {
         self.ending.is_none()
-            && self.cap.is_some_and(|cap| hand_over(self.dialed.elapsed(), cap, pause))
+            && self.cap.is_some_and(|cap| {
+                let elapsed_ms = crate::capture::clock::wall_ms().abs_diff(self.opened_ms);
+                hand_over(self.dialed.elapsed().max(Duration::from_millis(elapsed_ms)), cap, pause)
+            })
     }
 
     async fn hear(&mut self, message: Option<Result<Message, Error>>) -> Result<(), End> {
@@ -825,7 +867,9 @@ impl<K: Keys> Conn<K> {
         self.feed.sent += BLOCK_MS;
         let pcm: Vec<u8> = block.pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
         self.send(Message::binary(pcm)).await?;
-        self.lane.keys.note_live_sent_ms(u64::from(BLOCK_MS));
+        if let Some(meter) = &self.meter {
+            meter.note_sent(u64::from(BLOCK_MS));
+        }
         self.lane.gauges.sent.set(u64::from(self.lane.edge));
         Ok(())
     }
@@ -876,15 +920,13 @@ impl<K: Keys> Conn<K> {
         }
         lane.edge = block.t_ms + BLOCK_MS;
         let energy = block_rms(&block.pcm);
-        let pause = quiet_with_rms(energy, &mut self.feed.level);
+        let verdict = self.feed.gate.step(&block.pcm);
+        let pause = pause_with_rms(energy, verdict.block_quiet, &mut self.feed.level);
         self.feed.hush = if pause { self.feed.hush + BLOCK_MS } else { 0 };
-        self.feed.quiet_ms =
-            if energy <= SILENCE_RMS_MAX { self.feed.quiet_ms + BLOCK_MS } else { 0 };
 
-        if energy > SILENCE_RMS_MAX {
-            if self.feed.gated {
+        if !verdict.gated {
+            if verdict.just_reopened {
                 let preroll: Vec<Arc<Block>> = self.feed.preroll.drain(..).collect();
-                self.feed.gated = false;
                 self.lane.gauges.heard.because("");
                 for prior in preroll {
                     self.send_audio_block(&prior).await?;
@@ -894,12 +936,7 @@ impl<K: Keys> Conn<K> {
             return self.check_tail_and_cap(pause).await;
         }
 
-        if !self.feed.gated {
-            if self.feed.quiet_ms < SILENCE_GATE_MS {
-                self.send_audio_block(&block).await?;
-                return self.check_tail_and_cap(pause).await;
-            }
-            self.feed.gated = true;
+        if verdict.just_gated {
             self.lane.gauges.heard.because("quiet");
             self.feed.preroll.clear();
             self.feed.preroll.push_back(block);

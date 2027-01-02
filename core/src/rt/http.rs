@@ -83,6 +83,18 @@ pub fn client() -> Result<Client, End> {
 /// Builds an outbound HTTP client with explicit millisecond connect and idle-read timeouts,
 /// honoring environment and OS system proxies while bypassing loopback and `NO_PROXY` hosts.
 pub fn client_with_timeouts(connect_ms: u64, read_ms: u64) -> Result<Client, End> {
+    builder(connect_ms, read_ms).build().map_err(|_| End::Fatal("tls"))
+}
+
+pub(crate) fn reporting_client(timeout_ms: u64) -> Result<Client, End> {
+    builder(timeout_ms, timeout_ms)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(timeout_ms))
+        .build()
+        .map_err(|_| End::Fatal("tls"))
+}
+
+fn builder(connect_ms: u64, read_ms: u64) -> reqwest::ClientBuilder {
     install_tls_provider();
     Client::builder()
         .connect_timeout(Duration::from_millis(connect_ms))
@@ -91,8 +103,6 @@ pub fn client_with_timeouts(connect_ms: u64, read_ms: u64) -> Result<Client, End
         .proxy(reqwest::Proxy::custom(|url| {
             current_proxy_for(url.as_str()).and_then(|p| Url::parse(&p.reqwest_url).ok())
         }))
-        .build()
-        .map_err(|_| End::Fatal("tls"))
 }
 
 pub(crate) fn install_tls_provider() {

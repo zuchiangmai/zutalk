@@ -1,3 +1,4 @@
+import { Choice } from '../ds/Choice';
 import { useEffect, useState, type KeyboardEvent } from 'react';
 import type { Term } from '$proto/Term';
 import type { Topic } from '$proto/Topic';
@@ -559,19 +560,11 @@ export function KnowledgeView({
                         if (e.key === 'Escape') setAddingTerm(false);
                       }}
                     />
-                    <select
-                      className="field"
-                      aria-label={t('knowledge.term_lang_placeholder')}
-                      value={termLang}
-                      onChange={(e) => setTermLang(e.target.value)}
-                    >
-                      <option value="">{t('knowledge.term_lang_placeholder')}</option>
-                      {languages.map((code) => (
-                        <option key={code} value={code}>
-                          {langName(code, code)}
-                        </option>
-                      ))}
-                    </select>
+                    <Choice label={t('knowledge.term_lang_placeholder')} value={termLang}
+                      onChange={setTermLang}
+                      items={[{ value: '', label: t('knowledge.term_lang_placeholder') },
+                        ...languages.map(code => ({ value: code, lang: code, label: langName(code, code) }))]}
+                    />
                     <input
                       className="field"
                       type="text"
@@ -692,7 +685,7 @@ export function KnowledgeView({
               {/* Footer: Import from file + permanent DECISIONS.md #7 privacy notice */}
               <div className="kb-foot">
                 <Pill onClick={() => onImportFile(draft.id)}>
-                  <Icon name="upload" size="s" />
+                  <Icon name="import-file" size="s" />
                   {t('knowledge.import_file')}
                 </Pill>
                 <span className="spacer" />

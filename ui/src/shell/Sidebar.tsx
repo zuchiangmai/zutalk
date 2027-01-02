@@ -1,9 +1,8 @@
-import { useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import type { LibraryRow } from '$proto/LibraryRow';
 import type { LibrarySummary } from '$proto/LibrarySummary';
 import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
-import { shortDid } from '../bus/identity';
 import type { Route } from '../bus/route';
 import { clock, formatMonth, langName, t, when, word } from '../bus/words';
 import { Icon } from '../ds/icons';
@@ -68,14 +67,13 @@ export type SidebarProps = {
   liveElapsedMs?: number;
   spokenLanguages?: readonly string[];
   route: Route;
-  me: string | null;
-  handle?: string | null;
-  hasUpdate?: boolean;
+  updateMenu?: ReactNode;
   nowMs?: number;
   onGo: (route: Route) => void;
   onImport?: () => void;
   onOpenSearch: () => void;
-  onOpenIdentity?: () => void;
+  collapsed?: boolean;
+  onCollapse?: () => void;
 };
 
 export function Sidebar({
@@ -86,25 +84,18 @@ export function Sidebar({
   liveElapsedMs = 0,
   spokenLanguages = [],
   route,
-  me,
-  handle = null,
-  hasUpdate = false,
+  updateMenu,
   nowMs = Date.now(),
   onGo,
   onImport,
   onOpenSearch,
-  onOpenIdentity,
+  collapsed = false,
+  onCollapse,
 }: SidebarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const filteredRecent = session ? recent.filter((r) => r.id !== session.id) : recent;
   const groups = groupRecentByDay(filteredRecent.slice(0, LIBRARY_SIDEBAR_RECENT_ROWS), nowMs);
   const totalCount = summary?.total ?? recent.length;
-  const avatarChar = handle
-    ? handle.replace(/^@/, '').slice(0, 1).toUpperCase() || 'Z'
-    : me
-      ? me.replace(/^did:zu:|^@/, '').slice(0, 1).toUpperCase() || 'Z'
-      : 'L';
-  const identityLabel = me ? (handle ? `@${handle}` : shortDid(me)) : t('identity.local');
   const importActive = progress?.imports.length ?? 0;
   const importQueued = progress?.queued_imports ?? 0;
   const refineActive = progress?.refines.length || (progress?.refine ? 1 : 0);
@@ -120,9 +111,12 @@ export function Sidebar({
   };
 
   return (
-    <aside className={`side${mobileOpen ? ' open' : ''}`}>
+    <aside className={`side${mobileOpen ? ' open' : ''}`} inert={collapsed} aria-hidden={collapsed || undefined}>
       <div className="side-top">
-        <span className="word">ZuTalk</span>
+          {onCollapse && <button type="button" className="icon-btn" aria-label={t('nav.collapse')} title={t('nav.collapse') + ' (⌘B / Ctrl+B)'} onClick={onCollapse}>
+            <Icon name="sidebar-collapse" />
+          </button>}
+        <span className="word"><span className="brand-mark" aria-hidden="true" />ZuTalk</span>
         <div className="side-top-acts">
           <button
             type="button"
@@ -134,7 +128,7 @@ export function Sidebar({
               onImport?.();
             }}
           >
-            <Icon name="upload" />
+            <Icon name="import-audio" />
           </button>
           <button
             type="button"
@@ -172,6 +166,16 @@ export function Sidebar({
       </button>
 
       <nav className="list" aria-label={t('nav.home')}>
+        <button
+          type="button"
+          className={`fold${route.page === 'library' && !route.month ? ' on' : ''}`}
+          style={{ marginTop: 8 }}
+          onClick={() => goAndCloseDrawer({ page: 'library', month: null })}
+        >
+          <Icon name="folder" />
+          <span>{t('nav.all')}</span>
+          <span className="n">{totalCount}</span>
+        </button>
         {session && (
           <>
             <div className="day">{t('group.today')}</div>
@@ -180,7 +184,7 @@ export function Sidebar({
               className={`row${route.page === 'live' ? ' on' : ''}`}
               onClick={() => goAndCloseDrawer({ page: 'live' })}
             >
-              <span className="row-t">{session.event_title || t('nav.live')}</span>
+              <span className="row-t">{session.event_title || t(session.status.is === 'Paused' ? 'status.Paused' : 'nav.live')}</span>
               <span className="row-m">
                 <span className={`dot${session.status.is === 'Paused' ? '' : ' live'}`} />
                 <span className="num">{clock(liveElapsedMs)}</span>
@@ -236,8 +240,9 @@ export function Sidebar({
           </div>
         ))}
 
-        {!session && groups.length === 0 && (
-          <div className="day" style={{ marginTop: 8 }}>
+        {!session && totalCount === 0 && groups.length === 0 && (
+          <div className="side-empty">
+            <Icon name="waveform" size="lg" />
             {t('empty')}
           </div>
         )}
@@ -263,16 +268,6 @@ export function Sidebar({
           </div>
         )}
 
-        <button
-          type="button"
-          className={`fold${route.page === 'library' && !route.month ? ' on' : ''}`}
-          style={{ marginTop: 8 }}
-          onClick={() => goAndCloseDrawer({ page: 'library', month: null })}
-        >
-          <Icon name="folder" size="s" />
-          <span>{t('nav.all')}</span>
-          <span className="n">{totalCount}</span>
-        </button>
       </nav>
 
       {hasLaneActivity && (
@@ -313,42 +308,11 @@ export function Sidebar({
             aria-current={route.page === 'settings' ? 'page' : undefined}
             onClick={() => goAndCloseDrawer({ page: 'settings' })}
           >
-            <Icon name="settings" size="s" />
+            <Icon name="settings" />
             <span className="side-foot-label">{t('nav.settings')}</span>
-            {hasUpdate && <span className="side-update-dot" aria-hidden="true" />}
           </button>
+          {updateMenu}
         </div>
-
-        {me ? (
-          <button
-            type="button"
-            className={`side-account${route.page === 'settings' ? ' on' : ''}`}
-            title={identityLabel}
-            onClick={() => goAndCloseDrawer({ page: 'settings' })}
-          >
-            <span className="avatar" aria-hidden="true">
-              {avatarChar}
-            </span>
-            <span className={`me${handle ? ' handle' : ''}`}>{identityLabel}</span>
-            <Icon name="chevron-right" size="s" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="side-account local"
-            aria-label={t('identity.local')}
-            onClick={() => {
-              setMobileOpen(false);
-              onOpenIdentity?.();
-            }}
-          >
-            <span className="avatar local" aria-hidden="true">
-              {avatarChar}
-            </span>
-            <span className="me">{identityLabel}</span>
-            <span className="side-signin-chip">{t('identity.ask.login')}</span>
-          </button>
-        )}
       </div>
     </aside>
   );

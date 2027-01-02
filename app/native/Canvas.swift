@@ -201,7 +201,7 @@ final class CaptionCanvas: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let state, bounds.width > 0, bounds.height > 0 else { return }
         let style = state.scenes.style(scene)
-        let background = style.light ? NSColor.white : NSColor(srgbRed: 0.004, green: 0.165, blue: 0.122, alpha: 1)
+        let background = style.light ? NSColor.white : NSColor(srgbRed: 0.110, green: 0.118, blue: 0.122, alpha: 1)
         let foreground = style.light ? NSColor.black : NSColor.white
         let preset: CGFloat = style.bg == "Clear" ? 0.42 : (style.bg == "Half" ? 0.72 : 0.94)
         let opacity = style.opacity.map { CGFloat($0) / 100 } ?? preset

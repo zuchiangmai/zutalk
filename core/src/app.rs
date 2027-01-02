@@ -7,4 +7,5 @@ pub mod diagnostics;
 pub mod hub;
 pub mod proto;
 pub mod recording;
+pub mod reporting;
 pub mod work;

@@ -18,6 +18,8 @@ fn the_native_caption_host_accepts_the_current_contract_and_draws_both_outputs()
                 "-swift-version",
                 "5",
                 "-warnings-as-errors",
+                "-D",
+                "ZUTALK_TEST",
                 "-parse-as-library",
                 "native/Contract.swift",
                 "native/Canvas.swift",

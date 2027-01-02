@@ -2,6 +2,8 @@
 import type { SearchHitKind } from "./SearchHitKind";
 
 /**
- * One bounded search hit pointing to a recording and matching item key.
+ * One bounded search hit pointing to a recording and matching item key. `title` and `started`
+ * are the recording's own, so a hit can say where it came from; a recording found by its date
+ * is a `Title` hit whose `snippet` is its title, empty when it has none.
  */
-export type SearchHit = { recording_id: string, kind: SearchHitKind, key: string, lang: string, snippet: string, };
+export type SearchHit = { recording_id: string, kind: SearchHitKind, key: string, lang: string, snippet: string, title: string, started: number, };

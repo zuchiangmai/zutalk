@@ -378,7 +378,11 @@ impl Keys for TestKeys {
         let n = self.leased.fetch_add(1, SeqCst);
         match self.fail {
             Some(end) => Err(end),
-            None => Ok(Lease { key: Secret::new(format!("key-{n}")), session_cap: self.cap }),
+            None => Ok(Lease {
+                meter: None,
+                key: Secret::new(format!("key-{n}")),
+                session_cap: self.cap,
+            }),
         }
     }
 
@@ -1546,7 +1550,7 @@ struct OneKey(String);
 
 impl Keys for OneKey {
     async fn lease(&self, _: Service) -> Result<Lease, End> {
-        Ok(Lease { key: Secret::new(self.0.clone()), session_cap: None })
+        Ok(Lease { meter: None, key: Secret::new(self.0.clone()), session_cap: None })
     }
 
     fn refused(&self, _: Service) {}

@@ -1,0 +1,5 @@
+{
+  "identifier": "main-theme",
+  "windows": ["main"],
+  "permissions": ["core:window:allow-set-theme", "core:window:allow-set-background-color"]
+}

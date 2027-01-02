@@ -14,7 +14,7 @@ use crate::record::takes;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 use ts_rs::TS;
 
@@ -106,12 +106,8 @@ pub fn read_marker(data: &Path) -> Result<Option<Adopted>, &'static str> {
 
 /// Atomically writes `<data>/adopted.json` via temporary sibling file + `sync_all` + `rename`.
 pub fn write_marker(data: &Path, marker: &Adopted) -> Result<(), &'static str> {
-    fs::create_dir_all(data).map_err(|_| "adopt.failed")?;
     let bytes = serde_json::to_vec_pretty(marker).map_err(|_| "adopt.failed")?;
-    let tmp = data.join("adopted.json.tmp");
-    let mut file = fs::File::create(&tmp).map_err(|_| "adopt.failed")?;
-    file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|_| "adopt.failed")?;
-    fs::rename(tmp, data.join("adopted.json")).map_err(|_| "adopt.failed")
+    crate::rt::durable::write(&data.join("adopted.json"), &bytes).map_err(|_| "adopt.failed")
 }
 
 /// Re-signs a single local recording (all takes of `talk/line`, `talk/speaker`, `talk/note`, and

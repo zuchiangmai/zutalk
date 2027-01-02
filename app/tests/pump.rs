@@ -108,13 +108,22 @@ impl Registers {
     }
 
     fn say(&self, code: &str) {
+        self.say_about(code, "");
+    }
+
+    fn say_about(&self, code: &str, id: &str) {
         self.said.change(|notices| {
             let mut codes = notices.codes.clone();
+            let mut about = notices.about.clone();
+            about.resize(codes.len(), String::new());
             codes.push(code.to_owned());
+            about.push(id.to_owned());
             if codes.len() > Notices::KEEP_CODES {
-                codes.drain(..codes.len() - Notices::KEEP_CODES);
+                let over = codes.len() - Notices::KEEP_CODES;
+                codes.drain(..over);
+                about.drain(..over);
             }
-            Some(Notices { next: notices.next + 1, codes })
+            Some(Notices { next: notices.next + 1, codes, about })
         });
     }
 }
@@ -352,7 +361,7 @@ async fn a_window_that_joins_late_gets_the_state_and_every_signals_latest() {
         viewers: 0,
         event_title: None,
     }));
-    regs.level.set(SoundLevel { peak: 500, rms: 200, at_ms: Some(100) });
+    regs.level.set(SoundLevel { peak: 500, rms: 200, at_ms: Some(100), sub_rms: None });
     let mut water = Water::default();
     water.now_ms = 1000;
     regs.water.set(water);
@@ -387,7 +396,7 @@ async fn a_window_that_joins_late_gets_the_state_and_every_signals_latest() {
 
     // Subsequent updates arrive one per set and report pushed frame seq.
     regs.frame.set(Frame { t_audio: 200, columns: Vec::new() });
-    regs.level.set(SoundLevel { peak: 900, rms: 300, at_ms: Some(200) });
+    regs.level.set(SoundLevel { peak: 900, rms: 300, at_ms: Some(200), sub_rms: None });
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let all = sink.take();
@@ -567,6 +576,43 @@ async fn codes_are_said_once_each() {
     task.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_code_about_a_recording_carries_its_id_and_others_stay_plain() {
+    let stats = Stats::new();
+    let (regs, outlet) = Registers::new();
+    let (joins_tx, joins_rx) = queue::bounded::<(String, RecordingSink)>(
+        &stats,
+        "shell.joins",
+        SHELL_JOINS_MSGS,
+        Full::Wait,
+    );
+    let task = tokio::spawn(pump::run(outlet, joins_rx, stats, |_| {}, |_| CaptionWindow::Ok));
+    let sink = RecordingSink::new();
+    joins_tx.send(("main".into(), sink.clone())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    regs.say("copied");
+    regs.say_about("city.filed", "rec-1");
+    regs.say("disk");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let said: Vec<Event> = sink
+        .take()
+        .into_iter()
+        .filter(|e| matches!(e, Event::Notice(_) | Event::About { .. }))
+        .collect();
+    assert_eq!(
+        said,
+        vec![
+            Event::Notice("copied".into()),
+            Event::About { code: "city.filed".into(), id: "rec-1".into() },
+            Event::Notice("disk".into()),
+        ]
+    );
+
+    drop(joins_tx);
+    task.await.unwrap();
+}
+
 // ---- 8. Panicking sink isolated ----
 
 #[tokio::test(start_paused = true)]
@@ -713,7 +759,13 @@ async fn progress_signal_is_replayed_to_late_joiners_and_invalidations_are_not()
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let prog = Progress {
-        refine: Some(Writing { id: "rec-1".into(), step: "translating".into(), done: 2, of: 5 }),
+        refine: Some(Writing {
+            id: "rec-1".into(),
+            step: "translating".into(),
+            done: 2,
+            of: 5,
+            retry_at_ms: None,
+        }),
         ..Progress::default()
     };
     regs.progress.set(prog.clone());
@@ -796,4 +848,40 @@ async fn invalidation_overflow_falls_back_to_coarse_view_invalidations() {
 
     drop(joins_tx);
     task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_menu_clock_uses_capture_seconds_without_refreshing_every_audio_block() {
+    let stats = Stats::new();
+    let shell = Tree::root("shell", stats.clone());
+    let (regs, outlet) = Registers::new();
+    let (_tx, rx) = queue::bounded::<(String, RecordingSink)>(
+        &stats,
+        "shell.joins",
+        SHELL_JOINS_MSGS,
+        Full::Wait,
+    );
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let values = observed.clone();
+    let level = outlet.level.clone();
+    let _kept = pump::start(
+        &shell,
+        outlet,
+        rx,
+        |_| {},
+        pump::CaptionOutput::Native(Box::new(move || {
+            if let Some(ms) = level.now().1.at_ms {
+                values.lock().unwrap().push(ms);
+            }
+        })),
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for ms in [Some(100), Some(200), Some(990), Some(1000), Some(1800), Some(2050), None, Some(100)]
+    {
+        regs.level.set(SoundLevel { peak: 0, rms: 0, at_ms: ms, sub_rms: None });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*observed.lock().unwrap(), [100, 1000, 2050, 100]);
+    shell.cancel();
+    shell.wait().await;
 }

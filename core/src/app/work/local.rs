@@ -149,7 +149,7 @@ impl ProgressBook {
 }
 
 pub(super) fn writing(id: &str, step: &str) -> Writing {
-    Writing { id: id.into(), step: step.into(), done: 0, of: 0 }
+    Writing { id: id.into(), step: step.into(), done: 0, of: 0, retry_at_ms: None }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,8 +194,7 @@ pub(super) fn spawn_adopt(
                     &exclude,
                     now(),
                     |done, of, id| {
-                        let writing =
-                            Writing { id: id.to_owned(), step: "moving".into(), done, of };
+                        let writing = Writing { done, of, ..writing(id, "moving") };
                         progress_cb.set_move(Some(writing));
                     },
                 );

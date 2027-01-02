@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -25,6 +25,7 @@ use std::{fmt, fs, time::Duration};
 use ts_rs::TS;
 use zeroize::Zeroizing;
 use zu::{Cid, Codec, Record, SecretKey, Value, auth, did, login};
+use zutalk_log::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Service {
@@ -65,6 +66,21 @@ impl fmt::Debug for Secret {
 pub struct Lease {
     pub key: Secret,
     pub session_cap: Option<Duration>,
+    pub meter: Option<LiveMeter>,
+}
+
+/// Shared only by the connections issued for one city reservation.
+#[derive(Clone, Debug, Default)]
+pub struct LiveMeter(Arc<AtomicU64>);
+
+impl LiveMeter {
+    pub fn note_sent(&self, ms: u64) {
+        self.0.fetch_add(ms, Relaxed);
+    }
+
+    fn seconds(&self) -> u64 {
+        self.0.load(Relaxed).div_ceil(MS_PER_S)
+    }
 }
 
 pub trait Keys: Send + Sync {
@@ -76,8 +92,6 @@ pub trait Keys: Send + Sync {
     fn city_svc(&self, _service: Service) -> Option<(Ours, Arc<AtomicU8>)> {
         None
     }
-    /// Records `ms` of realtime audio transmitted over a leased live-caption connection.
-    fn note_live_sent_ms(&self, _ms: u64) {}
     /// Remaining live-caption rate-limit cooldown in ms (`0` when ready to dial).
     fn busy_remaining_ms(&self) -> u64 {
         0
@@ -94,9 +108,27 @@ pub trait Keys: Send + Sync {
 /// enter, holding one file only it may read. macOS keeps them there while releases are ad-hoc
 /// signed, since each update changes the signature and the keychain then asks for a password.
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// Lock-free-ish read mirror of `FILE` + cached own service keys so L1 `Chain::lease` never
-/// touches `secrets.json` or contends with `F_FULLFSYNC` inside `FILE` during live captioning.
-static OWN_CACHE: RwLock<Option<(PathBuf, [Option<Secret>; 2])>> = RwLock::new(None);
+/// Cached key or confirmed absence per service, invalidated on store changes.
+static OWN_CACHE: RwLock<[Option<CachedKey>; 2]> = RwLock::new([None, None]);
+struct CachedKey {
+    store: Option<Arc<keyring_core::CredentialStore>>,
+    value: Option<Secret>,
+}
+
+impl CachedKey {
+    fn new(value: Option<Secret>) -> Self {
+        Self { store: keyring_core::get_default_store(), value }
+    }
+    fn current(&self) -> bool {
+        match (&self.store, keyring_core::get_default_store()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, &b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+/// Serializes cold reads with credential changes, without blocking cached reads.
+static OWN_IO: Mutex<()> = Mutex::new(());
 /// Serializes first-time secret creation in [`derive`] so concurrent callers cannot overwrite
 /// a freshly generated master secret.
 static DERIVE: Mutex<()> = Mutex::new(());
@@ -104,30 +136,13 @@ static DERIVE: Mutex<()> = Mutex::new(());
 /// The secrets in the file, each name with its secret in base64.
 type Kept = Zeroizing<Vec<(String, String)>>;
 
-fn decode_own_from_kept(kept: &Kept) -> Result<[Option<Secret>; 2], End> {
-    let mut out = [None, None];
-    for service in Service::ALL {
-        if let Some((_, b64)) = kept.iter().find(|(k, _)| k == service.name()) {
-            let bytes =
-                Zeroizing::new(BASE64_STANDARD.decode(b64).map_err(|_| End::Fatal("keys.store"))?);
-            let s = String::from_utf8(bytes.to_vec()).map_err(|_| End::Fatal("keys.store"))?;
-            out[service as usize] = Some(Secret(s));
-        }
-    }
-    Ok(out)
-}
-
 /// Opens where this device keeps secrets: on macOS the file under `data`, elsewhere the
 /// system's key store. Call once, before anything is kept or read.
 pub fn open_store(data: &Path) -> Result<(), End> {
+    let _io = OWN_IO.lock().map_err(|_| End::Fatal("keys.store"))?;
+    *OWN_CACHE.write().map_err(|_| End::Fatal("keys.store"))? = [None, None];
     if cfg!(target_os = "macos") {
-        let dir = data.join("Secrets");
-        *FILE.lock().map_err(|_| End::Fatal("keys.store"))? = Some(dir.clone());
-        if let Ok(mut cache) = OWN_CACHE.write() {
-            *cache = Some((dir, [None, None]));
-            // Drop placeholder so first read lazily hydrates if pre-existing `secrets.json` exists.
-            *cache = None;
-        }
+        *FILE.lock().map_err(|_| End::Fatal("keys.store"))? = Some(data.join("Secrets"));
         return Ok(());
     }
     #[cfg(target_os = "windows")]
@@ -152,11 +167,8 @@ fn read(dir: &Path) -> Result<Kept, End> {
 fn write(dir: &Path, kept: &Kept) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     private(dir, 0o700)?;
-    let (json, new) = (Zeroizing::new(serde_json::to_vec(&**kept)?), dir.join("secrets.new"));
-    let mut file = fs::File::create(&new)?;
-    private(&new, 0o600)?;
-    file.write_all(&json).and_then(|()| file.sync_all())?;
-    fs::rename(new, dir.join("secrets.json"))
+    let json = Zeroizing::new(serde_json::to_vec(&**kept)?);
+    crate::rt::durable::write_private(&dir.join("secrets.json"), &json)
 }
 
 /// Only this account may open `path`. Only macOS keeps the file, so other systems need not.
@@ -185,17 +197,24 @@ pub fn get(name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, End> {
 
 /// Keeps `secret` under `name`, or forgets it.
 pub fn set(name: &str, secret: Option<&[u8]>) -> Result<(), End> {
+    let service = Service::ALL.into_iter().find(|s| s.name() == name);
+    let _io = OWN_IO.lock().map_err(|_| End::Fatal("keys.store"))?;
+    store_secret(name, secret)?;
+    if let Some(service) = service {
+        let value = secret.map(|s| std::str::from_utf8(s).map(Secret::new)).transpose();
+        OWN_CACHE.write().map_err(|_| End::Fatal("keys.store"))?[service as usize] =
+            value.ok().map(CachedKey::new);
+    }
+    Ok(())
+}
+
+fn store_secret(name: &str, secret: Option<&[u8]>) -> Result<(), End> {
     // Held until the file is written: two changes at once would lose one.
     if let Some(dir) = FILE.lock().map_err(|_| End::Fatal("keys.store"))?.clone() {
         let mut kept = read(&dir)?;
         kept.retain(|(kept, _)| kept != name);
         kept.extend(secret.map(|secret| (name.to_owned(), BASE64_STANDARD.encode(secret))));
         write(&dir, &kept).map_err(|_| End::Fatal("keys.store"))?;
-        if let Ok(own) = decode_own_from_kept(&kept)
-            && let Ok(mut cache) = OWN_CACHE.write()
-        {
-            *cache = Some((dir, own));
-        }
         return Ok(());
     }
     let entry = Entry::new("ZuTalk", name).map_err(|_| End::Fatal("keys.store"))?;
@@ -209,23 +228,28 @@ pub fn set(name: &str, secret: Option<&[u8]>) -> Result<(), End> {
 }
 
 fn own_cached(service: Service) -> Result<Option<Secret>, End> {
-    if let Ok(guard) = OWN_CACHE.read()
-        && let Some((_, ref own)) = *guard
-    {
-        return Ok(own[service as usize].clone());
+    let cached = || {
+        OWN_CACHE.read().map_err(|_| End::Fatal("keys.store")).map(|c| {
+            c[service as usize]
+                .as_ref()
+                .filter(|item| item.current())
+                .map(|item| item.value.clone())
+        })
+    };
+    if let Some(hit) = cached()? {
+        return Ok(hit);
     }
-    if let Some(dir) = FILE.lock().map_err(|_| End::Fatal("keys.store"))?.clone() {
-        let kept = read(&dir)?;
-        let own = decode_own_from_kept(&kept)?;
-        let out = own[service as usize].clone();
-        if let Ok(mut cache) = OWN_CACHE.write() {
-            *cache = Some((dir, own));
-        }
-        return Ok(out);
+    let _io = OWN_IO.lock().map_err(|_| End::Fatal("keys.store"))?;
+    if let Some(hit) = cached()? {
+        return Ok(hit);
     }
-    let Some(raw) = get(service.name())? else { return Ok(None) };
-    let s = String::from_utf8(raw.to_vec()).map_err(|_| End::Fatal("keys.store"))?;
-    Ok(Some(Secret(s)))
+    let value = get(service.name())?
+        .map(|bytes| String::from_utf8(bytes.to_vec()).map(Secret))
+        .transpose()
+        .map_err(|_| End::Fatal("keys.store"))?;
+    OWN_CACHE.write().map_err(|_| End::Fatal("keys.store"))?[service as usize] =
+        Some(CachedKey::new(value.clone()));
+    Ok(value)
 }
 
 pub fn random<const N: usize>() -> Result<[u8; N], End> {
@@ -903,7 +927,7 @@ impl Ours {
         args: Value,
         backend: &AtomicU8,
     ) -> Result<Option<Value>, ZuSvcErr> {
-        if backend.load(Relaxed) == BACKEND_LEGACY {
+        if call != "settle" && backend.load(Relaxed) == BACKEND_LEGACY {
             return Ok(None);
         }
         let bucket = self.throttle.bucket(call);
@@ -937,7 +961,7 @@ impl Ours {
             .is_some_and(|ct| ct.contains("drisl"));
         let bytes = reply.bytes().await.map_err(|_| ZuSvcErr::End(End::Retry("offline")))?;
         if status == StatusCode::NOT_FOUND && !is_drisl {
-            if backend.load(Relaxed) == BACKEND_ZU_SVC {
+            if call == "settle" || backend.load(Relaxed) == BACKEND_ZU_SVC {
                 return Err(ZuSvcErr::End(End::Retry("server")));
             }
             backend.store(BACKEND_LEGACY, Relaxed);
@@ -1050,7 +1074,11 @@ impl Ours {
             Duration::from_millis(cap_ms)
         });
         let quota = issued.get("quota").and_then(quota::parse_quota);
-        Ok((Lease { key, session_cap }, issued["left"].as_u64().unwrap_or(0), quota))
+        Ok((
+            Lease { key, session_cap, meter: None },
+            issued["left"].as_u64().ok_or(End::Retry("server"))?,
+            quota,
+        ))
     }
 }
 
@@ -1090,29 +1118,78 @@ struct PendingLiveSettle {
     used_seconds: u64,
 }
 
-fn load_pending_settle(ours: &Ours) -> Option<PendingLiveSettle> {
-    let raw = get(PENDING_LIVE_SETTLE).ok().flatten()?;
-    let entry: PendingLiveSettle = serde_json::from_slice(&raw).ok()?;
-    (entry.did == ours.me.did && entry.server == ours.server).then_some(entry)
+/// Bound the recovery journal and refuse new reservations if older receipts cannot be settled.
+const MAX_PENDING_SETTLEMENTS: usize = 12;
+/// Limit the local credential to a bounded number of receipts even after many account switches.
+const MAX_DEVICE_RECEIPTS: usize = 96;
+static JOURNAL: Mutex<()> = Mutex::new(());
+
+fn pending_entries() -> Result<Vec<PendingLiveSettle>, End> {
+    let Some(raw) = get(PENDING_LIVE_SETTLE)? else { return Ok(Vec::new()) };
+    serde_json::from_slice(&raw)
+        .or_else(|_| serde_json::from_slice(&raw).map(|entry| vec![entry]))
+        .map_err(|_| End::Fatal("keys.store"))
 }
 
-fn save_pending_settle(entry: Option<&PendingLiveSettle>) {
-    let bytes = entry.and_then(|item| serde_json::to_vec(item).ok());
-    let _ = set(PENDING_LIVE_SETTLE, bytes.as_deref()); // dropped: best-effort local settle recovery journal
+fn full_for(entries: &[PendingLiveSettle], issuer: &Ours) -> bool {
+    entries.len() >= MAX_DEVICE_RECEIPTS
+        || entries.iter().filter(|p| p.did == issuer.me.did && p.server == issuer.server).count()
+            >= MAX_PENDING_SETTLEMENTS
+}
+
+fn update_receipt(issuer: &Ours, session_id: &str, used: Option<u64>) -> Result<(), End> {
+    let _journal = JOURNAL.lock().unwrap_or_else(PoisonError::into_inner);
+    write_receipt(issuer, session_id, used)
+}
+
+fn write_receipt(issuer: &Ours, session_id: &str, used: Option<u64>) -> Result<(), End> {
+    let mut entries = pending_entries()?;
+    let old = entries.iter().position(|p| {
+        p.did == issuer.me.did && p.server == issuer.server && p.session_id == session_id
+    });
+    match (old, used) {
+        (Some(i), Some(seconds)) => {
+            if entries[i].used_seconds >= seconds {
+                return Ok(());
+            }
+            entries[i].used_seconds = seconds;
+        }
+        (Some(i), None) => {
+            entries.remove(i);
+        }
+        (None, None) => return Ok(()),
+        (None, Some(seconds)) => {
+            if full_for(&entries, issuer) {
+                return Err(End::Retry("busy"));
+            }
+            entries.push(PendingLiveSettle {
+                did: issuer.me.did.clone(),
+                server: issuer.server.clone(),
+                session_id: session_id.to_owned(),
+                used_seconds: seconds,
+            });
+        }
+    }
+    let raw = serde_json::to_vec(&entries).map_err(|_| End::Fatal("keys.store"))?;
+    set(PENDING_LIVE_SETTLE, (!entries.is_empty()).then_some(raw.as_slice()))
 }
 
 struct QueuedLease {
     lease: Lease,
     minted_at: std::time::Instant,
+    minted_wall_ms: u64,
 }
 
 impl QueuedLease {
     fn is_fresh(&self) -> bool {
-        self.minted_at.elapsed() < Duration::from_millis(LIVE_KEY_FRESH_MS)
+        wall_ms().abs_diff(self.minted_wall_ms) < LIVE_KEY_FRESH_MS
+            && self.minted_at.elapsed() < Duration::from_millis(LIVE_KEY_FRESH_MS)
     }
 }
 
 struct LiveSession {
+    generation: u64,
+    meter: LiveMeter,
     lanes: usize,
     in_use: bool,
     session_id: Option<String>,
@@ -1122,20 +1199,28 @@ struct LiveSession {
 
 impl Default for LiveSession {
     fn default() -> Self {
-        Self { lanes: 1, in_use: false, session_id: None, queued: Vec::new(), retired: Vec::new() }
+        Self {
+            generation: 0,
+            meter: LiveMeter::default(),
+            lanes: 1,
+            in_use: false,
+            session_id: None,
+            queued: Vec::new(),
+            retired: Vec::new(),
+        }
     }
 }
 
 /// The person's own key for a service if they set one, else the issuer's. A key the service
 /// refused is not handed out again until it is replaced.
 pub struct Chain {
+    pub(crate) epoch: Arc<()>,
     refused: Mutex<Vec<Service>>,
     issuer: Option<Ours>,
     backend: Arc<AtomicU8>,
     quota_gate: tokio::sync::Mutex<()>,
     live_gate: tokio::sync::Mutex<()>,
     live: Mutex<LiveSession>,
-    live_sent_ms: AtomicU64,
     left: AtomicU64,
     quota: Mutex<Option<Quota>>,
 }
@@ -1143,13 +1228,13 @@ pub struct Chain {
 impl Chain {
     pub fn new(issuer: Option<Ours>) -> Self {
         Self {
+            epoch: Arc::new(()),
             refused: Mutex::default(),
             issuer,
             backend: Arc::new(AtomicU8::new(BACKEND_UNKNOWN)),
             quota_gate: tokio::sync::Mutex::new(()),
             live_gate: tokio::sync::Mutex::new(()),
             live: Mutex::new(LiveSession::default()),
-            live_sent_ms: AtomicU64::new(0),
             left: AtomicU64::new(u64::MAX),
             quota: Mutex::new(None),
         }
@@ -1161,6 +1246,13 @@ impl Chain {
 
     /// Serializes `quota` fetches so startup `net.quota` and concurrent `write` workers never
     /// issue duplicate `zu-svc/zutalk/quota` probes while the backend kind is still unknown.
+    pub(crate) async fn refresh_balance(&self, ours: &Ours) -> Result<(u64, Quota), End> {
+        let _gate = self.live_gate.lock().await;
+        let (left, quota) = self.fetch_quota_serialized(ours).await?;
+        self.set_quota(left, quota.clone());
+        Ok((left, quota))
+    }
+
     pub async fn fetch_quota_serialized(&self, ours: &Ours) -> Result<(u64, Quota), End> {
         let _gate = self.quota_gate.lock().await;
         quota::fetch_with(ours, &self.backend).await
@@ -1215,31 +1307,43 @@ impl Chain {
 
     /// Prepares a live-caption session with `lanes` concurrent WebSocket streams, reusing any
     /// fresh pre-warmed session of matching lane count or retiring stale pre-warmed sessions.
-    pub fn begin_live(&self, lanes: usize) {
-        self.live_sent_ms.store(0, Relaxed);
+    pub fn begin_live(&self, lanes: usize) -> u64 {
         let target = lanes.clamp(1, MAX_LIVE_LANES);
         let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
         guard.queued.retain(QueuedLease::is_fresh);
-        if !guard.in_use
-            && guard.session_id.is_some()
-            && guard.lanes == target
-            && !guard.queued.is_empty()
-        {
-            guard.in_use = true;
-            return;
+        let reuse = !guard.in_use && guard.lanes == target && !guard.queued.is_empty();
+        if !reuse {
+            if let Some(old_id) = guard.session_id.take() {
+                let used = guard.meter.seconds();
+                guard.retired.push((old_id, used));
+            }
+            guard.queued.clear();
         }
-        if let Some(old_id) = guard.session_id.take() {
-            guard.retired.push((old_id, 0));
-        }
+        guard.meter = LiveMeter::default();
         guard.lanes = target;
         guard.in_use = true;
-        guard.queued.clear();
+        guard.generation
     }
 
-    /// Drains and converts accumulated realtime audio ms sent across leased caption lanes into
-    /// whole billable lane-seconds.
+    /// Sum across lanes before rounding. Inspecting the total never drains the reservation.
     pub fn live_sent_seconds(&self) -> u64 {
-        self.live_sent_ms.swap(0, Relaxed).div_ceil(MS_PER_S)
+        self.live.lock().unwrap_or_else(PoisonError::into_inner).meter.seconds()
+    }
+
+    /// Called on a blocking worker. Serialize with deletion so a late checkpoint cannot revive a receipt.
+    pub fn checkpoint_live(&self, generation: u64) -> Result<(), End> {
+        let Some(issuer) = self.issuer.as_ref() else { return Ok(()) };
+        let _journal = JOURNAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (id, seconds) = {
+            let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if !live.in_use || live.generation != generation {
+                return Ok(());
+            }
+            let Some(id) = live.session_id.clone() else { return Ok(()) };
+            (id, live.meter.seconds())
+        };
+        write_receipt(issuer, &id, Some(seconds))
     }
 
     async fn settle_one(&self, issuer: &Ours, session_id: &str, used_lane_seconds: u64) -> bool {
@@ -1248,37 +1352,54 @@ impl Chain {
         args.insert("usedSeconds".into(), Value::Int(used_lane_seconds as i64));
         match issuer.call_zu_svc_raw("settle", Value::Map(args), &self.backend).await {
             Ok(Some(Value::Map(map))) => {
-                if let Some(left) = val_u64(&map, "left") {
+                let Some(left) = val_u64(&map, "left") else { return false };
+                if !matches!(map.get("alreadyClosed"), Some(Value::Bool(_))) {
+                    return false;
+                }
+                if let Some((_, q)) = quota::parse_zu_svc(&Value::Map(map)) {
+                    self.set_quota(left, q);
+                } else {
                     self.left.store(left, Relaxed);
                 }
                 true
             }
-            Ok(_) | Err(ZuSvcErr::Gone) | Err(ZuSvcErr::End(End::Done | End::Fatal(_))) => true,
-            Err(ZuSvcErr::End(End::Retry(_))) => false,
+            Err(ZuSvcErr::Gone) => true,
+            Ok(_) | Err(ZuSvcErr::End(_)) => false,
         }
     }
 
-    async fn flush_pending_locked(&self, issuer: &Ours) {
-        let (retired, active_id) = {
-            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-            (std::mem::take(&mut guard.retired), guard.session_id.clone())
+    fn persist_retired(&self, issuer: &Ours) -> Result<(), End> {
+        let retired = {
+            let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut live.retired)
         };
-        let mut unretired = Vec::new();
-        for (old_id, used) in retired {
-            if !self.settle_one(issuer, &old_id, used).await {
-                unretired.push((old_id, used));
+        for (index, (id, seconds)) in retired.iter().enumerate() {
+            if let Err(err) = update_receipt(issuer, id, Some(*seconds)) {
+                self.live
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retired
+                    .extend_from_slice(&retired[index..]);
+                return Err(err);
             }
         }
-        if !unretired.is_empty() {
-            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.retired.extend(unretired);
+        Ok(())
+    }
+
+    async fn flush_pending_locked(&self, issuer: &Ours) -> Result<(), End> {
+        self.persist_retired(issuer)?;
+        let active_id = self.live.lock().unwrap_or_else(PoisonError::into_inner).session_id.clone();
+        let entries = pending_entries()?;
+        for p in entries {
+            if p.did == issuer.me.did
+                && p.server == issuer.server
+                && active_id.as_ref() != Some(&p.session_id)
+                && self.settle_one(issuer, &p.session_id, p.used_seconds).await
+            {
+                update_receipt(issuer, &p.session_id, None)?;
+            }
         }
-        if let Some(pending) = load_pending_settle(issuer)
-            && active_id.as_deref() != Some(pending.session_id.as_str())
-            && self.settle_one(issuer, &pending.session_id, pending.used_seconds).await
-        {
-            save_pending_settle(None);
-        }
+        Ok(())
     }
 
     /// Retries any persisted unsettled `zu-svc` live session from an earlier stop failure or exit.
@@ -1286,11 +1407,10 @@ impl Chain {
         let Some(issuer) = self.issuer.as_ref() else {
             return;
         };
-        if self.backend.load(Relaxed) == BACKEND_LEGACY {
-            return;
-        }
         let _gate = self.live_gate.lock().await;
-        self.flush_pending_locked(issuer).await;
+        if self.flush_pending_locked(issuer).await.is_err() {
+            warn!("job.done", kind = "settle", job = 0u64, code = "keys.store", ms = 0u64);
+        }
     }
 
     /// Pre-fetches single-use Soniox keys for `lanes` streams while idle on a `zu-svc` city host
@@ -1303,7 +1423,10 @@ impl Chain {
             return Ok(());
         };
         let _gate = self.live_gate.lock().await;
-        self.flush_pending_locked(issuer).await;
+        self.flush_pending_locked(issuer).await?;
+        if self.quota().is_some_and(|q| q.live_intent) {
+            return Ok(());
+        }
         let target = lanes.clamp(1, MAX_LIVE_LANES);
         let stale = {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1321,12 +1444,16 @@ impl Chain {
         if let Some(old_id) = stale
             && self.settle_one(issuer, &old_id, 0).await
         {
-            save_pending_settle(None);
+            update_receipt(issuer, &old_id, None)?;
         }
         let mut args = BTreeMap::new();
+        if full_for(&pending_entries()?, issuer) {
+            return Err(End::Retry("busy"));
+        }
         args.insert("lanes".into(), Value::Int(target as i64));
         args.insert("count".into(), Value::Int(target as i64));
         args.insert("warm".into(), Value::Bool(true));
+        self.prepare_live_intent(issuer, &mut args)?;
         let Some(val) = issuer.call_zu_svc("live", Value::Map(args), &self.backend).await? else {
             return Ok(());
         };
@@ -1344,11 +1471,7 @@ impl Chain {
             }
         };
         if discard && self.settle_one(issuer, &session_id, 0).await {
-            let has_active =
-                self.live.lock().unwrap_or_else(PoisonError::into_inner).session_id.is_some();
-            if !has_active {
-                save_pending_settle(None);
-            }
+            update_receipt(issuer, &session_id, None)?;
         }
         Ok(())
     }
@@ -1372,53 +1495,34 @@ impl Chain {
                 guard.session_id.take()
             }
         };
-        if let Some(old_id) = idle_id {
-            if self.settle_one(issuer, &old_id, 0).await {
-                save_pending_settle(None);
-            } else {
-                let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.retired.push((old_id, 0));
-            }
+        if let Some(old_id) = idle_id
+            && self.settle_one(issuer, &old_id, 0).await
+            && update_receipt(issuer, &old_id, None).is_err()
+        {
+            warn!("job.done", kind = "settle", job = 0u64, code = "keys.store", ms = 0u64);
         }
     }
 
-    /// Settles the active `zu-svc` live-caption session at `used_lane_seconds`, refunding unused
-    /// reserved time back to the resident's balance and persisting any retryable failure.
-    pub async fn settle_live(&self, used_lane_seconds: u64) {
-        self.live_sent_ms.store(0, Relaxed);
-        let Some(issuer) = self.issuer.as_ref() else {
-            return;
-        };
-        let _gate = self.live_gate.lock().await;
-        let session_id = {
-            let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-            if !guard.in_use {
-                None
-            } else {
-                guard.in_use = false;
-                guard.queued.clear();
-                guard.session_id.take()
-            }
-        };
-        if self.backend.load(Relaxed) != BACKEND_ZU_SVC {
-            return;
+    /// An older recording may finish sealing after the next one has already started.
+    pub fn retire_live(&self, generation: u64) -> bool {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if !live.in_use || live.generation != generation {
+            return false;
         }
-        if let Some(id) = session_id {
-            let pending = PendingLiveSettle {
-                did: issuer.me.did.clone(),
-                server: issuer.server.clone(),
-                session_id: id.clone(),
-                used_seconds: used_lane_seconds,
-            };
-            save_pending_settle(Some(&pending));
-            if self.settle_one(issuer, &id, used_lane_seconds).await {
-                save_pending_settle(None);
-            }
+        live.in_use = false;
+        live.queued.clear();
+        let Some(id) = live.session_id.take() else { return false };
+        let used = live.meter.seconds();
+        live.retired.push((id, used));
+        drop(live);
+        if let Some(issuer) = self.issuer.as_ref()
+            && self.persist_retired(issuer).is_err()
+        {
+            warn!("job.done", kind = "settle", job = 0u64, code = "keys.store", ms = 0u64);
         }
-        self.flush_pending_locked(issuer).await;
+        true
     }
 
-    /// The person set or cleared their own key: whatever was refused before is forgotten.
     pub fn own(&self, service: Service, key: Option<&str>) -> Result<(), End> {
         set(service.name(), key.map(str::as_bytes))?;
         self.refused.lock().iter_mut().for_each(|refused| refused.retain(|s| *s != service));
@@ -1442,8 +1546,13 @@ impl Chain {
         self.quota.lock().ok().and_then(|q| q.clone())
     }
 
-    pub fn set_quota(&self, left: u64, quota: Quota) {
+    pub fn set_quota(&self, left: u64, mut quota: Quota) {
         let mut stored = self.quota.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = stored.as_ref() {
+            quota.live_intent |= prev.live_intent;
+            quota.micros_per_second = quota.micros_per_second.or(prev.micros_per_second);
+            quota.max_async_per_user = quota.max_async_per_user.or(prev.max_async_per_user);
+        }
         self.left.store(left, Relaxed);
         *stored = Some(quota);
     }
@@ -1454,7 +1563,9 @@ impl Chain {
         if self.is_zu_svc()
             && let Some(current) = stored.as_mut()
         {
+            current.live_intent |= quota.live_intent;
             current.max_async_per_user = current.max_async_per_user.or(quota.max_async_per_user);
+            current.micros_per_second = current.micros_per_second.or(quota.micros_per_second);
             return false;
         }
         self.left.store(left, Relaxed);
@@ -1470,17 +1581,29 @@ impl Chain {
         if let Some(val) =
             issuer.call_zu_svc("quota", Value::Map(BTreeMap::new()), &self.backend).await?
         {
-            if let Some((left, q)) = quota::parse_zu_svc(&val) {
-                self.set_quota(left, q);
-            }
+            let (left, q) = quota::parse_zu_svc(&val).ok_or(End::Retry("server"))?;
+            self.set_quota(left, q);
             return Ok(());
         }
         let said = issuer.ask("claim", "talk/claim", json!({ "token": token.expose() })).await?;
-        self.left.store(said["left"].as_u64().unwrap_or(0), Relaxed);
+        self.left.store(said["left"].as_u64().ok_or(End::Retry("server"))?, Relaxed);
         if let Some(q) = said.get("quota").and_then(quota::parse_quota)
             && let Ok(mut guard) = self.quota.lock()
         {
             *guard = Some(q);
+        }
+        Ok(())
+    }
+
+    fn prepare_live_intent(
+        &self,
+        issuer: &Ours,
+        args: &mut BTreeMap<String, Value>,
+    ) -> Result<(), End> {
+        if self.quota().is_some_and(|q| q.live_intent) {
+            let id = fresh()?;
+            update_receipt(issuer, &id, Some(0))?;
+            args.insert("intent".into(), Value::Str(id));
         }
         Ok(())
     }
@@ -1509,8 +1632,9 @@ impl Chain {
             .iter()
             .filter_map(|item| match item {
                 Value::Str(k) if !k.is_empty() => Some(QueuedLease {
-                    lease: Lease { key: Secret::new(k.clone()), session_cap },
+                    lease: Lease { key: Secret::new(k.clone()), session_cap, meter: None },
                     minted_at,
+                    minted_wall_ms: wall_ms(),
                 }),
                 _ => None,
             })
@@ -1525,46 +1649,59 @@ impl Chain {
                 self.left.store(left, Relaxed);
             }
         }
-        let pending = PendingLiveSettle {
-            did: issuer.me.did.clone(),
-            server: issuer.server.clone(),
-            session_id: session_id.clone(),
-            used_seconds,
-        };
-        save_pending_settle(Some(&pending));
+        update_receipt(issuer, &session_id, Some(used_seconds))?;
         Ok((session_id, leases))
     }
 
     async fn lease_live_zu_svc(&self, issuer: &Ours) -> Result<Option<Lease>, End> {
         let _gate = self.live_gate.lock().await;
-        self.flush_pending_locked(issuer).await;
-        let (existing_session, lanes) = {
+        self.flush_pending_locked(issuer).await?;
+        let (existing_session, lanes, generation) = {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             guard.queued.retain(QueuedLease::is_fresh);
-            if let Some(next) = guard.queued.pop() {
+            if let Some(mut next) = guard.queued.pop() {
+                next.lease.meter = Some(guard.meter.clone());
                 guard.in_use = true;
                 return Ok(Some(next.lease));
             }
-            (guard.session_id.clone(), guard.lanes.max(1))
+            (guard.session_id.clone(), guard.lanes.max(1), guard.generation)
         };
         let mut args = BTreeMap::new();
         if let Some(ref id) = existing_session {
             args.insert("session".into(), Value::Str(id.clone()));
             args.insert("count".into(), Value::Int(1));
+            if self.quota().is_some_and(|q| q.live_intent) {
+                args.insert("usedSeconds".into(), Value::Int(self.live_sent_seconds() as i64));
+            }
         } else {
+            if full_for(&pending_entries()?, issuer) {
+                return Err(End::Retry("busy"));
+            }
             args.insert("lanes".into(), Value::Int(lanes as i64));
             args.insert("count".into(), Value::Int(lanes as i64));
+            self.prepare_live_intent(issuer, &mut args)?;
         }
         let reply = match issuer.call_zu_svc_raw("live", Value::Map(args), &self.backend).await {
             Err(ZuSvcErr::Gone) if existing_session.is_some() => {
-                self.live_sent_ms.store(0, Relaxed);
+                if let Some(id) = &existing_session {
+                    let used = self.live_sent_seconds();
+                    update_receipt(issuer, id, Some(used))?;
+                    if self.settle_one(issuer, id, used).await {
+                        update_receipt(issuer, id, None)?;
+                    }
+                }
                 {
                     let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.generation != generation {
+                        return Err(End::Done);
+                    }
+                    guard.meter = LiveMeter::default();
                     guard.session_id = None;
                 }
                 let mut fresh_args = BTreeMap::new();
                 fresh_args.insert("lanes".into(), Value::Int(lanes as i64));
                 fresh_args.insert("count".into(), Value::Int(1));
+                self.prepare_live_intent(issuer, &mut fresh_args)?;
                 issuer.call_zu_svc("live", Value::Map(fresh_args), &self.backend).await?
             }
             Err(ZuSvcErr::Gone) => return Err(End::Retry("server")),
@@ -1574,10 +1711,22 @@ impl Chain {
         let Some(val) = reply else {
             return Ok(None);
         };
-        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, 0, true)?;
-        let first = leases.remove(0).lease;
+        let used = {
+            let guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.generation == generation { guard.meter.seconds() } else { 0 }
+        };
+        let (session_id, mut leases) = self.decode_live_reply(issuer, &val, used, true)?;
+        if self.live.lock().unwrap_or_else(PoisonError::into_inner).generation != generation {
+            self.flush_pending_locked(issuer).await?;
+            return Err(End::Done);
+        }
+        let mut first = leases.remove(0).lease;
         {
             let mut guard = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.generation != generation {
+                return Err(End::Done);
+            }
+            first.meter = Some(guard.meter.clone());
             guard.in_use = true;
             guard.session_id = Some(session_id);
             leases.reverse();
@@ -1590,8 +1739,11 @@ impl Chain {
 impl Keys for Chain {
     async fn lease(&self, service: Service) -> Result<Lease, End> {
         let refused = self.refused.lock().is_ok_and(|refused| refused.contains(&service));
-        if let (false, Some(key)) = (refused, own_cached(service)?) {
-            return Ok(Lease { key, session_cap: None });
+        if let Some(key) = own_cached(service)? {
+            if refused {
+                return Err(End::Fatal("keys.refused"));
+            }
+            return Ok(Lease { key, session_cap: None, meter: None });
         }
         let issuer = self.issuer.as_ref().ok_or(End::Fatal(if refused {
             "keys.refused"
@@ -1614,7 +1766,14 @@ impl Keys for Chain {
     }
 
     fn refused(&self, service: Service) {
-        self.refused.lock().iter_mut().for_each(|refused| refused.push(service));
+        if service == Service::Soniox {
+            self.live.lock().unwrap_or_else(PoisonError::into_inner).queued.clear();
+        }
+        if let Ok(mut refused) = self.refused.lock()
+            && !refused.contains(&service)
+        {
+            refused.push(service);
+        }
     }
 
     fn city_svc(&self, service: Service) -> Option<(Ours, Arc<AtomicU8>)> {
@@ -1622,12 +1781,6 @@ impl Keys for Chain {
             return None;
         }
         Some((self.issuer.clone()?, self.backend.clone()))
-    }
-
-    fn note_live_sent_ms(&self, ms: u64) {
-        if !self.has_own(Service::Soniox) {
-            self.live_sent_ms.fetch_add(ms, Relaxed);
-        }
     }
 
     fn busy_remaining_ms(&self) -> u64 {

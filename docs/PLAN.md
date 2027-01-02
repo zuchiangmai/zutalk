@@ -373,7 +373,7 @@ server/src/
 - 核心：`arc-swap`、`tokio-util`、`rusqlite`（bundled，用作索引）、`hdrhistogram`；
 - 只在调试和测试时用：`assert_no_alloc`、`tokio-metrics`、`turmoil`、`loom`；
 - 可选：`statig`（录音和 lane 的状态机）；
-- 界面：`virtua`（虚拟列表）。
+- 界面：`virtua`（虚拟列表）、`@base-ui/react`（对话框、下拉选择、滑杆）和 `@tabler/icons-react`（图标）。交互测试使用 `@testing-library/user-event`。
 
 > **P1 实际变更**：新增工作区 crate `log/`（`zutalk-log`，依赖 `tracing` 与 `serde_json`，`tracing` 本已是间接依赖）；核心加 `zutalk-log`、`tokio-util`（`rt`），`serde` 开 `rc` 特性；外壳加 `zutalk-log`、`tokio`（`sync`、`macros`）；服务器加 `zutalk-log`。**P1 未引入**：`arc-swap`（外壳改为单任务独占 `Fan`，无共享状态）、`hdrhistogram`（固定 13 桶无分配实现）、`loom`（无共享锁，由 `app/tests/pump.rs` 穷举交错）、`turmoil`（`Dial`/`Keys` 替身在暂停时钟下确定模拟断网/不回话/超时）、`tokio-metrics`（已有 `Tree::running()` 与 `rt::stats`）、`statig`（状态机小，手写枚举 + `step`）、`assert_no_alloc`（未需新加依赖，回调零分配由 `core/tests/callback.rs` 测）；`rusqlite` 留给 P2，`virtua` 留给 P3。
 

@@ -673,3 +673,20 @@ async fn dual_power_guard_separates_system_awake_and_display_awake_conditions() 
     runner.await.unwrap();
     assert_eq!(*log.lock().unwrap(), vec![sys_only, both, disp_only, idle, sys_only, idle]);
 }
+
+#[test]
+fn default_captions_respect_dpi_negative_origins_and_taskbar_bounds() {
+    use zutalk::windows::caption_default_rect;
+    let area = WindowRect { x: -1920, y: 24, width: 1920, height: 1020 };
+    assert_eq!(
+        caption_default_rect(area, 144, CaptionScene::Band, true),
+        WindowRect { x: -1920, y: 24, width: 1920, height: 330 }
+    );
+    assert_eq!(caption_default_rect(area, 144, CaptionScene::Band, false).y, 714);
+    assert_eq!(
+        caption_default_rect(area, 144, CaptionScene::SelfView, false),
+        WindowRect { x: -1635, y: 369, width: 1350, height: 330 }
+    );
+    let tiny = WindowRect { x: 0, y: 0, width: 800, height: 380 };
+    assert_eq!(caption_default_rect(tiny, 192, CaptionScene::SelfView, false), tiny);
+}

@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { VList, type VListHandle } from 'virtua';
+import type { FindHit } from '$proto/FindHit';
 import type { Note } from '$proto/Note';
 import type { Query } from '$proto/Query';
 import type { Said } from '$proto/Said';
+import type { TopicSummary } from '$proto/TopicSummary';
 import type { TranscriptChunk } from '$proto/TranscriptChunk';
 import { clock, t, useQueries, word } from '../bus';
 import { Icon } from '../ds/icons';
 import { Pill, Tag } from '../ds/primitives';
+import { markFound } from './ReaderFind';
 
 /** Matches core/src/view/transcript.rs chunk size (64 lines per chunk). */
 export const TRANSCRIPT_CHUNK_LINES = 64;
@@ -21,8 +24,23 @@ export const TRANSCRIPT_ROW_ESTIMATE_PX = 84;
 export const DEFAULT_VIEWPORT_FALLBACK_PX = 600;
 
 const INITIAL_VISIBLE_ROWS = 12;
+const USER_SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']);
 const POPOVER_EDGE_PAD_PX = 96;
 const POPOVER_TOP_MIN_PX = 56;
+const ALWAYS_TOPIC_ID = 'always';
+
+/** Longest term (characters) a selection prefills; a longer selection is a passage, not a term. */
+export const REMEMBER_TERM_MAX_CHARS = 80;
+
+/** A selection as a term to remember: one line, single spaces, no longer than a term. */
+export function termFromSelection(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, REMEMBER_TERM_MAX_CHARS).trim();
+}
+
+/** The topic a remembered term goes to unless changed: the recording's first topic still kept, else the pinned one. */
+export function defaultRememberTopic(recordingTopics: readonly string[], known: readonly string[]): string {
+  return recordingTopics.find((id) => known.includes(id)) ?? ALWAYS_TOPIC_ID;
+}
 
 /** Pure mapping from visible row range [startIndex, endIndex] to bounded chunk indices to fetch. */
 export function chunksForRange(startIndex: number, endIndex: number, totalChunks: number): number[] {
@@ -177,6 +195,14 @@ type MultiRangeState = {
   end: number;
 };
 
+type RememberState = {
+  said: string;
+  topicId: string;
+  x: number;
+  y: number;
+  saving: boolean;
+};
+
 export type TranscriptListProps = {
   id: string;
   take: number;
@@ -186,6 +212,10 @@ export type TranscriptListProps = {
   highlightLineKey?: string | null;
   scrollToIndex?: number | null;
   scrollRevision?: number;
+  heardLineKey?: string | null;
+  followIndex?: number | null;
+  followRevision?: number;
+  locateTitle?: string;
   onLocate?: (time: number, key: string) => void;
   onEditLine?: (key: string, language: string, text: string) => void;
   onEditSpeaker?: (label: string, name: string) => void;
@@ -199,6 +229,11 @@ export type TranscriptListProps = {
   onEditNote?: (key: string, text: string) => void;
   onRemoveNote?: (key: string) => void;
   onLoadedLinesChange?: (lines: [string, Said][]) => void;
+  findText?: string | null;
+  findHit?: FindHit | null;
+  topics?: readonly TopicSummary[];
+  recordingTopics?: readonly string[];
+  onRememberTerm?: (topicId: string, said: string) => Promise<boolean>;
 };
 
 /** Virtualized 64-line chunked transcript viewer with text-selection popover and left gutter rail (I8). */
@@ -211,6 +246,10 @@ export function TranscriptList({
   highlightLineKey = null,
   scrollToIndex = null,
   scrollRevision = 0,
+  heardLineKey = null,
+  followIndex = null,
+  followRevision = 0,
+  locateTitle,
   onLocate,
   onEditLine,
   onEditSpeaker,
@@ -218,6 +257,11 @@ export function TranscriptList({
   onEditNote,
   onRemoveNote,
   onLoadedLinesChange,
+  findText = null,
+  findHit = null,
+  topics = [],
+  recordingTopics = [],
+  onRememberTerm,
 }: TranscriptListProps) {
   const scopeKey = `${id}:${take}`;
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -245,9 +289,15 @@ export function TranscriptList({
   const [noteDraft, setNoteDraft] = useState('');
   const [selectionPop, setSelectionPop] = useState<SelectionPopoverState | null>(null);
   const [multiRange, setMultiRange] = useState<MultiRangeState | null>(null);
+  const [remember, setRemember] = useState<RememberState | null>(null);
+  const rememberRef = useRef<HTMLFormElement | null>(null);
   const draggingRef = useRef<{ start: number; current: number; moved: boolean } | null>(null);
   const skipLineBlurRef = useRef(false);
   const skipSpeakerBlurRef = useRef(false);
+  const heldByReaderRef = useRef(false);
+  const holdFollow = useCallback(() => {
+    heldByReaderRef.current = true;
+  }, []);
 
   useEffect(() => {
     setRangeState((prev) =>
@@ -261,8 +311,19 @@ export function TranscriptList({
     setNoteDraft('');
     setSelectionPop(null);
     setMultiRange(null);
+    setRemember(null);
     draggingRef.current = null;
   }, [scopeKey]);
+
+  const topicOptions = useMemo(() => {
+    const list = topics.map((topic) => ({
+      id: topic.id,
+      label: topic.name || (topic.pinned ? t('knowledge.always_name') : topic.id),
+    }));
+    return list.some((option) => option.id === ALWAYS_TOPIC_ID)
+      ? list
+      : [{ id: ALWAYS_TOPIC_ID, label: t('knowledge.always_name') }, ...list];
+  }, [topics]);
 
   const neededChunks = useMemo(() => {
     const chunks = chunksForRange(visibleRange.start, visibleRange.end, totalChunksKnown);
@@ -346,6 +407,7 @@ export function TranscriptList({
     if (scrollToIndex === null || scrollToIndex < 0 || totalLines === 0) return;
     const target = Math.min(totalLines - 1, scrollToIndex);
     vlistRef.current?.scrollToIndex(target, { align: 'center' });
+    heldByReaderRef.current = true;
     setRangeState((prev) => ({
       scope: scopeKey,
       start: Math.max(0, target - INITIAL_VISIBLE_ROWS),
@@ -358,6 +420,26 @@ export function TranscriptList({
             : 1,
     }));
   }, [scrollToIndex, scrollRevision, totalLines, scopeKey, actualTotalChunks]);
+
+  useEffect(() => {
+    heldByReaderRef.current = false;
+  }, [followRevision, scopeKey]);
+
+  useEffect(() => {
+    const handle = vlistRef.current;
+    if (followIndex === null || followIndex < 0 || totalLines === 0 || !handle) return;
+    const target = Math.min(totalLines - 1, followIndex);
+    const viewport = handle.viewportSize || DEFAULT_VIEWPORT_FALLBACK_PX;
+    const first = handle.findItemIndex(handle.scrollOffset);
+    const last = handle.findItemIndex(handle.scrollOffset + viewport);
+    if (target >= first && target < Math.max(last, first + 1)) {
+      heldByReaderRef.current = false;
+      return;
+    }
+    if (heldByReaderRef.current) return;
+    const calm = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    handle.scrollToIndex(target, { align: 'center', smooth: !calm });
+  }, [followIndex, followRevision, totalLines]);
 
   const notesByLine = useMemo(() => {
     const map = new Map<string, Note[]>();
@@ -424,11 +506,14 @@ export function TranscriptList({
   useEffect(() => {
     const onDocMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
+      if (rememberRef.current && target && rememberRef.current.contains(target)) return;
+      setRemember(null);
       if (popoverRef.current && target && popoverRef.current.contains(target)) return;
       setSelectionPop(null);
     };
 
-    const onDocMouseUp = () => {
+    const onDocMouseUp = (e: MouseEvent) => {
+      if (rememberRef.current && e.target instanceof Node && rememberRef.current.contains(e.target)) return;
       const drag = draggingRef.current;
       if (drag) {
         draggingRef.current = null;
@@ -485,6 +570,7 @@ export function TranscriptList({
   const syncVisibleRange = useCallback(() => {
     const handle = vlistRef.current;
     if (!handle || totalLines === 0) return;
+    setSelectionPop(null); setRemember(null);
     const offset = handle.scrollOffset;
     const viewport = handle.viewportSize || DEFAULT_VIEWPORT_FALLBACK_PX;
     const start = Math.max(0, handle.findItemIndex(offset));
@@ -561,6 +647,27 @@ export function TranscriptList({
     setSelectionPop(null);
   };
 
+  const handleSelectionRemember = () => {
+    if (!selectionPop || !onRememberTerm) return;
+    const rect = wrapRef.current?.getBoundingClientRect(), vw = globalThis.window?.innerWidth ?? 800;
+    const half = Math.min(265, Math.max(120, Math.floor(vw / 2) - 12));
+    const minX = rect ? Math.max(half + 12, rect.left + half) : half + 12;
+    const maxX = rect ? Math.min(vw - half - 12, rect.right - half) : vw - half - 12;
+    const x = maxX >= minX ? Math.min(Math.max(selectionPop.x, minX), maxX) : Math.floor(vw / 2);
+    setRemember({ said: termFromSelection(selectionPop.text), topicId: defaultRememberTopic(recordingTopics, topicOptions.map((o) => o.id)), x, y: Math.max(80, selectionPop.y), saving: false });
+    globalThis.window?.getSelection?.()?.removeAllRanges(); setSelectionPop(null);
+  };
+
+  const submitRemember = () => {
+    if (!remember || remember.saving || !onRememberTerm) return;
+    const said = remember.said.trim();
+    if (!said) return;
+    setRemember({ ...remember, saving: true });
+    void onRememberTerm(remember.topicId, said).then((saved) => {
+      setRemember((prev) => (prev === null ? null : saved ? null : { ...prev, saving: false }));
+    });
+  };
+
   const collectMultiRangePayload = (): {
     atMs: number;
     firstKey: string;
@@ -604,11 +711,16 @@ export function TranscriptList({
     setNoteDraft('');
   };
 
-  const renderSegments = (text: string, spans: readonly HighlightSpan[], lineKey: string): ReactNode => {
+  const renderSegments = (
+    text: string,
+    spans: readonly HighlightSpan[],
+    lineKey: string,
+    foundNow = false,
+  ): ReactNode => {
     const segments = splitHighlightedText(text, spans);
-    if (segments.length === 1 && segments[0].noteKey === null) return text;
+    if (segments.length === 1 && segments[0].noteKey === null) return markFound(text, findText, foundNow);
     return segments.map((seg, idx) => {
-      if (!seg.noteKey) return <span key={idx}>{seg.text}</span>;
+      if (!seg.noteKey) return <span key={idx}>{markFound(seg.text, findText, foundNow)}</span>;
       const targetKey = seg.noteKey;
       return (
         <mark
@@ -621,7 +733,7 @@ export function TranscriptList({
             if (target && onEditNote) openNoteEdit(target, lineKey);
           }}
         >
-          {seg.text}
+          {markFound(seg.text, findText, foundNow)}
         </mark>
       );
     });
@@ -650,7 +762,10 @@ export function TranscriptList({
   const multiCount = multiRange ? multiRange.end - multiRange.start + 1 : 0;
 
   return (
-    <div ref={wrapRef} className="tl-wrap">
+    <div ref={wrapRef} className="tl-wrap" onWheel={holdFollow} onTouchMove={holdFollow}
+      onKeyDown={(e) => {
+        if (USER_SCROLL_KEYS.has(e.key)) holdFollow();
+      }}>
       {multiRange && multiCount > 1 && onAddNote && (
         <div className="multi-bar" role="region" aria-label={t('reader.selected_lines', multiCount)}>
           <span>{t('reader.selected_lines', multiCount)}</span>
@@ -697,7 +812,71 @@ export function TranscriptList({
             <Icon name="notes" size="s" />
             {t('reader.add_note')}
           </button>
+          {onRememberTerm && (
+            <>
+              <span className="sel-pop-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="sel-pop-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleSelectionRemember}
+              >
+                <Icon name="book" size="s" />
+                {t('reader.remember_term')}
+              </button>
+            </>
+          )}
         </div>
+      )}
+
+      {remember && onRememberTerm && (
+        <form
+          ref={rememberRef}
+          className="sel-pop remember-form remember-pop"
+          aria-label={t('reader.remember_term')}
+          style={{ left: remember.x, top: remember.y }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitRemember();
+          }}
+          onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              setRemember(null);
+            }
+          }}
+        >
+          <input
+            className="field"
+            type="text"
+            aria-label={t('term')}
+            placeholder={t('knowledge.term_said_placeholder')}
+            value={remember.said}
+            maxLength={REMEMBER_TERM_MAX_CHARS}
+            autoFocus
+            onChange={(e) => setRemember((prev) => (prev ? { ...prev, said: e.target.value } : null))}
+          />
+          <select
+            className="field"
+            aria-label={t('reader.remember_target')}
+            value={remember.topicId}
+            onChange={(e) => setRemember((prev) => (prev ? { ...prev, topicId: e.target.value } : null))}
+          >
+            {topicOptions.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <Pill type="submit" active disabled={!remember.said.trim() || remember.saving} aria-busy={remember.saving}>
+            {t('reader.remember_submit')}
+          </Pill>
+          <Pill quiet onClick={() => setRemember(null)}>
+            {t('reader.cancel')}
+          </Pill>
+        </form>
       )}
 
       <VList
@@ -760,9 +939,12 @@ export function TranscriptList({
             (n) => Boolean(n.text) && (n.anchor === lineKey || !n.anchor),
           );
 
+          const foundHere = findHit !== null && findHit.key === lineKey ? findHit : null;
           const rowClasses = [
             'tl-row',
             isHit ? 'hit' : '',
+            foundHere ? 'find-now' : '',
+            heardLineKey !== null && heardLineKey === lineKey ? 'heard' : '',
             hasNote ? 'is-noted' : hasHighlight ? 'is-hl' : '',
             isWholeHighlight ? 'is-whole-hl' : '',
             isDragPicked ? 'drag-picked' : '',
@@ -834,7 +1016,7 @@ export function TranscriptList({
                       </button>
                     ))}
                   {onLocate ? (
-                    <button type="button" className="num line-time" title={t('overview.locate')}
+                    <button type="button" className="num line-time" title={locateTitle ?? t('overview.locate')}
                       onClick={() => onLocate(said.t0, lineKey)}>{clock(said.t0)}</button>
                   ) : <span className="num">{clock(said.t0)}</span>}
                 </div>
@@ -925,7 +1107,7 @@ export function TranscriptList({
                       }}
                     >
                       <span className={said.via.text === 'unclear' ? 'unclear' : undefined}>
-                        {renderSegments(said.text, rowSpans, lineKey)}
+                        {renderSegments(said.text, rowSpans, lineKey, foundHere?.kind === 'Line')}
                       </span>
                       {said.via.text === 'hand' && <Tag className="tag-inline">{t('via.hand')}</Tag>}
                       {said.via.text === 'unclear' && (
@@ -1014,7 +1196,12 @@ export function TranscriptList({
                       }}
                     >
                       <span className={trVia === 'unclear' ? 'unclear' : undefined}>
-                        {renderSegments(trText, rowSpans, lineKey)}
+                        {renderSegments(
+                          trText,
+                          rowSpans,
+                          lineKey,
+                          foundHere?.kind === 'Translation' && foundHere.lang === trLang,
+                        )}
                       </span>
                       {trVia === 'hand' && <Tag className="tag-inline">{t('via.hand')}</Tag>}
                       {trVia === 'unclear' && <Tag tone="warn">{t('via.unclear')}</Tag>}

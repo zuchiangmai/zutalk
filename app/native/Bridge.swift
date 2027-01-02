@@ -2,7 +2,9 @@ import AppKit
 import Carbon
 
 private struct Snapshot: Decodable {
-    let shown, venueLive: Bool
+    let shown, venueLive, micTest: Bool
+    let input: String
+    let seconds: UInt64
     let venue: String
     let language, status: String?
     let scenes: CaptionScenes
@@ -33,7 +35,13 @@ private final class CaptionController: NSObject, NSMenuDelegate {
     private var state: CaptionState?
     private var suspended = false
     private var findWhenShown = false
-    private var status: NSStatusItem?
+    fileprivate private(set) var status: NSStatusItem?
+    private var shortcutEnabled = false
+    private var input = "Mic"
+    private var micTest = false
+    private var elapsed: UInt64 = 0
+    private var statusKey = ""
+    private var lastIndicator = ""
     private var presentationActivity: NSObjectProtocol?
     private var shortcut: EventHotKeyRef?
     private var handler: EventHandlerRef?
@@ -111,6 +119,11 @@ private final class CaptionController: NSObject, NSMenuDelegate {
             next.audienceLanguages = []
             findWhenShown = false
         }
+        if !active || !next.active || ended { input = packet.input }
+        micTest = packet.micTest
+        statusKey = venue.map { "venue.phase." + $0 } ?? packet.status.map { "status." + $0 } ?? (micTest ? "tray.testing" : "")
+        if !active || ended { elapsed = 0 }
+        if active && packet.status != "Paused" { elapsed = venue != nil ? packet.seconds : max(elapsed, packet.seconds) }
         next.active = active
         next.venue = venue
         next.paused = packet.status == "Paused" || venue == "Paused" || venue == "Quiet"
@@ -132,7 +145,9 @@ private final class CaptionController: NSObject, NSMenuDelegate {
         guard let state else { return }
         keepDisplayAwake(state.audience != nil)
         let visible = state.shown || state.audience != nil
-        if visible != (status != nil) { menuVisible(visible) }
+        if status == nil { installMenu() }
+        updateIndicator(state)
+        if visible != shortcutEnabled { setShortcut(visible) }
         panels.update(state)
         if findWhenShown && state.shown && !state.scenes.self_view.click_through {
             findWhenShown = false
@@ -143,6 +158,7 @@ private final class CaptionController: NSObject, NSMenuDelegate {
     func request(_ request: Request) -> Bool {
         switch request.op {
         case "inspect": report()
+        case "showMain": send("showMain")
         case "recover": find()
         case "stop": handle(.stop)
         case "present":
@@ -171,23 +187,37 @@ private final class CaptionController: NSObject, NSMenuDelegate {
         refresh()
     }
 
-    private func menuVisible(_ enabled: Bool) {
+    private static let menuIcon: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "ZuTalkTemplate", withExtension: "svg"),
+              let icon = NSImage(contentsOf: url) else {
+            return NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: "ZuTalk")
+        }
+        icon.size = NSSize(width: 18, height: 18)
+        icon.isTemplate = true
+        icon.accessibilityDescription = "ZuTalk"
+        return icon
+    }()
+
+    private func installMenu() {
+        lastIndicator = ""
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = Self.menuIcon
+        item.button?.toolTip = "ZuTalk"
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        status = item
+    }
+
+    private func setShortcut(_ enabled: Bool) {
+        shortcutEnabled = enabled
         if !enabled {
-            if let status { NSStatusBar.system.removeStatusItem(status) }
-            status = nil
             if let shortcut { UnregisterEventHotKey(shortcut) }
             if let handler { RemoveEventHandler(handler) }
             shortcut = nil
             handler = nil
             return
         }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: "ZuTalk")
-        item.button?.toolTip = "ZuTalk"
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
-        status = item
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             guard let event else { return OSStatus(eventNotHandledErr) }
@@ -207,10 +237,28 @@ private final class CaptionController: NSObject, NSMenuDelegate {
     }
 
     func findFromShortcut() {
-        guard status != nil else { return }
+        guard shortcutEnabled else { return }
         if state?.audience != nil && NSScreen.screens.count == 1 {
             handle(.stop)
         } else { find() }
+    }
+
+    private func updateIndicator(_ state: CaptionState) {
+        guard let button = status?.button else { return }
+        let label = state.strings[statusKey] ?? "ZuTalk"
+        let clock = state.active && state.venue == nil ? String(format: "%02llu:%02llu", elapsed / 60, elapsed % 60) : ""
+        let indicator = statusKey + label + clock + input
+        guard indicator != lastIndicator else { return }
+        lastIndicator = indicator
+        let symbol = state.paused ? "pause.circle.fill" : input == "System" && !micTest ? "waveform" : "mic.fill"
+        let active = state.active || micTest
+        button.image = active ? NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? Self.menuIcon : Self.menuIcon
+        button.contentTintColor = !active ? nil : state.paused || micTest ? .systemOrange : .systemRed
+        button.imagePosition = clock.isEmpty ? .imageOnly : .imageLeading
+        button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        button.title = clock.isEmpty ? "" : " " + clock
+        button.toolTip = active ? "ZuTalk · " + label + button.title : "ZuTalk"
+        button.setAccessibilityLabel(button.toolTip)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -219,13 +267,36 @@ private final class CaptionController: NSObject, NSMenuDelegate {
         func add(_ key: String, _ action: String, _ hint: Bool = false) {
             let suffix = hint && shortcut != nil ? "    ⌃⌥⌘C" : ""
             let item = menu.addItem(withTitle: (state.strings[key] ?? key) + suffix, action: #selector(selectItem(_:)), keyEquivalent: "")
+            item.tag = Int(truncatingIfNeeded: state.session)
             item.representedObject = action
             item.target = self
         }
+        func confirm(_ key: String, _ action: String) {
+            let title = state.strings[key] ?? key
+            let question = (state.strings["confirm"] ?? "{0}?").replacingOccurrences(of: "{0}", with: title)
+            let parent = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            let choices = NSMenu()
+            let choice = choices.addItem(withTitle: question, action: #selector(selectItem(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.tag = Int(truncatingIfNeeded: state.session)
+            choice.representedObject = action
+            parent.submenu = choices
+        }
+        let inputKey = input == "System" ? "tray.system" : input == "Both" ? "tray.both" : "tray.mic"
+        let source = state.strings[micTest || state.venue != nil ? "tray.mic" : inputKey] ?? "ZuTalk"
+        let header = [state.strings[statusKey], source].compactMap { $0 }.joined(separator: " · ")
+        menu.addItem(withTitle: header, action: nil, keyEquivalent: "")
+        if !state.active && !micTest { add("start", "start") }
+        if state.active && state.venue == nil {
+            add(state.paused ? "resume" : "pause", state.paused ? "resume" : "pause")
+            add("mark", "mark")
+            confirm("stop", "stopRecording")
+        }
+        menu.addItem(.separator())
         let sole = state.audience != nil && NSScreen.screens.count == 1
         if state.audience != nil { add("captions.stop_presentation", "stop", sole) }
         if !sole {
-            add("captions.recover", "recover", true)
+            if state.shown || state.audience != nil { add("captions.recover", "recover", true) }
             if state.shown {
                 let locked = state.scenes.self_view.click_through
                 add(locked ? "captions.unlock_pass" : "captions.flag.pass", locked ? "unlock" : "lock")
@@ -233,24 +304,25 @@ private final class CaptionController: NSObject, NSMenuDelegate {
             } else { add("captions.open", "open") }
         }
         add("captions.settings", "settings")
-        if state.active && state.venue == nil {
-            menu.addItem(.separator())
-            add("mark", "mark")
-            add(state.paused ? "resume" : "pause", state.paused ? "resume" : "pause")
-            let stop = state.strings["stop"] ?? "Stop"
-            let confirm = (state.strings["confirm"] ?? "{0}?").replacingOccurrences(of: "{0}", with: stop)
-            let parent = menu.addItem(withTitle: stop, action: nil, keyEquivalent: "")
-            let choices = NSMenu()
-            let confirmItem = choices.addItem(withTitle: confirm, action: #selector(selectItem(_:)), keyEquivalent: "")
-            confirmItem.target = self
-            confirmItem.representedObject = "stopRecording"
-            parent.submenu = choices
-        }
+        menu.addItem(.separator())
+        add("tray.show", "showMain")
+        add("nav.settings", "generalSettings")
+        menu.addItem(.separator())
+        if state.active { confirm("tray.quit", "confirmQuit") }
+        else { add("tray.quit", "quit") }
     }
 
     @objc private func selectItem(_ item: NSMenuItem) {
         guard let op = item.representedObject as? String else { return }
+        if ["pause", "resume", "mark", "stopRecording"].contains(op) {
+            guard let state, state.active, state.venue == nil, Int(truncatingIfNeeded: state.session) == item.tag else { return }
+        }
+        if op == "start" && (state?.active != false || micTest) { return }
         switch op {
+        case "quit":
+            if state?.active == false { send("quit") }
+        case "confirmQuit":
+            if let state, state.active, Int(truncatingIfNeeded: state.session) == item.tag { send("quit") }
         case "recover": find()
         case "stop": handle(.stop)
         default: send(op)
@@ -269,13 +341,23 @@ private final class CaptionController: NSObject, NSMenuDelegate {
     func shutdown() {
         keepDisplayAwake(false)
         NotificationCenter.default.removeObserver(self)
-        menuVisible(false)
+        setShortcut(false)
+        if let status { NSStatusBar.system.removeStatusItem(status) }
+        status = nil
         panels.shutdown()
         state = nil
     }
 }
 
 @MainActor private var controller: CaptionController?
+
+#if ZUTALK_TEST
+@MainActor func menuForChecks() -> NSStatusItem? {
+    guard let item = controller?.status, let menu = item.menu else { return nil }
+    controller?.menuNeedsUpdate(menu)
+    return item
+}
+#endif
 
 @_cdecl("zt_captions_start")
 @MainActor public func start(_ bytes: UnsafePointer<UInt8>, _ count: Int, _ host: @escaping Host) -> Bool {

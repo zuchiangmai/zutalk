@@ -52,7 +52,7 @@ fn run(repo: &Path, built: &Path) -> Output {
 /// A built file, signed with the key `id`. Its signature is what the manifest must carry.
 fn signed(built: &Path, name: &str, id: [u8; 8]) -> String {
     fs::write(built.join(name), name).expect("written");
-    let signature = minisign(id, 64, &format!("trusted comment: file:{name}\n"));
+    let signature = minisign(id, 64, &format!("trusted comment: file:{name}\tversion:{VERSION}\n"));
     fs::write(built.join(format!("{name}.sig")), &signature).expect("written");
     signature
 }
@@ -102,11 +102,13 @@ fn the_manifest_gives_each_target_its_file_and_signature_as_the_app_reads_them()
     let windows = signed(built.path(), &format!("ZuTalk_{VERSION}_x64-setup.exe"), KEY);
     let linux = signed(built.path(), &format!("ZuTalk_{VERSION}_amd64.AppImage"), KEY);
     fs::write(built.path().join(format!("ZuTalk_{VERSION}_universal.dmg")), "").expect("written");
+    fs::write(built.path().join("release-notes.txt"), "新增字幕\n录音优化").expect("notes");
     let out = run(repo.path(), built.path());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let json = fs::read_to_string(built.path().join("latest.json")).expect("it was written");
     let release: RemoteRelease = serde_json::from_str(&json).expect("the app reads it");
     assert_eq!(release.version.to_string(), VERSION);
+    assert_eq!(release.notes.as_deref(), Some("新增字幕\n录音优化"));
     let at = "https://github.com/zuchiangmai/ZuTalk/releases/download";
     let mac_file = format!("{at}/v{VERSION}/ZuTalk.app.tar.gz");
     let windows_file = format!("{at}/v{VERSION}/ZuTalk_{VERSION}_x64-setup.exe");
@@ -183,12 +185,13 @@ fn release_versions_and_manifests_are_aligned() {
         })
         .expect("workspace.package.version");
     assert_eq!(workspace_version, VERSION, "workspace version must match app CARGO_PKG_VERSION");
-    let semver_parts: Vec<&str> = workspace_version.split('.').collect();
-    assert_eq!(semver_parts.len(), 3, "version must be major.minor.patch");
+    let release = semver::Version::parse(&workspace_version).expect("release semver");
+    assert!(release.build.is_empty());
     assert!(
-        semver_parts.iter().all(|part| part.parse::<u32>().is_ok()),
-        "version components must be numeric: {workspace_version}"
+        release.pre.is_empty()
+            || release.pre.as_str().strip_prefix("beta.").is_some_and(|n| n.parse::<u32>().is_ok())
     );
+    assert_eq!(config()["plugins"]["updater"]["requireSignedVersion"], true);
 
     for member in ["zu", "log", "core", "server", "app"] {
         let toml = fs::read_to_string(root.join(member).join("Cargo.toml"))
@@ -376,4 +379,108 @@ fn release_doc_matches_server_routes_and_handoff_commands() {
             "docs/RELEASE.md must not contain stale or nonexistent `{forbidden}`"
         );
     }
+}
+
+#[test]
+fn cached_update_requires_the_original_bytes_key_and_signed_version() {
+    use zutalk::update_cache::{replace, verified};
+    let dir = tempfile::tempdir().expect("cache folder");
+    let path = dir.path().join("bundle");
+    let (key, signature, bytes) = (TEST_PUBLIC, TEST_SIGNATURE, TEST_PACKAGE);
+    replace(&path, bytes).expect("initial write");
+    assert_eq!(verified(&path, key, signature, "1.2.3").as_deref(), Some(bytes));
+    assert!(verified(&path, key, signature, "1.2.4").is_none());
+    assert!(verified(&path, "not a key", signature, "1.2.3").is_none());
+    assert!(verified(&path, key, "missing", "1.2.3").is_none());
+    replace(&path, b"incomplete bytes").expect("replacement");
+    assert!(verified(&path, key, signature, "1.2.3").is_none());
+    zutalk::update_cache::clear(&path).expect("retire old package");
+    assert!(!path.exists());
+    zutalk::update_cache::clear(&path).expect("already removed");
+}
+
+#[test]
+fn legacy_or_wrong_version_signatures_cannot_enter_a_new_feed() {
+    let repo = repo(&minisign(KEY, 32, ""));
+    let dir = tempfile::tempdir().expect("packages");
+    fs::write(dir.path().join("ZuTalk.app.tar.gz"), b"bundle").expect("bundle");
+    for comment in ["trusted comment: file:bundle", "trusted comment: file:bundle\tversion:0.0.1"] {
+        fs::write(dir.path().join("ZuTalk.app.tar.gz.sig"), minisign(KEY, 64, comment))
+            .expect("signature");
+        assert!(!run(repo.path(), dir.path()).status.success());
+        assert!(!dir.path().join("latest.json").exists());
+    }
+}
+
+const TEST_PUBLIC: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJGOUY0OTNGNUY0MkZFRjEKUldUeC9rSmZQMG1mdnl0YVVxSXJsRVdSOGhXdktHS1lPSFJIVmVRZHZXUzhZSlRTRU9ZcHdSYlYK";
+const TEST_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUeC9rSmZQMG1mdjlhLzVBTzh0c1R4dnNDQkJSSTVxTDRPRGhVcTF3Sm5KM2JBTkFXSVNLazRQK28xZStmNzNSQXVBT0ZReUJTUTBqNXBDQWhCZU9WZ1k3RHVGbkE2V3d3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4ODI5MzI3CWZpbGU6YnVuZGxlCXZlcnNpb246MS4yLjMKdC83L3krRktSOVFhRndPb3k0WitTQ0hZYXVEcnRlNURWY1ZWUzAxb0kvQTVBeGE5ZXlzSkthLzRJb2tHY2FsTFpaenM2TW5KTU5SZmJwYy96N1JYQXc9PQo=";
+const TEST_PACKAGE: &[u8] = b"ZuTalk updater test fixture";
+
+#[tokio::test]
+async fn desktop_updater_fetches_signed_bytes_and_refuses_an_incorrect_version() {
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+    use tauri_plugin_updater::UpdaterExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("loopback");
+    let base = format!("http://{}", listener.local_addr().expect("local address"));
+    let mut context = mock_context(noop_assets());
+    context.package_info_mut().version = semver::Version::new(1, 2, 2);
+    let mut prefs = config()["plugins"]["updater"].clone();
+    prefs["pubkey"] = TEST_PUBLIC.into();
+    prefs["endpoints"] = serde_json::json!([format!("{base}/latest.json")]);
+    prefs["dangerousInsecureTransportProtocol"] = true.into();
+    context.config_mut().plugins.0.insert("updater".to_string(), prefs);
+    let app = mock_builder()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .build(context)
+        .expect("mock app");
+    let updater =
+        app.updater_builder().no_proxy().target("darwin-aarch64").build().expect("updater");
+    let client = async {
+        for version in ["1.2.3", "1.2.4"] {
+            let update = updater.check().await.expect("check").expect("new version");
+            assert_eq!(update.version, version);
+            assert_eq!(update.body.as_deref(), Some("更新说明"));
+            let mut received = 0;
+            let bytes = update.download(|chunk, _| received += chunk, || {}).await;
+            assert_eq!(received, TEST_PACKAGE.len());
+            if version == "1.2.3" {
+                assert_eq!(bytes.expect("signed package"), TEST_PACKAGE);
+            } else {
+                assert!(matches!(
+                    bytes,
+                    Err(tauri_plugin_updater::Error::SignedVersionMismatch { .. })
+                ));
+            }
+        }
+    };
+    let server = async {
+        for version in ["1.2.3", "1.2.4"] {
+            let manifest = serde_json::json!({
+                "version": version, "notes": "更新说明",
+                "platforms": {"darwin-aarch64":{"signature":TEST_SIGNATURE,"url":format!("{base}/bundle")}}
+            }).to_string();
+            for body in [manifest.as_bytes(), TEST_PACKAGE] {
+                let (mut socket, _) = listener.accept().await.expect("request");
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.expect("headers");
+                    assert!(n > 0 && request.len() < 8192);
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await.expect("header");
+                socket.write_all(body).await.expect("response");
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(5000), async {
+        tokio::join!(client, server);
+    })
+    .await
+    .expect("local check fits budget");
 }

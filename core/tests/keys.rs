@@ -269,6 +269,10 @@ fn a_key_comes_from_the_person_from_a_grant_or_from_nowhere() {
     assert_eq!(alone.from(Service::OpenRouter), From::Nowhere);
     assert_eq!(granted.from(Service::OpenRouter), From::Granted);
 
+    use zutalk_core::id::keys::Keys;
+    granted.refused(Service::Soniox);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert_eq!(rt.block_on(granted.lease(Service::Soniox)).err(), Some(End::Fatal("keys.refused")));
     alone.own(Service::Soniox, None).expect("own key cleared");
     assert_eq!(alone.from(Service::Soniox), From::Nowhere);
     assert_eq!(granted.from(Service::Soniox), From::Granted);
@@ -417,7 +421,7 @@ async fn chain_resets_live_sent_ms_when_reopening_after_zu_svc_gone() {
     chain.begin_live(1);
     let first = chain.lease(Service::Soniox).await.expect("first session");
     assert_eq!(first.key.expose(), "sk-1");
-    chain.note_live_sent_ms(12_000);
+    first.meter.as_ref().unwrap().note_sent(12_000);
     let second = chain.lease(Service::Soniox).await.expect("reopened fresh session");
     assert_eq!(second.key.expose(), "sk-2");
     assert_eq!(chain.live_sent_seconds(), 0);

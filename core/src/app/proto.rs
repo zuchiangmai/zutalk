@@ -21,11 +21,12 @@ pub use crate::record::takes::{RefineFailure, RefineStatus, TakeInfo};
 use crate::rt::stats::Tally;
 use crate::rt::water::Water;
 pub use crate::view::index::{
-    LibraryFilter, LibraryPage, LibraryRow, LibrarySummary, MonthCount, SearchHit, SearchHitKind,
-    SearchResult,
+    FindHit, FindPage, LibraryFilter, LibraryPage, LibraryRow, LibrarySort, LibrarySummary,
+    MonthCount, SearchHit, SearchHitKind, SearchResult,
 };
 pub use crate::view::query::{
-    Invalidate, Invalidations, OutboundRow, Query, QueryReply, QueryValue, RecordingView, ViewKind,
+    Invalidate, Invalidations, OutboundList, OutboundRow, Query, QueryReply, QueryValue,
+    RecordingView, ViewKind,
 };
 pub use crate::view::transcript::TranscriptChunk;
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,7 @@ use ts_rs::TS;
 #[ts(export)]
 #[serde(tag = "is")]
 pub enum UpdateStatus {
+    Disabled,
     #[default]
     Idle,
     Checking,
@@ -47,8 +49,25 @@ pub enum UpdateStatus {
     Ready {
         version: String,
     },
+    Installing,
     UpToDate,
     Failed,
+}
+
+/// Lifecycle of sending one piece of feedback from the feedback dialog.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "is")]
+#[ts(export)]
+pub enum FeedbackState {
+    #[default]
+    Idle,
+    Sending,
+    Sent {
+        receipt: String,
+    },
+    Failed {
+        code: String,
+    },
 }
 
 /// Bounded app state sent whole whenever it changes (`PLAN.md` §2.4, `P2.md` §3.6.1).
@@ -56,13 +75,24 @@ pub enum UpdateStatus {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub first_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mic_check: Option<String>,
     pub version: String,        // running app version (`CARGO_PKG_VERSION`)
     pub me: Option<String>,     // the DID signed in on this device
     pub auth: AuthFlow,         // explicit sign-in / create / recover state machine
     pub handle: Option<String>, // primary Zu handle for `me`, cached offline and refreshed on sign-in
     pub rotation_unsaved: bool, // the identity made here has a rotation key not saved elsewhere
     pub update: Option<String>, // a newer version of the app, downloaded and ready to install
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_notes: Option<String>,
+    pub restart_busy: bool,
     pub diagnostics: crate::app::diagnostics::Diagnostics,
+    pub feedback: FeedbackState,
     pub title_model: TitleModelStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -74,6 +104,8 @@ pub struct State {
     pub quota: Option<Quota>, // per-service UTC daily community quota (bounded to 2 services)
     pub setup: Setup,
     pub devices: Vec<Device>,
+    /// Whether this system can capture what the computer plays, decided once at start.
+    pub system_audio: bool,
     pub languages: Vec<String>, // the ones there are rules for
     pub exporters: Vec<String>,
     pub host: HostState, // bounded in-memory hosting state (at most one live room)
@@ -83,12 +115,17 @@ pub struct State {
     pub venue: VenueStatus,
 }
 
+/// One background job's latest step. A job waiting to try again names what it waits for in
+/// `step` and, in `retry_at_ms`, the wall-clock time in Unix milliseconds of its next try.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 pub struct Writing {
     pub id: String,
     pub step: String,
     pub done: u32,
     pub of: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub retry_at_ms: Option<i64>,
 }
 
 /// Maximum number of file paths accepted in a single [`Command::Import`] batch.
@@ -140,6 +177,13 @@ pub enum Sound {
     Mic,
     System,
     Both,
+}
+
+impl Sound {
+    /// Whether this choice records what the computer plays.
+    pub fn needs_system_audio(self) -> bool {
+        matches!(self, Sound::System | Sound::Both)
+    }
 }
 
 /// How the captions window lays its lines out.
@@ -392,6 +436,11 @@ impl CaptionPrefs {
     }
 }
 
+/// Current telemetry consent version: `2` covers a random install number and allowlisted events.
+pub const TELEMETRY_CONSENT_VERSION: u8 = 2;
+/// Maximum characters accepted in one user feedback note (matches server `NOTE_MAX_CHARS`).
+pub const FEEDBACK_NOTE_MAX_CHARS: usize = 2_000;
+
 /// Current defaults schema version persisted in `settings.json`.
 /// `0` denotes pre-0.9.1 files (`self_view.always_on_top` false); `1` denotes 0.9.1 files that
 /// could retain a stuck `click_through: true` trap on `band`/`stage`.
@@ -401,13 +450,21 @@ fn legacy_setup_version() -> u8 {
     0
 }
 
-/// What the next recording will be, which a recording freezes; the interface's language; and
-/// how long audio stays on this device once a recording's record is written (`retain`).
+/// What the next recording will be, which a recording freezes, all but the microphone of the
+/// sound it started with: that one it follows while it runs. Also the interface's language,
+/// and how long audio stays on this device once a recording's record is written (`retain`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default)]
 pub struct Setup {
     pub spoken: Vec<String>,
     pub shown: Vec<String>, // each a caption column
+    pub record_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error_reporting: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub telemetry_consent_v: Option<u8>,
     pub sound: Sound,
     pub device: Option<String>,
     pub mode: Mode,
@@ -433,6 +490,9 @@ impl Default for Setup {
         Self {
             spoken: Vec::new(),
             shown: Vec::new(),
+            record_only: false,
+            error_reporting: None,
+            telemetry_consent_v: None,
             sound: Sound::default(),
             device: None,
             mode: Mode::default(),
@@ -449,10 +509,17 @@ impl Default for Setup {
 }
 
 impl Setup {
-    /// First-run defaults when no `settings.json` exists yet: bilingual Chinese + English.
+    /// First-run defaults when no `settings.json` exists yet: bilingual Chinese + English,
+    /// with v2 telemetry default-on and visible on the onboarding screen.
     pub fn initial() -> Self {
         let langs = vec!["zh".into(), "en".into()];
-        Self { spoken: langs.clone(), shown: langs, ..Self::default() }
+        Self {
+            spoken: langs.clone(),
+            shown: langs,
+            error_reporting: Some(true),
+            telemetry_consent_v: Some(TELEMETRY_CONSENT_VERSION),
+            ..Self::default()
+        }
     }
 }
 
@@ -467,8 +534,17 @@ pub struct Session {
     pub event_title: Option<String>,
 }
 
+/// Number of 20 ms subframes reported per 100 ms [`Level`] block so the waveform follows
+/// syllables without increasing the 10 Hz signal rate.
+pub const LEVEL_SUB_FRAMES: usize = 5;
+
+fn round_u16(value: f64) -> u16 {
+    value.round().clamp(0.0, f64::from(u16::MAX)) as u16
+}
+
 /// Peak and RMS amplitude of the latest 100 ms audio block, or zero while paused or idle.
-/// Recording blocks include their end on the capture clock. Idle and venue meters omit it.
+/// Recording blocks include their end on the capture clock and five 20 ms subframe RMS values.
+/// Idle and venue meters omit `at_ms`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct Level {
@@ -477,34 +553,60 @@ pub struct Level {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub at_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sub_rms: Option<[u16; LEVEL_SUB_FRAMES]>,
 }
 
 impl Level {
-    /// Peak and root-mean-square amplitude of a 16-bit PCM slice (`0` when empty).
+    /// Peak, root-mean-square, and five 20 ms subframe RMS values of a 16-bit PCM slice
+    /// measured around the block mean so microphone DC offset never reads as loudness
+    /// (`Level::default()` when empty).
     pub fn of(pcm: &[i16]) -> Self {
         if pcm.is_empty() {
             return Self::default();
         }
-        let mut peak = 0u16;
-        let mut sum_sq = 0u64;
+        let len = pcm.len();
+        let mean = pcm.iter().map(|&sample| f64::from(sample)).sum::<f64>() / len as f64;
+        let mut peak = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
         for &sample in pcm {
-            let amp = sample.unsigned_abs();
-            peak = peak.max(amp);
-            sum_sq += u64::from(amp) * u64::from(amp);
+            let centered = f64::from(sample) - mean;
+            peak = peak.max(centered.abs());
+            sum_sq += centered * centered;
         }
-        let rms = (sum_sq as f64 / pcm.len() as f64).sqrt().round() as u16;
-        Self { peak, rms, at_ms: None }
+        let rms = round_u16((sum_sq / len as f64).sqrt());
+        let sub_rms = if len < LEVEL_SUB_FRAMES {
+            [rms; LEVEL_SUB_FRAMES]
+        } else {
+            std::array::from_fn(|index| {
+                let start = index * len / LEVEL_SUB_FRAMES;
+                let end = (index + 1) * len / LEVEL_SUB_FRAMES;
+                let sub = &pcm[start..end];
+                let sub_sq: f64 = sub
+                    .iter()
+                    .map(|&sample| {
+                        let centered = f64::from(sample) - mean;
+                        centered * centered
+                    })
+                    .sum();
+                round_u16((sub_sq / sub.len() as f64).sqrt())
+            })
+        };
+        Self { peak: round_u16(peak), rms, at_ms: None, sub_rms: Some(sub_rms) }
     }
 }
 
 /// The codes said lately, oldest first, and the number the next one will have. At most
 /// [`Notices::KEEP_CODES`] are kept: a reader that falls further behind misses the oldest.
+/// `about` runs beside `codes`: the id of the recording a code is about, or empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct Notices {
     #[ts(type = "number")]
     pub next: u64,
     pub codes: Vec<String>,
+    pub about: Vec<String>,
 }
 
 impl Notices {
@@ -535,7 +637,9 @@ pub enum Signal {
 }
 
 /// Bounded state replaced whole, latest-value signals stamped with per-kind sequence numbers,
-/// view invalidations, or one-shot notice codes (`P1.md` §3.3, `P2.md` §3.6.2).
+/// view invalidations, or one-shot notice codes (`P1.md` §3.3, `P2.md` §3.6.2). `About` is a
+/// notice code about one recording, so a page already showing that recording's outcome need not
+/// say it twice.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(export)]
 #[serde(tag = "kind", content = "is")]
@@ -544,6 +648,7 @@ pub enum Event {
     Signal(Stamped),
     Invalidate(Invalidate),
     Notice(String),
+    About { code: String, id: String },
 }
 
 /// One operation on a recording's timestamped notes and highlights (`P2.md` §3.3.1).
@@ -627,11 +732,16 @@ where
 /// while recording or importing. `DestroyAudio` deletes a recording's audio for good and keeps its
 /// text; `Term` puts a term in the glossary, or (none) takes it out. `City` reads the calendar of
 /// the city at an address. `File` submits a transcript to a selected event. It includes
-/// available audio by default unless the user chooses text only.
+/// available audio by default unless the user chooses text only. `CancelFile` takes a filing
+/// under way back, and `RetryFile` ends its wait for the next try now.
 #[derive(Clone, PartialEq, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "do")]
 pub enum Command {
+    MicCheck {
+        on: bool,
+        device: Option<String>,
+    },
     Start,
     Import {
         #[serde(alias = "path", deserialize_with = "deserialize_import_paths")]
@@ -754,6 +864,12 @@ pub enum Command {
         event: String,
         audio: bool,
     },
+    CancelFile {
+        id: String,
+    },
+    RetryFile {
+        id: String,
+    },
     VenueSpaces {
         address: String,
     },
@@ -769,6 +885,13 @@ pub enum Command {
     VenueResume,
     VenueSeal,
     Diagnose,
+    SendFeedback {
+        note: String,
+        include_diagnostics: bool,
+    },
+    ClearFeedback,
+    CopyFeedbackReceipt,
+    ResetTelemetryId,
 }
 
 /// Redacts secret fields (`RecoverIdentity.key`, `OwnKey.key`) so secrets never reach `Debug`
@@ -776,6 +899,7 @@ pub enum Command {
 impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Command::MicCheck { .. } => f.write_str("MicCheck"),
             Command::Start => f.write_str("Start"),
             Command::Import { paths } => {
                 f.debug_struct("Import").field("count", &paths.len()).finish()
@@ -880,6 +1004,8 @@ impl std::fmt::Debug for Command {
                 .field("event", event)
                 .field("audio", audio)
                 .finish(),
+            Command::CancelFile { id } => f.debug_struct("CancelFile").field("id", id).finish(),
+            Command::RetryFile { id } => f.debug_struct("RetryFile").field("id", id).finish(),
             Command::VenueSpaces { address } => {
                 f.debug_struct("VenueSpaces").field("address", address).finish()
             }
@@ -896,6 +1022,14 @@ impl std::fmt::Debug for Command {
             Command::VenueResume => f.write_str("VenueResume"),
             Command::VenueSeal => f.write_str("VenueSeal"),
             Command::Diagnose => f.write_str("Diagnose"),
+            Command::SendFeedback { note, include_diagnostics } => f
+                .debug_struct("SendFeedback")
+                .field("note_len", &note.len())
+                .field("include_diagnostics", include_diagnostics)
+                .finish(),
+            Command::ClearFeedback => f.write_str("ClearFeedback"),
+            Command::CopyFeedbackReceipt => f.write_str("CopyFeedbackReceipt"),
+            Command::ResetTelemetryId => f.write_str("ResetTelemetryId"),
         }
     }
 }
@@ -905,6 +1039,7 @@ impl Command {
     /// Never carries any argument of the command.
     pub fn kind(&self) -> &'static str {
         match self {
+            Command::MicCheck { .. } => "MicCheck",
             Command::Start => "Start",
             Command::Import { .. } => "Import",
             Command::Pause => "Pause",
@@ -953,6 +1088,8 @@ impl Command {
             Command::PickTitle { .. } => "PickTitle",
             Command::City { .. } => "City",
             Command::File { .. } => "File",
+            Command::CancelFile { .. } => "CancelFile",
+            Command::RetryFile { .. } => "RetryFile",
             Command::VenueSpaces { .. } => "VenueSpaces",
             Command::VenueSwitchSpace { .. } => "VenueSwitchSpace",
             Command::VenueStart => "VenueStart",
@@ -961,6 +1098,10 @@ impl Command {
             Command::VenueResume => "VenueResume",
             Command::VenueSeal => "VenueSeal",
             Command::Diagnose => "Diagnose",
+            Command::SendFeedback { .. } => "SendFeedback",
+            Command::ClearFeedback => "ClearFeedback",
+            Command::CopyFeedbackReceipt => "CopyFeedbackReceipt",
+            Command::ResetTelemetryId => "ResetTelemetryId",
         }
     }
 
@@ -970,10 +1111,13 @@ impl Command {
         match self {
             Command::HostArm { .. }
             | Command::File { .. }
+            | Command::CancelFile { .. }
+            | Command::RetryFile { .. }
             | Command::RefreshQuota
             | Command::DiscardLocal
             | Command::VenueStart => true,
             Command::Start
+            | Command::MicCheck { .. }
             | Command::Import { .. }
             | Command::Pause
             | Command::Resume
@@ -1023,7 +1167,11 @@ impl Command {
             | Command::VenuePause { .. }
             | Command::VenueResume
             | Command::VenueSeal
-            | Command::Diagnose => false,
+            | Command::Diagnose
+            | Command::SendFeedback { .. }
+            | Command::ClearFeedback
+            | Command::CopyFeedbackReceipt
+            | Command::ResetTelemetryId => false,
         }
     }
 }

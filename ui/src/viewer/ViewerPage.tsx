@@ -221,7 +221,7 @@ export function ViewerView({
             disabled={fontPx <= VIEWER_FONT_MIN_PX}
             onClick={() => updateFontPx(fontPx - VIEWER_FONT_STEP_PX)}
           >
-            A-
+            <Icon name="text-smaller" />
           </button>
           <button
             type="button"
@@ -230,7 +230,7 @@ export function ViewerView({
             disabled={fontPx >= VIEWER_FONT_MAX_PX}
             onClick={() => updateFontPx(fontPx + VIEWER_FONT_STEP_PX)}
           >
-            A+
+            <Icon name="text-larger" />
           </button>
           <button
             type="button"

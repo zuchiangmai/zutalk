@@ -20,10 +20,10 @@ const DRISL_CT: &str = "application/vnd.ipld.drisl";
 const NOW_RESET_MS: i64 = 4_102_444_800_000;
 
 #[derive(Default)]
-struct PolCalls {
+pub(crate) struct PolCalls {
     quota: usize,
-    live: Vec<(Option<String>, i64, i64)>,
-    settled: Vec<(String, i64)>,
+    pub(crate) live: Vec<(Option<String>, i64, i64)>,
+    pub(crate) settled: Vec<(String, i64)>,
     uploads: Vec<(usize, bool)>,
     jobs: usize,
     translates: usize,
@@ -60,7 +60,7 @@ fn quota_fields(left: i64) -> BTreeMap<String, Value> {
     ])
 }
 
-async fn mock_pol_host(calls: Arc<Mutex<PolCalls>>) -> MockServer {
+pub(crate) async fn mock_pol_host(calls: Arc<Mutex<PolCalls>>) -> MockServer {
     let server = MockServer::start().await;
     let origin = server.uri();
 
@@ -1801,4 +1801,264 @@ async fn unsettled_half_line_settles_as_live_draft_and_progress_resets_retry_bac
     assert_eq!(write_agains[0].u64("n"), Some(1));
     let wait_ms = write_agains[0].u64("wait_ms").expect("wait_ms");
     assert!((15_000..=16_000).contains(&wait_ms), "expected ~15s progress retry, got {wait_ms}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_out_closes_paid_captions_once_and_preserves_the_original_recording() {
+    let _store = STORE.lock().await;
+    store(true);
+    let calls = Arc::new(Mutex::new(PolCalls::default()));
+    let pol = mock_pol_host(calls.clone()).await;
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let realtime = format!("ws://{}", source.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::with(Config { realtime, ..config_on(dir.path(), &pol.uri()) });
+    app.until(|s| s.left == Some(720_000)).await;
+    app.send(Command::Setup {
+        setup: Setup { spoken: vec!["en".into()], shown: vec!["en".into()], ..Setup::default() },
+    });
+    app.send(Command::Start);
+    let id = app.session(|s| s.is_some()).await.unwrap().id;
+    let wait = Duration::from_secs(10);
+    let (stream, _) = tokio::time::timeout(wait, source.accept()).await.unwrap().unwrap();
+    let mut ws = accept_async(stream).await.unwrap();
+    assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+    assert!(matches!(
+        tokio::time::timeout(wait, ws.next()).await.unwrap(),
+        Some(Ok(Message::Binary(_)))
+    ));
+    app.send(Command::SignOut);
+    app.until(|s| s.me.is_none() && s.left.is_none() && s.quota.is_none()).await;
+    app.session(|s| s.is_some_and(|s| s.id == id && s.status.why() == "captions.off")).await;
+    app.send(Command::Reconnect);
+    app.notice("captions.off").await;
+    app.send(Command::Pause);
+    app.session(|s| s.is_some_and(|s| s.status == zutalk_core::app::proto::Status::Paused)).await;
+    app.send(Command::Resume);
+    app.session(|s| s.is_some_and(|s| s.id == id && s.status.why() == "captions.off")).await;
+    tokio::time::timeout(wait, async {
+        while calls.lock().unwrap().settled.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(350), source.accept()).await.is_err());
+    app.send(Command::Stop);
+    app.session(|s| s.is_none()).await;
+    let shelf = crate::hub::shelf(dir.path());
+    tokio::time::timeout(wait, async {
+        while shelf.about(&id).unwrap().is_none_or(|row| row.about.length_ms < 300) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app.library().await.is_empty());
+    let snapshot = calls.lock().unwrap();
+    assert_eq!(snapshot.settled.len(), 1);
+    assert!(snapshot.settled[0].1 > 0);
+    assert!(snapshot.uploads.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settlement_recovery_keeps_unrelated_receipts_and_replays_only_this_account() {
+    use zutalk_core::id::keys;
+    let _store = STORE.lock().await;
+    store(true);
+    let calls = Arc::new(Mutex::new(PolCalls::default()));
+    let pol = mock_pol_host(calls.clone()).await;
+    let entry = |id: &str, did: &str, used: i64| {
+        json!({
+            "did": did, "server": pol.uri(), "session_id": id, "used_seconds": used
+        })
+    };
+    let other = entry("foreign", "did:zu:bbbbbbbbbbbbbbbbbbbbbbbb", 7);
+    let journal = json!([entry("previous-a", ME, 9), other, entry("previous-b", ME, 11)]);
+    keys::set("live.pending_settle", Some(&serde_json::to_vec(&journal).unwrap())).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::with(config_on(dir.path(), &pol.uri()));
+    app.until(|s| s.left == Some(720_000)).await;
+    let recovered = calls.lock().unwrap().settled.clone();
+    assert_eq!(recovered, vec![("previous-a".to_owned(), 9), ("previous-b".to_owned(), 11)]);
+    let kept = keys::get("live.pending_settle").unwrap().unwrap();
+    let saved: Vec<serde_json::Value> = serde_json::from_slice(&kept).unwrap();
+    assert!(saved.contains(&other));
+    assert!(
+        !saved.iter().any(|item| item["session_id"].as_str().unwrap().starts_with("previous-"))
+    );
+}
+
+#[tokio::test]
+async fn settlement_requires_a_receipt_and_preserves_the_sent_seconds_across_retries() {
+    use zutalk_core::id::keys::{self, Chain, Me, Ours};
+    let _store = STORE.lock().await;
+    store(true);
+    let server = MockServer::start().await;
+    let ours = Ours::new(
+        server.uri(),
+        Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) },
+        zutalk_core::rt::http::client().unwrap(),
+    );
+    let chain = Chain::new(Some(ours));
+    let entry = json!({"did": ME, "server": server.uri(), "session_id": "settle-retry", "used_seconds": 37});
+    keys::set("live.pending_settle", Some(&serde_json::to_vec(&entry).unwrap())).unwrap();
+    let attempts = Arc::new(Mutex::new(0));
+    let seen = attempts.clone();
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/settle"))
+        .respond_with(move |req: &Request| {
+            let Value::Map(args) = Value::decode(&req.body).unwrap() else {
+                panic!("missing request")
+            };
+            assert_eq!(args.get("session"), Some(&Value::Str("settle-retry".into())));
+            assert_eq!(args.get("usedSeconds"), Some(&Value::Int(37)));
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            match *n {
+                1 => ResponseTemplate::new(401),
+                2 => drisl_reply(Value::Map(BTreeMap::new())),
+                _ => drisl_reply(Value::Map(BTreeMap::from([
+                    ("left".into(), Value::Int(998_150)),
+                    ("alreadyClosed".into(), Value::Bool(true)),
+                ]))),
+            }
+        })
+        .mount(&server)
+        .await;
+    for _ in 0..2 {
+        chain.flush_pending_settle().await;
+        assert!(keys::get("live.pending_settle").unwrap().is_some());
+        assert_eq!(chain.left(), None);
+    }
+    chain.flush_pending_settle().await;
+    chain.flush_pending_settle().await;
+    assert_eq!(*attempts.lock().unwrap(), 3);
+    assert_eq!(chain.left(), Some(998_150));
+    assert!(keys::get("live.pending_settle").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn live_cost_uses_the_issued_connection_and_rounds_combined_lane_time_once() {
+    use zutalk_core::id::keys::{Chain, Keys, Me, Ours, Service};
+    let _store = STORE.lock().await;
+    store(true);
+    let calls = Arc::new(Mutex::new(PolCalls::default()));
+    let pol = mock_pol_host(calls.clone()).await;
+    let ours = Ours::new(
+        pol.uri(),
+        Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) },
+        zutalk_core::rt::http::client().unwrap(),
+    );
+    let chain = Chain::new(Some(ours));
+    let other: Vec<_> = (0..12).map(|n| json!({
+        "did": "did:zu:other", "server": pol.uri(), "session_id": format!("other-{n}"), "used_seconds": 10
+    })).collect();
+    zutalk_core::id::keys::set("live.pending_settle", Some(&serde_json::to_vec(&other).unwrap()))
+        .unwrap();
+    let run = chain.begin_live(3);
+    let a = chain.lease(Service::Soniox).await.unwrap();
+    let b = chain.lease(Service::Soniox).await.unwrap();
+    let c = chain.lease(Service::Soniox).await.unwrap();
+    a.meter.as_ref().unwrap().note_sent(500);
+    b.meter.as_ref().unwrap().note_sent(500);
+    chain.own(Service::Soniox, Some("sk-own-test")).unwrap();
+    c.meter.as_ref().unwrap().note_sent(100);
+    let own = chain.lease(Service::Soniox).await.unwrap();
+    chain.own(Service::Soniox, None).unwrap();
+    assert!(own.meter.is_none());
+    assert_eq!(chain.live_sent_seconds(), 2);
+    chain.checkpoint_live(run).unwrap();
+    let saved = zutalk_core::id::keys::get("live.pending_settle").unwrap().unwrap();
+    let pending: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(pending[other.len()]["used_seconds"], 2);
+    assert!(chain.retire_live(run));
+    chain.flush_pending_settle().await;
+    chain.checkpoint_live(run).unwrap();
+    let final_rows = zutalk_core::id::keys::get("live.pending_settle").unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<Vec<serde_json::Value>>(&final_rows).unwrap(), other);
+    assert_eq!(calls.lock().unwrap().settled, vec![("sess-pol-1".to_owned(), 2)]);
+    if let Some(dir) = std::env::var_os("ZUTALK_ARCHIVE_FIXTURES") {
+        let requests = pol.received_requests().await.unwrap();
+        for call in ["live", "settle"] {
+            let path = format!("/.well-known/zu-svc/zutalk/{call}");
+            let matching: Vec<_> = requests.iter().filter(|r| r.url.path() == path).collect();
+            assert_eq!(matching.len(), 1);
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{call}.drisl")),
+                &matching[0].body,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_live_response_can_be_reconciled_without_a_second_reservation() {
+    use zutalk_core::id::keys::{self, Chain, Keys, Me, Ours, Service};
+    let _store = STORE.lock().await;
+    store(true);
+    let server = MockServer::start().await;
+    let ours = Ours::new(
+        server.uri(),
+        Me { did: ME.into(), key: Arc::new(SecretKey::from_seed(&[5; 32])) },
+        zutalk_core::rt::http::client().unwrap(),
+    );
+    let intent = Arc::new(Mutex::new(None));
+    let sent = intent.clone();
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/live"))
+        .respond_with(move |req: &Request| {
+            let Value::Map(args) = Value::decode(&req.body).unwrap() else {
+                panic!("expected live args")
+            };
+            let Some(Value::Str(id)) = args.get("intent") else { panic!("expected intent") };
+            assert_eq!(id.len(), 32);
+            let saved = keys::get("live.pending_settle").unwrap().unwrap();
+            let pending: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(pending[0]["session_id"], *id);
+            *sent.lock().unwrap() = Some(id.clone());
+            ResponseTemplate::new(502)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/.well-known/zu-svc/zutalk/settle"))
+        .respond_with(move |req: &Request| {
+            let Value::Map(args) = Value::decode(&req.body).unwrap() else {
+                panic!("expected settle args")
+            };
+            assert_eq!(
+                args.get("session"),
+                Some(&Value::Str(intent.lock().unwrap().clone().unwrap()))
+            );
+            assert_eq!(args.get("usedSeconds"), Some(&Value::Int(0)));
+            drisl_reply(Value::Map(BTreeMap::from([
+                ("left".into(), Value::Int(900_000)),
+                ("alreadyClosed".into(), Value::Bool(false)),
+            ])))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let chain = Chain::new(Some(ours.clone()));
+    let mut fields = quota_fields(900_000);
+    fields.insert("liveIntent".into(), Value::Bool(true));
+    fields.insert("microsPerSecond".into(), Value::Int(125));
+    let (left, q) = zutalk_core::id::quota::parse_zu_svc(&Value::Map(fields)).unwrap();
+    chain.set_quota(left, q);
+    let (_, next) =
+        zutalk_core::id::quota::parse_zu_svc(&Value::Map(quota_fields(700_000))).unwrap();
+    chain.set_quota(700_000, next);
+    assert_eq!(chain.quota().unwrap().micros_per_second, Some(125));
+    chain.warm_live(3).await.unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    chain.begin_live(3);
+    assert!(chain.lease(Service::Soniox).await.is_err());
+    drop(chain);
+    let restarted = Chain::new(Some(ours));
+    restarted.flush_pending_settle().await;
+    assert_eq!(restarted.left(), Some(900_000));
+    assert!(keys::get("live.pending_settle").unwrap().is_none());
 }

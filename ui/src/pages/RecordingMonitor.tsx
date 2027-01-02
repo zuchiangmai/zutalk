@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Column } from '$proto/Column';
 import type { Status } from '$proto/Status';
 import { langName, t, word } from '../bus';
-import { barScale, captionState, dbfs, type MeterReading } from '../bus/monitor';
+import { waveLevel, captionState, type MeterReading } from '../bus/monitor';
 import { Icon } from '../ds/icons';
 import { healthView } from '../ds/stateView';
+import type { WaveStage } from '../ds/VoiceWave';
+import { RecordingInput, type AudioInputControl } from './RecordingInput';
 
 const icons = {
   paused: 'pause', live: 'captions', quiet: 'captions-wait', review: 'captions-alert',
@@ -15,24 +17,50 @@ type Props = {
   status: Status;
   columns?: readonly Column[];
   input: MeterReading;
-  inputStopped?: boolean;
+  sampled: boolean;
+  stage?: WaveStage;
+  showDevice?: boolean;
   device: string;
   system: boolean;
+  audioInput?: AudioInputControl;
 };
 
-/** The waveform always reflects the captured input, independent of caption availability. */
-export function RecordingMonitor({ status, input, inputStopped, device, system, columns = [] }: Props) {
-  const [detail, setDetail] = useState<'input' | 'caption' | null>(null);
+const NO_COLUMNS: readonly Column[] = [];
+const why = (status: Status) => (status.is === 'AudioOnly' ? status.why : null);
+
+function sameMonitor(a: Props, b: Props) {
+  return a.status.is === b.status.is && why(a.status) === why(b.status)
+    && (a.columns ?? NO_COLUMNS) === (b.columns ?? NO_COLUMNS)
+    && a.input.quiet === b.input.quiet && a.input.review === b.input.review
+    && a.stage === b.stage
+    && a.showDevice === b.showDevice
+    && (a.showDevice || (a.input.rms === b.input.rms && a.input.subRms === b.input.subRms))
+    && a.sampled === b.sampled && a.device === b.device && a.system === b.system
+    && a.audioInput === b.audioInput;
+}
+
+/** The waveform always reflects the captured input, independent of caption availability. A new level alone re-renders it only while it draws the waveform. */
+export const RecordingMonitor = memo(function RecordingMonitor({
+  status, input, sampled, stage, showDevice, device, system, audioInput, columns = NO_COLUMNS,
+}: Props) {
+  const [detail, setDetail] = useState<'caption' | null>(null);
+  const [inputOpen, setInputOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const state = captionState(status, input);
-  const sampled = !inputStopped && state !== 'paused' && (input.sampled ?? input.at > 0);
-  const level = sampled ? Math.round(dbfs(input.rms)) : null;
+  const subLevels = useMemo(() => input.subRms?.map(waveLevel), [input.subRms]);
+  const waveStage: WaveStage = stage ?? (status.is === 'Paused' ? 'paused' : !sampled && input.at === 0 ? 'connecting' : 'recording');
+  const openInput = useCallback((next: boolean) => {
+    setInputOpen(next);
+    if (next) setDetail(null);
+  }, []);
   const problems = state === 'lost' || state === 'behind'
     ? columns.filter(c => c.health.is !== 'Live') : [];
   const captionTip = problems.length ? t('live.details')
     : state === 'review' ? t(system ? 'meter.system' : 'meter.review')
     : state === 'connecting' || state === 'behind' ? t(`meter.${state}`) : null;
-  const captionLabel = state === 'paused' ? t('meter.paused') : state === 'quiet' ? t('meter.quiet') : t('viewer.live');
+  const intentionallyOff = status.is === 'AudioOnly' && status.why === 'captions.off';
+  const captionLabel = intentionallyOff ? t('meter.off') : state === 'paused' ? t('meter.paused')
+    : state === 'quiet' ? t('meter.quiet') : t('viewer.live');
   const soundTip = sampled && input.quiet ? (system ? t('overview.quiet') : t('meter.low')) : null;
   const open = detail === 'caption' && !captionTip ? null : detail;
 
@@ -57,19 +85,16 @@ export function RecordingMonitor({ status, input, inputStopped, device, system, 
 
   return (
     <div className="record-monitor" ref={root} data-state={state}
-      data-low={input.quiet || !sampled} data-detail={open}
+      data-low={input.quiet || !sampled} data-detail={open ?? (inputOpen ? 'input' : null)}
       onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setDetail(null); }}>
-      <button type="button" className="monitor-input" aria-label={soundTip ? device + ' · ' + soundTip : device}
-        aria-expanded={detail === 'input'} onClick={() => setDetail(detail === 'input' ? null : 'input')}>
-        <Icon name={system ? 'waveform' : 'mic'} />
-        <span className="meter" aria-hidden="true">
-          {input.bars.map((scale, idx) => <i key={idx} style={{ transform: `scaleY(${sampled ? scale : barScale(0)})` }} />)}
-        </span>
-        <Icon name="chevron-down" size="s" />
-      </button>
+      <RecordingInput label={soundTip ? device + ' · ' + soundTip : device} device={device}
+        level={showDevice ? undefined : waveLevel(input.rms)} subLevels={showDevice ? undefined : subLevels}
+        stage={waveStage} live={sampled} paused={status.is === 'Paused'}
+        control={audioInput} onOpenChange={openInput} />
       {soundTip && <span className="monitor-tip input-tip" role="tooltip">{soundTip}</span>}
       {!captionTip ? (
-        <span className="monitor-captions" role="img" aria-label={captionLabel} aria-hidden={status.is === 'AudioOnly'}>
+        <span className="monitor-captions" role="img" aria-label={captionLabel}
+          title={intentionallyOff ? captionLabel : undefined} aria-hidden={status.is === 'AudioOnly' && !intentionallyOff}>
           <Icon name={icons[state]} />
         </span>
       ) : (<>
@@ -81,21 +106,8 @@ export function RecordingMonitor({ status, input, inputStopped, device, system, 
         <span className="monitor-tip caption-tip" role="tooltip">{captionTip}</span>
       </>)}
       {open && (
-        <div className="monitor-detail" role="group" aria-label={t(open === 'input' ? 'device' : 'live.details')}>
-          {detail === 'input' && (
-            <>
-              <strong>{device}</strong>
-              <div className="monitor-scale">
-                <span>{t('meter.level')}</span>
-                <span className="num">{level === null ? '—' : (level <= -60 ? '≤ −60' : level) + ' dBFS'}</span>
-              </div>
-              {level !== null && <div className="monitor-track" aria-hidden="true">
-                <i style={{ width: `${(level + 60) / 0.6}%` }} />
-              </div>}
-            </>
-          )}
-          {detail === 'input' ? soundTip && <span>{soundTip}</span>
-            : problems.length ? problems.map(({ language, health }) => {
+        <div className="monitor-detail" role="group" aria-label={t('live.details')}>
+          {problems.length ? problems.map(({ language, health }) => {
               const { labelKey, whyCode } = healthView(health);
               return (
                 <div key={language}>
@@ -108,4 +120,4 @@ export function RecordingMonitor({ status, input, inputStopped, device, system, 
       )}
     </div>
   );
-}
+}, sameMonitor);

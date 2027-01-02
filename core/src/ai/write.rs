@@ -8,12 +8,12 @@ use crate::capture::codec::{
     Codec, Format, OPUS_PACKETS_PER_BLOCK, OggOpus, OggOpusPcmEncoder, opus_packets,
 };
 use crate::capture::tape::{self, Pass};
+use crate::capture::vad::{SILENCE_GATE_BLOCKS, SILENCE_PREROLL_BLOCKS, SilenceGate};
 use crate::id::keys::{self, From, Keys, Lease, Ours, Secret, Service};
 use crate::knowledge::topic::{
     CONTEXT_MAX_GENERAL_ITEMS, CONTEXT_MAX_TERMS, CONTEXT_MAX_TEXT_CHARS,
     CONTEXT_MAX_TRANSLATION_TERMS, CONTEXT_PROMPT_BACKGROUND_CHARS,
 };
-use crate::live::lane::{SILENCE_RMS_MAX, block_rms};
 use crate::live::lang::{self, Script, profile};
 use crate::live::lines::{Assembler, Boundary, Line, Token, clean_tokens};
 use crate::record::shelf::{self, About, RECORDING, Said, Shelf};
@@ -43,10 +43,6 @@ pub const SEGMENT_MAX_MS: u32 = 4 * 3_600_000;
 const OPUS_PREROLL_PACKETS: usize = 4;
 /// Delay between background refine upload chunks while a live recording session is active.
 const LIVE_YIELD_UPLOAD_MS: u64 = 25;
-/// Consecutive quiet blocks before whole-session PCM upload replaces interior floor with silence (3 s).
-const WRITE_SILENCE_GATE_BLOCKS: usize = 30;
-/// Unzeroed quiet margin blocks kept at speech release and onset in whole-session uploads (300 ms).
-const WRITE_SILENCE_MARGIN_BLOCKS: usize = 3;
 
 /// What to write, and with what. The services' addresses are here so a test can stand in.
 #[derive(Debug, Clone, Default)]
@@ -904,49 +900,56 @@ fn write_ogg_pcm_segment<W: Write>(
     let mut encoder = OggOpusPcmEncoder::new(out)?;
     let mut failed: Option<io::Error> = None;
     let mut pushed = false;
-    let mut held: VecDeque<Vec<i16>> = VecDeque::with_capacity(WRITE_SILENCE_GATE_BLOCKS);
-    let mut zeroing = false;
+    let mut held: VecDeque<Vec<i16>> = VecDeque::with_capacity(SILENCE_GATE_BLOCKS);
+    let mut gate = SilenceGate::new();
     let silent = [0i16; BLOCK];
     tape::read_range(dir, key, &Pass::Write, t0, t1, |block| {
         if failed.is_some() || block.t_ms < t0 || block.t_ms >= t1 {
             return;
         }
         pushed = true;
-        if block_rms(&block.pcm) <= SILENCE_RMS_MAX {
-            if zeroing {
+        let verdict = gate.step(&block.pcm);
+        if verdict.block_quiet {
+            if verdict.floor_reset {
+                while let Some(prior) = held.pop_front() {
+                    if let Err(e) = encoder.push_block(&prior) {
+                        failed = Some(e);
+                        return;
+                    }
+                }
+            }
+            if verdict.just_gated {
+                held.push_back(block.pcm);
+                for _ in 0..SILENCE_PREROLL_BLOCKS {
+                    if let Some(edge) = held.pop_front()
+                        && let Err(e) = encoder.push_block(&edge)
+                    {
+                        failed = Some(e);
+                        return;
+                    }
+                }
+                let tail_start = held.len().saturating_sub(SILENCE_PREROLL_BLOCKS);
+                for _ in 0..tail_start {
+                    held.pop_front();
+                    if let Err(e) = encoder.push_block(&silent) {
+                        failed = Some(e);
+                        return;
+                    }
+                }
+            } else if verdict.gated {
                 if let Err(e) = encoder.push_block(&silent) {
                     failed = Some(e);
                     return;
                 }
-                if held.len() >= WRITE_SILENCE_MARGIN_BLOCKS {
+                if held.len() >= SILENCE_PREROLL_BLOCKS {
                     held.pop_front();
                 }
                 held.push_back(block.pcm);
             } else {
                 held.push_back(block.pcm);
-                if held.len() >= WRITE_SILENCE_GATE_BLOCKS {
-                    zeroing = true;
-                    for _ in 0..WRITE_SILENCE_MARGIN_BLOCKS {
-                        if let Some(edge) = held.pop_front()
-                            && let Err(e) = encoder.push_block(&edge)
-                        {
-                            failed = Some(e);
-                            return;
-                        }
-                    }
-                    let tail_start = held.len().saturating_sub(WRITE_SILENCE_MARGIN_BLOCKS);
-                    for _ in 0..tail_start {
-                        held.pop_front();
-                        if let Err(e) = encoder.push_block(&silent) {
-                            failed = Some(e);
-                            return;
-                        }
-                    }
-                }
             }
             return;
         }
-        zeroing = false;
         while let Some(prior) = held.pop_front() {
             if let Err(e) = encoder.push_block(&prior) {
                 failed = Some(e);
@@ -960,6 +963,7 @@ fn write_ogg_pcm_segment<W: Write>(
     if let Some(e) = failed {
         return Err(e);
     }
+    let zeroing = gate.is_gated();
     while held.pop_front().is_some_and(|prior| {
         let res = if zeroing { encoder.push_block(&silent) } else { encoder.push_block(&prior) };
         if let Err(e) = res {
@@ -1714,12 +1718,20 @@ fn shift_segment_tokens(tokens: &mut [Token], seg: &SegmentState, total_segments
     }
 }
 
+fn save_translation_progress(dir: &Path, said: &mut [Said], retry: &[usize]) -> Result<(), End> {
+    for &index in retry {
+        said[index].via.retain(|_, by| by != UNCLEAR);
+    }
+    save_json_atomic(&said_checkpoint_path(dir), &said)
+}
+
 async fn translate_via_city(
     ours: &Ours,
     backend: &AtomicU8,
     plan: &Plan,
     said: &mut [Said],
     ids: &[usize],
+    repair: bool,
 ) -> Result<Option<Vec<usize>>, End> {
     let first = ids.first().copied().unwrap_or(0);
     let before: Vec<zu::Value> = said[first.saturating_sub(CONTEXT)..first]
@@ -1795,6 +1807,20 @@ async fn translate_via_city(
     args.insert("before".into(), zu::Value::List(before));
     args.insert("lines".into(), zu::Value::List(lines));
 
+    use sha2::{Digest, Sha256};
+    let payload = zu::Value::Map(args);
+    let digest = Sha256::new()
+        .chain_update([u8::from(repair)])
+        .chain_update(plan.id.as_bytes())
+        .chain_update(payload.encode())
+        .finalize();
+    let zu::Value::Map(mut args) = payload else { return Err(BAD_REPLY) };
+    use std::fmt::Write as _;
+    let mut request_id = String::new();
+    for byte in digest {
+        write!(&mut request_id, "{byte:02x}").map_err(|_| BAD_REPLY)?;
+    }
+    args.insert("requestId".into(), zu::Value::Str(request_id));
     let Some(reply) = ours.call_zu_svc("translate", zu::Value::Map(args), backend).await? else {
         return Ok(None);
     };
@@ -2109,13 +2135,14 @@ where
                     let mut legacy_fallback = false;
                     for (n, batch) in todo.chunks(BATCH).enumerate() {
                         progress("translating", done_before + n * BATCH, total_foreign);
-                        match translate_via_city(&ours, &backend, plan, &mut said, batch).await? {
+                        match translate_via_city(&ours, &backend, plan, &mut said, batch, false).await? {
                             Some(rem) => {
-                                for i in rem {
-                                    let _ = translate_via_city(&ours, &backend, plan, &mut said, &[i]) // dropped: single-line retry judges directly into said
-                                        .await?;
+                                save_translation_progress(dir, &mut said, &rem)?;
+                                if !rem.is_empty() {
+                                    translate_via_city(&ours, &backend, plan, &mut said, &rem, true)
+                                        .await?.ok_or(BAD_REPLY)?;
+                                    save_json_atomic(&said_checkpoint_path(dir), &said)?;
                                 }
-                                save_json_atomic(&said_checkpoint_path(dir), &said)?;
                             }
                             None => {
                                 legacy_fallback = true;
@@ -2136,10 +2163,12 @@ where
                     if let Some(port) = &translator {
                         for (n, batch) in todo.chunks(BATCH).enumerate() {
                             progress("translating", done_before + n * BATCH, total_foreign);
-                            for i in port.translate(plan, &mut said, batch).await? {
+                            let retry = port.translate(plan, &mut said, batch).await?;
+                            save_translation_progress(dir, &mut said, &retry)?;
+                            for i in retry {
                                 port.translate(plan, &mut said, &[i]).await?;
+                                save_json_atomic(&said_checkpoint_path(dir), &said)?;
                             }
-                            save_json_atomic(&said_checkpoint_path(dir), &said)?;
                         }
                     }
                 }

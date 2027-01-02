@@ -29,6 +29,24 @@ pub struct Quota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_async_per_user: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub micros_per_second: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub monthly_left: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub grant_left: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub grant_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub held_micros: Option<i64>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub live_intent: bool,
 }
 
 /// Pure parser for a `{ "resets_at", "services": { "soniox": ..., "openrouter": ... } }` object.
@@ -50,7 +68,12 @@ pub fn parse_quota(json: &Json) -> Option<Quota> {
     }
     let max_async_per_user =
         json.get("max_async_per_user").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
-    Some(Quota { resets_at, services, max_async_per_user })
+    let micros_per_second = json
+        .get("micros_per_second")
+        .and_then(Json::as_u64)
+        .and_then(|rate| u32::try_from(rate).ok())
+        .filter(|rate| *rate > 0);
+    Some(Quota { resets_at, services, max_async_per_user, micros_per_second, ..Quota::default() })
 }
 
 /// Pure parser for a `POST /quota` response `{ "left", "resets_at", "services": ... }`.
@@ -117,7 +140,21 @@ pub fn parse_zu_svc(value: &Value) -> Option<(u64, Quota)> {
             remaining: ai_limit.saturating_sub(ai_used),
         },
     ];
-    Some((left, Quota { resets_at, services, max_async_per_user }))
+    let micros_per_second = drisl_u32(map, "microsPerSecond").filter(|rate| *rate > 0);
+    Some((
+        left,
+        Quota {
+            resets_at,
+            services,
+            max_async_per_user,
+            micros_per_second,
+            monthly_left: drisl_i64(map, "monthlyLeft").filter(|n| *n >= 0),
+            grant_left: drisl_i64(map, "grantLeft").filter(|n| *n >= 0),
+            grant_expires_at: drisl_i64(map, "grantExpiresAt").filter(|n| *n > 0),
+            held_micros: drisl_i64(map, "heldMicros").filter(|n| *n >= 0),
+            live_intent: matches!(map.get("liveIntent"), Some(Value::Bool(true))),
+        },
+    ))
 }
 
 /// Fetches the signed-in resident's balance and daily quota using `backend` (`zu-svc` first,

@@ -3,15 +3,12 @@ import type { HostState } from '$proto/HostState';
 import type { Session } from '$proto/Session';
 import { clock, t } from '../bus/words';
 import { Icon } from '../ds/icons';
-import { Button, Pill, Tag } from '../ds/primitives';
+import { Pill, Tag } from '../ds/primitives';
 
 export type TopBarProps = {
   host: HostState;
   session?: Session | null;
   liveElapsedMs?: number;
-  update: string | null;
-  recording: boolean;
-  onUpdate: () => void;
   onGoLive?: () => void;
   onStopOutbound?: () => void;
   onCancelHost?: () => void;
@@ -22,14 +19,11 @@ export type TopBarProps = {
   children?: ReactNode;
 };
 
-/** Paper surface shows local-only badge; inverse `.band` appears only when data leaves the device (`HostLive.dc.html`). */
+/** Audience sharing and speech processing have independent indicators. */
 export function TopBar({
   host,
   session = null,
   liveElapsedMs = 0,
-  update,
-  recording,
-  onUpdate,
   onGoLive,
   onStopOutbound,
   onCancelHost,
@@ -43,6 +37,7 @@ export function TopBar({
   const isArmedOutbound = !session && host.is === 'Armed' && host.captions;
   const outbound = isLiveOutbound || isArmedOutbound;
 
+  const cloud = session && session.status.is !== 'AudioOnly' && session.status.is !== 'Paused';
   const viewers = session?.outbound
     ? session.viewers
     : host.is === 'Armed' || host.is === 'Live'
@@ -82,6 +77,7 @@ export function TopBar({
           </span>
           <span>
             {t('host.audience_captions')}
+            {cloud && <> · {t('privacy.cloud')}</>}
             {eventTitle ? ` · ${eventTitle}` : ''}
           </span>
           <span className="spacer" />
@@ -108,15 +104,10 @@ export function TopBar({
             <Pill onClick={onCancelHost}>{t('host.cancel')}</Pill>
           )}
         </header>
-        {(children || (update && !recording)) && (
+        {children && (
           <div className="top">
             <span className="spacer" />
             {children}
-            {update && !recording && (
-              <Button size="sm" onClick={onUpdate}>
-                {t('update')}
-              </Button>
-            )}
           </div>
         )}
       </>
@@ -128,17 +119,13 @@ export function TopBar({
       <span className="private">
         <Icon name={venueCity ? 'archive' : 'lock'} size="s" />
         {venueCity ? t('venue.archive_dest', venueCity) : t('private.local')}
+        {cloud && <span> · {t('privacy.cloud')}</span>}
       </span>
       {eventTitle && <Tag>{t('host.can_file_after', eventTitle)}</Tag>}
       <span className="spacer" />
       {lowQuotaTag}
       {liveReturnPill}
       {children}
-      {update && !recording && (
-        <Button size="sm" onClick={onUpdate}>
-          {t('update')}
-        </Button>
-      )}
     </header>
   );
 }

@@ -4,11 +4,13 @@
 
 ## 1. 应用怎么更新自己
 
-- 外壳用 Tauri 官方的更新插件 `tauri-plugin-updater`，版本锁在 `=2.13.2`。启动时看一次，之后每 6 小时（`LOOK_MS`）看一次，直到下到一个比自己新的版本、并用配置里的公钥核对过签名；这时界面顶栏出现一个按钮「更新」。
-- 按下去：有录音在进行就不装，说 `update.recording`；没有才装，装好就重启。装不上说 `update.install`，下好的版本留着，可以再按。录音的转写如果正写到一半，重启后照崩溃恢复的路重写，不丢字。
+生成 `latest.json` 前，可以在发布文件夹内放入 UTF-8 纯文本 `release-notes.txt`。生成脚本将说明写入 `notes`，客户端下载并验证更新后最多展示前 2048 个字符。不提供说明时只展示版本和状态。本地开发版不连接更新服务。
+
+- 外壳用 Tauri 官方的更新插件 `tauri-plugin-updater`，版本锁在 `=2.13.2`。启动时看一次，之后每 6 小时（`LOOK_MS`）看一次，直到下到一个比自己新的版本、并用配置里的公钥核对过签名；首页右下角的「版本与更新」会显示已就绪的版本。打开后可以查看版本说明。
+- 可以点「重启并更新」，也可以选择「退出时安装」或让当前版本的提示静默 24 小时。退出时安装只对本次运行有效，关闭 Mac 窗口只是隐藏，需真正退出。退出清理后核心仍然忙就跳过安装。录音、导入、主持、驻地模式及后台任务进行时暂停安装。立即安装后重启，退出安装后由用户下次打开。装不上说 `update.install`，下好的版本留着，可以再按。录音的转写如果正写到一半，重启后照崩溃恢复的路重写，不丢字。
 - 找不到、下不来、签名不对，都说一次 `update`，直到某次看得顺利；每次检查都写结构化事件 `update.look`（`none` / `ready` / `update`）。
 - 页面没有更新插件和剪贴板插件的权限：`app/capabilities/default.json` 仅授予 `main`、`captions` 两个窗口 `core:default`、`core:window:allow-start-dragging`、`dialog:default`，且 CSP 锁在 `default-src 'self'`；看、下、装都在外壳里。开发构建（`tauri dev`）不看，它没有装好的应用可替换。
-- 去哪里看只有一个值：`app/tauri.conf.json` 的 `plugins.updater.endpoints`，现在是 GitHub 上最新一个 Release 里的 `latest.json`：
+- 正式版只使用 `app/tauri.conf.json` 的 `plugins.updater.endpoints`，现在是 GitHub 上最新一个 Release 里的 `latest.json`：
 
   `https://github.com/zuchiangmai/ZuTalk/releases/latest/download/latest.json`
 
@@ -32,6 +34,26 @@ rm -P "$K"
 ```
 
 私钥丢了，已经装好的应用就再也认不出新版本，只能每个人手动重装一次。所以另在负责人的密码管理器里存一份。用的时候一律 `security find-generic-password -s zutalk-update -w` 直接喂给命令或环境变量，不打印、不写进文件。
+
+### 2.1 双端自动打包和发布
+
+1. 按下节同步版本并跑门禁。正式版用 `vX.Y.Z`，测试版用 `vX.Y.Z-beta.N`，标签必须对应已审核的同版本提交。将标签推到 GitHub 后，`.github/workflows/desktop-release.yml` 只读拉取源代码，分别构建通用 Mac 应用、DMG 和 Windows x64 NSIS。产物保留 14 天。工作流没有发版权限，也不接触发布密钥。
+2. 在发布 Mac 上准备已登录的 `gh`、Python 3.11+ 和支持 `signer sign --app-version` 的 `cargo tauri`。使用有完整历史和标签的干净检出，切到这个发布标签。在 Actions 查看成功的「ZuTalk desktop packages」运行编号。先运行 `python3 scripts/desktop_release.py --run <运行编号>`，只校验工作流、提交和双端产物，预览上一个正式版以来的非合并提交标题。检查这些标题适合公开后再继续。
+3. 运行 `python3 scripts/desktop_release.py --run <运行编号> --publish`。本机从钥匙串取出更新密钥，用版本号签两个更新包，写出 `release-notes.txt`、`latest.json` 并发布。正式版必须连同上一版保留的 `appcast.xml` 一起发布。测试版创建预发布，并将预发布标签 `beta` 下的 `latest.json` 更新到新版；该标签需允许覆盖清单。测试版永远不标记 Latest。发布后检查两端下载链接与版本，使用隔离账户从前一个版本验收。
+4. 更新签名只供 Tauri 客户端验证。当前打包仍为 macOS 临时签名，未使用 Apple Developer ID、公证或 Windows Authenticode。不要把更新验签成功当成首次安装已经通过 Gatekeeper。
+
+### 2.2 内部测试包与 Nightly Pre-release（不触发全量推送）
+
+为避免内部验收阶段影响线上正式用户，仓库提供独立工作流 `.github/workflows/prerelease.yml`（不触碰 `Latest` Release，不生成或上传 `latest.json` / `appcast.xml`，也不接触更新签名私钥）：
+
+- **`preview`（分支内部测试包，手动触发默认项）**：在 GitHub Actions 选择 **ZuTalk Nightly & Preview** → **Run workflow**，可选任意分支（含 PR 分支），动态生成 `X.Y.(Z+1)-preview.YYYYMMDD.<run_number>` 版本号（不改动分支代码或 `Cargo.toml`），编出通用 macOS DMG（带 10 秒冷启冒烟验证）与 Windows x64 安装包及 `SHA256SUMS`，全部通过后创建 **Draft Release**（仅仓库成员可见下载，绝不公开）。
+- **`nightly`（`main` 预发布）**：在 `main` 上手动选择 `nightly` 或每日定时（UTC 18:08，仅在 `main` 相比上次 Nightly 有新提交时构建）触发，动态生成 `vX.Y.(Z+1)-nightly.YYYYMMDD.<run_number>`，先传完双端草稿再原子公开为 **GitHub Pre-release**（`--prerelease --latest=false`）。
+- **一键暂停/恢复定时 Nightly**：通过仓库变量控制，无需改工作流文件：
+  - 暂停：`gh variable set PAUSE_NIGHTLY --body true -R zuchiangmai/zutalk`
+  - 恢复：`gh variable delete PAUSE_NIGHTLY -R zuchiangmai/zutalk`
+- **自动回归正式版**：按 SemVer 规则，`0.9.41-preview.*` 与 `0.9.41-nightly.*` 均低于 `0.9.41`；内部验收通过后按 §2.1 正式签名发布 `v0.9.41`（`Latest`），装有内部测试包的机器也会随全量用户自动升级到正式版。
+
+客户端默认使用正式版。选择测试版并重新打开后，同时检查正式版和 `https://github.com/zuchiangmai/ZuTalk/releases/download/beta/latest.json`，选版本更高者。切回正式版不会降级。切换生效前会取消退出安装并隐藏旧渠道的安装按钮。客户端只缓存一个完整更新包；重新启动后需要联网拿到对应渠道的新清单，并用内置公钥重新验证缓存的内容和签名版本。校验失败就重新下载。离线不会直接执行缓存。没有动态加载远程 JavaScript。
 
 ## 3. 发一版
 
@@ -64,14 +86,14 @@ rm -P "$K"
 
    `target/universal-apple-darwin/release/bundle/` 下面：`macos/ZuTalk.app.tar.gz` 和它的 `.sig` 给更新用；`dmg/ZuTalk_<版本>_universal.dmg` 给新装的人，也给 Sparkle 那一跳（§4）。`codesign --verify --deep --strict` 核一下 `macos/ZuTalk.app`：整包是 ad-hoc 签名（配置里 `signingIdentity: "-"`），和旧版一样。后续如切到 Apple Developer ID 签名与公证，将 `signingIdentity` 改为证书名并在构建后跑 `xcrun notarytool submit ... --wait` + `xcrun stapler staple`，再核对 `spctl --assess --type execute`。
 4. **Windows、Linux（三平台打包与图标补齐）。**
-   - 当前 `app/icons/` 只含 `32x32.png`、`128x128.png`、`icon.png`。首次打 Windows / Linux 包前，在 `app/` 下执行 `cargo tauri icon icons/icon.png` 生成 `icons/icon.ico` 与 `icons/icon.icns` 并加入 `app/tauri.conf.json` 的 `bundle.icon`。
+   - 仓库附带各平台图标。在 macOS 上修改图标后，从仓库根目录运行 `swift scripts/icons.swift`，同时生成桌面图标和小尺寸单色模板。打包时将 `ui/src/ds/zutalk.svg` 作为 `Contents/Resources/ZuTalkTemplate.svg` 放入 macOS 应用。
    - 在 Windows / Linux 机器上构建时不签（同样显式传 `ZUTALK_SERVER` 与 `ZUTALK_ROOMS`）：
      `ZUTALK_SERVER="https://zuchiangmai.com" ZUTALK_ROOMS="https://zutalk.exe.xyz" cargo tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'`
    - 把产物 `bundle/nsis/ZuTalk_<版本>_x64-setup.exe` 或 `bundle/appimage/ZuTalk_<版本>_amd64.AppImage` 拷回本机 Mac 上签名，私钥不离开本机 Mac：
 
      ```sh
-     TAURI_PRIVATE_KEY="$(security find-generic-password -s zutalk-update -w)" TAURI_PRIVATE_KEY_PASSWORD="" \
-     cargo tauri signer sign <文件>               # 写出 <文件>.sig；变量名以 `cargo tauri signer sign --help` 为准
+     TAURI_SIGNING_PRIVATE_KEY="$(security find-generic-password -s zutalk-update -w)" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
+     cargo tauri signer sign --app-version <版本> <文件>   # 签名必须包含清单中的版本
      ```
 
      Linux 只有 AppImage 支持应用内自更新。
@@ -163,13 +185,13 @@ DMG_SIG="$(<Sparkle 工具>/bin/sign_update --account Zulangue -p hop/ZuTalk_0.9
 
 `hop` 里只放新版 `ZuTalk_0.9.0_universal.dmg`（不要放旧版 DMG，也不要加 `--channel zu`）。生成后核对 `hop/appcast.xml`：`sparkle:version` 是 `69`、`sparkle:shortVersionString` 是 `0.9.0`、**没有 `<sparkle:channel>`**，且 `sparkle:edSignature=` 和 `<!-- sparkle-signatures:` 都在。然后随 §3 第 6 步一起上传。
 
-这一跳只做一次，但这份 `appcast.xml` 要一直跟着走：以后每一个标为 Latest 的 Release 都原样再带上它（从第一个新版的 Release 下下来再传）。还没开过的旧版（0.8.5 / 0.8.6 / 0.8.7 / 0.8.8）只认「最新那个 Release 里的 `appcast.xml`」，最新的里面没有，它们就再也跳不过来；它指向的 `ZuTalk_0.9.0_universal.dmg` 也一直不能删。旧版一跳升上 0.9.0 以后，就改由 Tauri updater 从 `latest.json` 自己更新到最新。
+以上是首次交接的历史步骤。当前线上 v0.9.40 的 `appcast.xml` 指向同版通用 DMG。后续正式版沿用这份文件，保留它和历史版本引用的安装包。发布脚本核对安装包与订阅源两处签名标记，并核对整份文件与已知的 v0.9.40 文件摘要一致。若有意更换桥接版本，先验证新文件的 Sparkle 签名及旧版升级流程，再更新脚本中的 `BRIDGE_SHA256`。
 
 ## 5. 服务器与前端边缘部署配置
 
-### 5.1 服务器环境变量（`server/src/main.rs` 全部 17 项）
+### 5.1 服务器环境变量（`server/src/main.rs` 全部 22 项）
 
-`zutalk-server` 单进程启动，全部配置来自以下 17 个环境变量（与源码逐一核对）：
+`zutalk-server` 单进程启动，全部配置来自以下 22 个环境变量（与源码逐一核对）：
 
 | 环境变量 | 默认值 | 单位 / 格式 | 敏感级别 | 用途 |
 |---|---|---|---|---|
@@ -190,21 +212,43 @@ DMG_SIG="$(<Sparkle 工具>/bin/sign_update --account Zulangue -p hop/ZuTalk_0.9
 | `OPENROUTER_URL` | `https://openrouter.ai/api/v1` | URL | 普通 | OpenRouter 上游 API 根地址 |
 | `OPENROUTER_MANAGEMENT_KEY` | `""` | Provisioning 密钥 | **机密** | OpenRouter 管理钥匙，用于签发带限额的子钥匙，绝不写日志或离机 |
 | `OPENROUTER_SLICE_MICROS` | `100000` | µ$ / 次 | 普通 | 单次 OpenRouter 子钥匙限额切片（$0.10，长文可续租） |
+| `ZUTALK_OPS_KEY` | 未设置 | ≥16 字节口令 | **机密** | 打开只读监控页 `/ops*`（Bearer 或 HTTP Basic 密码）；未设置时监控页全部返回 `404`；短于 16 字节则启动报错 |
+| `ZUTALK_SOURCE_HEADER` | 未设置 | HTTP 请求头名 | 普通 | 边缘反代透传客户端 IP 的头名（如 `X-Forwarded-For` 或 `CF-Connecting-IP`，仅内存限速用，不落库不写日志）；未设置则用 TCP 对端地址 |
+| `TELEGRAM_BOT_TOKEN` | 未设置 | Bot Token | **机密** | Telegram 告警机器人令牌，须与 `TELEGRAM_CHAT_ID` 成对设置；未设时告警只写本地日志 |
+| `TELEGRAM_CHAT_ID` | 未设置 | 群/频道/用户 ID | 普通 | 接收新崩溃、错误突增、上报中断与每日汇总的 Telegram 会话 ID |
+| `TELEGRAM_API` | `https://api.telegram.org` | URL | 普通 | Telegram Bot API 根地址（默认官方地址，通常不改） |
 
-### 5.2 前端边缘反代与旧邀请服务要求
+### 5.2 前端边缘反代、遥测路由与 exe.dev 部署清单
 
 - **观众页 `/r/*` 静态托管与同源反代**：
   - 将 `ui/dist/`（包含 `viewer.html` 与 `assets/*`）静态托管在 `ZUTALK_ORIGIN` 同一源下；
   - 将所有 `GET /r/*` 路径重写（内部 rewrite，保留浏览器 URL 里的 `#<key>` 片段，片段永不发往服务器）到 `viewer.html`；
-  - 将 `zutalk-server` 的全部 8 条真实路由（与 `server/src/lib.rs::ROUTES` 一一对应）反代到 `ZUTALK_LISTEN`：
+  - 将 `zutalk-server` 的全部 16 条路由（与 `server/src/lib.rs::ROUTES` 一一对应）反代到 `ZUTALK_LISTEN`：
     - `GET /healthz`（健康检查）
-    - `POST /grants`（协调人授额）
-    - `POST /quota`（余额与按服务日额度查询）
-    - `POST /lease`（租借 Soniox / OpenRouter 短期临时钥匙）
-    - `POST /claim`（认领 0.8 旧邀请）
-    - `POST /rooms`（主持建房 / 写槽 / 关闭）与 `GET /rooms/{id}/events`（SSE 直播长连接，必须关闭反代响应缓冲 `proxy_buffering off` 并放宽读超时）
-    - `GET` / `POST` `/.well-known/zu-relay/*`（扫码登录一次性中继房，`/.well-known/zu-relay/{room}`）
-- **TLS 与边缘限流**：强制 HTTPS（HSTS），在反代层为 `/rooms/*/events` 放宽读超时并为建房/认领接口配置基础速率限制。
+    - `POST /v1/errors`（旧版匿名错误计数，保留兼容）
+    - `POST /v1/telemetry`（新版随机安装编号遥测批次，请求体上限 32 KiB）
+    - `POST /v1/telemetry/forget`（关闭遥测或重置编号时请求删除该安装编号数据）
+    - `POST /v1/feedback`（一键反馈与可选诊断包 ZIP，请求体上限约 10.7 MiB，反代需放行至少 `12M` 请求体）
+    - `GET /ops`、`GET /ops/install`、`GET /ops/feedback`、`GET /ops/feedback/bundle`（运维只读页与诊断包下载，须透传 `Authorization` 头）
+    - `POST /grants`、`POST /quota`、`POST /lease`、`POST /claim`
+    - `POST /rooms` 与 `GET /rooms/{id}/events`（SSE 直播长连接，关闭反代缓冲 `proxy_buffering off` 并放宽读超时）
+    - `GET` / `POST` `/.well-known/zu-relay/*`（扫码登录一次性中继房）
+- **数据目录新增内容（`<ZUTALK_DATA>` 下）**：
+  - `<ZUTALK_DATA>/telemetry.db`（及 `-wal`/`-shm`）：SQLite 单文件，含 `installs`、`events`、`daily`、`active`、`signatures`、`alerts`、`feedback`、`meta` 表；原始事件与反馈自动清理保留 30 天，日聚合保留 13 个月（396 天）。
+  - `<ZUTALK_DATA>/feedback/<8位回执码>.zip`：权限 `0600`，仅存未解压的诊断包，30 天到期自动删除，总占用硬上限 `STORE_MAX_BYTES = 2 GiB`。
+- **磁盘占用估算**：
+  - 遥测表按每条原始事件（含索引）约 400 B 估算：100 日活安装 × 每日约 20 条 ≈ 800 KB/天，30 天约 **24 MB**；极端满载（`DAY_MAX_EVENTS = 200,000`/天）上限约 80 MB/天、30 天约 **2.4 GB**。
+  - 13 个月按日聚合表体量极小（通常 < **10 MB**）。
+  - 反馈诊断包硬上限 **2 GiB**（单个 ≤ 8 MiB、全站 ≤ 500 份/天、30 天自动清理）。
+  - 建议 exe.dev 宿主机为 `<ZUTALK_DATA>` 预留至少 **5 GB** 可用磁盘空间。
+- **创建 Telegram Bot 并获取 `TELEGRAM_CHAT_ID` 步骤**：
+  1. 在 Telegram 中搜索 `@BotFather`，发送 `/newbot`，按提示起名并获得 Bot Token（妥善存入机密环境配置 `TELEGRAM_BOT_TOKEN`，切勿写入仓库或日志）。
+  2. 新建用于接收告警的私有群（或直接给机器人发私聊），将刚创建的 Bot 拉入该群并在群内发一条任意测试消息（如 `/start`）。
+  3. 用临时命令查询一次更新列表（命令执行后清理 shell 历史）：
+     `curl -s "https://api.telegram.org/bot<你的BOT_TOKEN>/getUpdates"`
+  4. 从返回的 JSON 中找到 `result[].message.chat.id`（私聊为正整数，群组通常为负整数如 `-100xxxxxxxxxx`），将其填进 `TELEGRAM_CHAT_ID`。
+  5. 在 exe.dev 服务环境里设置 `ZUTALK_OPS_KEY`（用 `openssl rand -hex 24` 生成）、`ZUTALK_SOURCE_HEADER`（核对反代注入的真实头名）、`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`，重启服务并核对日志出现 `server.watch(pages=true, bot=true, header=true)`。
+- **TLS 与边缘限流**：强制 HTTPS（HSTS），在反代层为 `/rooms/*/events` 放宽读超时，为 `/v1/feedback` 放开请求体至 `12m`，并为 `/v1/telemetry`、`/v1/feedback` 与建房/认领接口配置基础速率限制。
 - **0.8 旧邀请服务退场接口**：在 `INVITES_URL` 所在服务上线 `POST /v1/retire`，核对 `Authorization: Bearer <INVITES_TOKEN>`（与 `ZULANGUE_ADMIN_TOKEN` 对齐），确保 0.8 邀请无感搬运至新版后立即在旧服务作废。
 
 ## 6. 发布前真机与 8 小时手工验收清单

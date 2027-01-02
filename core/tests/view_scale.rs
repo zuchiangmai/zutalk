@@ -460,6 +460,7 @@ async fn scale_1000_recordings_library_and_fts5_search_under_100ms() {
                 filed_only: false,
                 language: None,
                 tag: None,
+                sort: None,
             },
             limit: 50,
             offset: 0,
@@ -515,7 +516,7 @@ async fn scale_1000_recordings_library_and_fts5_search_under_100ms() {
     for &(label, query_text, expected_rec, expected_kind) in searches {
         let t0 = Instant::now();
         let res = match engine
-            .query(Query::Search { query: query_text.into(), limit: 50 })
+            .query(Query::Search { query: query_text.into(), limit: 50, tz_offset_min: 0 })
             .await
             .expect("search")
             .value
@@ -742,7 +743,8 @@ async fn i3_rebuild_queries_and_draft_stay_within_bounds() {
     for i in 0..10u32 {
         let eng = engine.clone();
         concurrent_searches.push(tokio::spawn(async move {
-            eng.query(Query::Search { query: format!("topic {i}"), limit: 50 }).await
+            eng.query(Query::Search { query: format!("topic {i}"), limit: 50, tz_offset_min: 0 })
+                .await
         }));
     }
     for handle in concurrent_searches {
@@ -760,7 +762,9 @@ async fn i3_rebuild_queries_and_draft_stay_within_bounds() {
         let q = match i % 4 {
             0 => Query::LibrarySummary { tz_offset_min: 480 },
             1 => Query::LibraryRecent { filter: LibraryFilter::default(), limit: 50, offset: 0 },
-            2 => Query::Search { query: format!("中文第{}", i % 10), limit: 50 },
+            2 => {
+                Query::Search { query: format!("中文第{}", i % 10), limit: 50, tz_offset_min: 0 }
+            }
             _ => Query::Transcript { id: format!("real-{:03}", i % 100), take: Some(0), chunk: 0 },
         };
         let reply = engine.query(q).await.expect("sequential query");
@@ -890,6 +894,7 @@ async fn i2_concurrent_view_queries_do_not_stall_live_captions() {
         let q_search = bench.query(Query::Search {
             query: if round % 2 == 0 { "清迈读书".into() } else { "zuzaluquarterly".into() },
             limit: 50,
+            tz_offset_min: 0,
         });
         let q_month = bench.query(Query::LibraryMonth {
             month: format!("2025-{:02}", (round % 12) + 1),

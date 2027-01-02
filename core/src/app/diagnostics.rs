@@ -179,13 +179,57 @@ struct Incident {
     why: Option<String>,
 }
 
+fn sanitize_file_field(value: &str) -> String {
+    let normalized = value.replace('\\', "/");
+    let suspicious = normalized.starts_with('/')
+        || normalized.as_bytes().get(1) == Some(&b':')
+        || normalized.contains("/Users/")
+        || normalized.contains("/home/")
+        || normalized.contains("Users/")
+        || normalized.contains("home/")
+        || normalized.contains("..");
+    if !suspicious {
+        return normalized;
+    }
+    let segments: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    let trimmed = match segments.as_slice() {
+        [.., root, _user, leaf]
+            if root.eq_ignore_ascii_case("users") || root.eq_ignore_ascii_case("home") =>
+        {
+            (*leaf).to_owned()
+        }
+        [.., parent, leaf] => format!("{parent}/{leaf}"),
+        [leaf] => (*leaf).to_owned(),
+        [] => String::new(),
+    };
+    if !trimmed.is_empty() && zutalk_log::is_plain(&trimmed) { trimmed } else { "!".to_owned() }
+}
+
+fn sanitize_string_field(key: &str, value: &str) -> Option<String> {
+    if key == "file" {
+        return Some(sanitize_file_field(value));
+    }
+    if value.starts_with("did:")
+        || value.starts_with('/')
+        || value.as_bytes().get(1) == Some(&b':')
+        || value.contains("/Users/")
+        || value.contains("/home/")
+    {
+        return Some("!".to_owned());
+    }
+    if key == "component" {
+        return (!value.contains('/') && zutalk_log::is_plain(value)).then(|| value.to_owned());
+    }
+    Some(value.to_owned())
+}
+
 impl ArchiveReport {
     fn observe(&mut self, row: &[u8]) -> Option<serde_json::Map<String, Value>> {
-        let Value::Object(fields) = serde_json::from_slice(row).ok()? else { return None };
+        let Value::Object(mut fields) = serde_json::from_slice(row).ok()? else { return None };
         let ms = fields.get("t_ms")?.as_u64()?;
         let at = timestamp(ms).ok()?;
-        let event = fields.get("event")?.as_str()?;
-        if !zutalk_log::is_code(event)
+        let event = fields.get("event")?.as_str()?.to_owned();
+        if !zutalk_log::is_code(&event)
             || !fields.get("seq").is_some_and(Value::is_u64)
             || !fields.get("component").is_some_and(Value::is_string)
             || !matches!(
@@ -203,7 +247,13 @@ impl ArchiveReport {
         {
             return None;
         }
-        self.timeline.observe(event, ms, at, &fields);
+        for (key, val) in fields.iter_mut() {
+            if let Value::String(text) = val {
+                let cleaned = sanitize_string_field(key, text)?;
+                *text = cleaned;
+            }
+        }
+        self.timeline.observe(&event, ms, at, &fields);
         let summary = &mut self.summary;
         summary.first_ms = Some(summary.first_ms.map_or(ms, |first| first.min(ms)));
         summary.last_ms = Some(summary.last_ms.map_or(ms, |last| last.max(ms)));
@@ -218,7 +268,7 @@ impl ArchiveReport {
                 *latest = Some(Incident { t_ms: ms, why });
             }
         };
-        match event {
+        match event.as_str() {
             "lane.link" => {
                 summary.link_changes += 1;
                 if fields.get("level").and_then(Value::as_str) == Some("warn") {
@@ -270,12 +320,34 @@ pub(super) fn write(
     logs: &Path,
     snapshots: [(&str, Vec<u8>); 4],
 ) -> io::Result<DiagnosticFile> {
+    let filename = name(stamp)?;
+    let out = File::create_new(tmp.join(&filename))?;
+    let (mut output, summary) = write_archive(BufWriter::new(out), stamp, logs, snapshots)?;
+    output.flush()?;
+    let bytes = output.get_ref().metadata()?.len();
+    Ok(DiagnosticFile { name: filename, bytes, report: summary })
+}
+
+/// Builds the exact same audited diagnostics ZIP in memory for one-click feedback upload.
+pub(super) fn build_bytes(
+    stamp: u64,
+    logs: &Path,
+    snapshots: [(&str, Vec<u8>); 4],
+) -> io::Result<Vec<u8>> {
+    let (cursor, _) = write_archive(io::Cursor::new(Vec::new()), stamp, logs, snapshots)?;
+    Ok(cursor.into_inner())
+}
+
+fn write_archive<W: Write + io::Seek>(
+    sink: W,
+    stamp: u64,
+    logs: &Path,
+    snapshots: [(&str, Vec<u8>); 4],
+) -> io::Result<(W, DiagnosticReport)> {
     let mut report = ArchiveReport::default();
     report.summary.created_ms = stamp;
     report.summary.incomplete = !zutalk_log::flush(zutalk_log::LOG_FLUSH_WAIT_MS);
-    let filename = name(stamp)?;
-    let out = File::create_new(tmp.join(&filename))?;
-    let mut writer = ZipWriter::new(BufWriter::new(out));
+    let mut writer = ZipWriter::new(sink);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(FAST_DEFLATE))
@@ -308,8 +380,6 @@ pub(super) fn write(
     serde_json::to_writer_pretty(&mut writer, &index)?;
     writer.start_file("report.json", options)?;
     serde_json::to_writer_pretty(&mut writer, &report)?;
-    let mut output = writer.finish()?;
-    output.flush()?;
-    let bytes = output.get_ref().metadata()?.len();
-    Ok(DiagnosticFile { name: filename, bytes, report: report.summary })
+    let finished = writer.finish()?;
+    Ok((finished, report.summary))
 }
