@@ -1926,16 +1926,18 @@ async fn settlement_requires_a_receipt_and_preserves_the_sent_seconds_across_ret
         })
         .mount(&server)
         .await;
-    for _ in 0..2 {
+    for attempt in 1..=2 {
         chain.flush_pending_settle().await;
+        assert_eq!(*attempts.lock().unwrap(), attempt);
         assert!(keys::get("live.pending_settle").unwrap().is_some());
         assert_eq!(chain.left(), None);
     }
     chain.flush_pending_settle().await;
-    chain.flush_pending_settle().await;
     assert_eq!(*attempts.lock().unwrap(), 3);
     assert_eq!(chain.left(), Some(998_150));
     assert!(keys::get("live.pending_settle").unwrap().is_none());
+    chain.flush_pending_settle().await;
+    assert_eq!(*attempts.lock().unwrap(), 3);
 }
 
 #[tokio::test]

@@ -3886,3 +3886,26 @@ async fn record_only_preserves_languages_and_never_opens_a_lane_with_an_own_key(
     app.session(|s| s.is_none()).await;
     assert_eq!(app.seen.count("lane.open"), 0);
 }
+
+/// Dropping a `Core` cancels its root supervision tree instead of keeping `hub` alive through
+/// `work`'s cloned result sender, and `Core::stop` waits until every task has exited.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_core_cancels_the_supervision_tree_and_drains_all_tasks() {
+    let _store = STORE.lock().await;
+    hub::nobody();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (core, mut outlet) =
+        zutalk_core::app::hub::Core::start(config(dir.path(), NOWHERE)).expect("core starts");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while outlet.state.now().0 == 0 {
+            outlet.state.next().await.expect("state");
+        }
+    })
+    .await
+    .expect("booted");
+    assert!(!core.running().is_empty());
+    let drained = core.stop();
+    drop(core);
+    tokio::time::timeout(Duration::from_secs(5), drained).await.expect("core drains");
+    assert!(outlet.state.next().await.is_none());
+}
