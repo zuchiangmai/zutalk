@@ -36,7 +36,14 @@ jobs:
           xcrun --find swiftc
           xcrun --find clang++
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
-          cargo fetch --locked
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "regression-macos-${{ env.RUSTUP_TOOLCHAIN }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
       - name: Build desktop UI
         working-directory: ui
         run: |
@@ -50,15 +57,15 @@ jobs:
         with:
           repository: zuchiangmai/pol
           ref: 0d7b34bbd19d6cd6f729164a2478c6f296720a9b
-          path: target/pol
+          path: .ci/pol
           persist-credentials: false
       - name: Check archive, transcription and venue consumers
-        working-directory: target/pol
+        working-directory: .ci/pol
         run: |
           npm ci --no-audit --no-fund
           ./node_modules/.bin/vitest run packages/app-kit/test/tape.test.ts packages/app-kit/test/materials.test.ts packages/app-kit/test/archive.test.ts packages/svc-venue/test/venue-pipeline.test.ts market/archive/test/venue-reel.test.tsx
       - name: Check grant delivery, billing, reservations and refunds
-        working-directory: target/pol
+        working-directory: .ci/pol
         run: ./node_modules/.bin/vitest run packages/svc-zutalk/test packages/svc-kit/test/ai-budget.test.ts packages/svc-kit/test/quota.test.ts packages/svc-quota/test/ai-budget.test.ts
       - name: Verify ZuTalk requests with pol
-        run: node scripts/build/check-pol.mjs target/pol
+        run: node scripts/build/check-pol.mjs .ci/pol

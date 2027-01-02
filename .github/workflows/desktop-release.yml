@@ -34,8 +34,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
+          fetch-depth: ${{ matrix.platform == 'macos' && 0 || 1 }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -43,32 +43,61 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Verify tag and dependencies
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "desktop-${{ matrix.platform }}-${{ matrix.platform == 'macos' && 'universal' || 'x64' }}-release-${{ env.RUSTUP_TOOLCHAIN }}"
+          key: "${{ env.ZUTALK_SERVER }}|${{ env.ZUTALK_ROOMS }}"
+          cache-on-failure: true
+      - name: Restore cached legacy migration helper (zutalk-handover-08)
+        id: handover-cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build/handover/zutalk-handover-08
+          key: handover-08-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.HANDOVER_08_REF }}-${{ hashFiles('scripts/build/build-handover-08.sh') }}
+      - name: Build legacy migration helper (zutalk-handover-08)
+        if: runner.os == 'macOS' && steps.handover-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build/build-handover-08.sh
+      - name: Verify cached legacy migration helper (zutalk-handover-08)
+        if: runner.os == 'macOS' && steps.handover-cache.outputs.cache-hit == 'true'
+        run: |
+          test -x build/handover/zutalk-handover-08
+          codesign --verify --strict build/handover/zutalk-handover-08
+          lipo build/handover/zutalk-handover-08 -verify_arch x86_64
+          lipo build/handover/zutalk-handover-08 -verify_arch arm64
+          lipo -info build/handover/zutalk-handover-08
+      - name: Verify tag, fetch Cargo dependencies, and build/test UI
         run: |
           python scripts/desktop_release.py --check-tag "$GITHUB_REF_NAME"
           python -m unittest discover -s scripts/tests -p 'test_*.py'
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo fetch --locked
           npm ci --prefix ui
           npm run build --prefix ui
           npm test --prefix ui
-      - name: Build universal macOS app with legacy migration helper
+      - name: Build universal macOS app and DMG
         if: runner.os == 'macOS'
         run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          bash scripts/build/build-handover-08.sh
           cd app
           printf '%s\n' '{"build":{"beforeBuildCommand":null},"bundle":{"createUpdaterArtifacts":false,"macOS":{"files":{"Helpers/zutalk-handover-08":"../build/handover/zutalk-handover-08"}}}}' > tauri-ci.json
-          npx --yes --package @tauri-apps/cli@2.13.1 tauri build --ci --target universal-apple-darwin --bundles app,dmg --config tauri-ci.json -- --locked
-          cd ..
+          ../ui/node_modules/.bin/tauri build --ci --target universal-apple-darwin --bundles app,dmg --config tauri-ci.json -- --locked
+      - name: Verify macOS bundle, smoke test, and package artifacts
+        if: runner.os == 'macOS'
+        run: |
           bundle=target/universal-apple-darwin/release/bundle
           test -x "$bundle/macos/ZuTalk.app/Contents/Helpers/zutalk-title"
           test -x "$bundle/macos/ZuTalk.app/Contents/Helpers/zutalk-handover-08"
           codesign --verify --deep --strict "$bundle/macos/ZuTalk.app"
           lipo "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk" -verify_arch x86_64
           lipo "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk" -verify_arch arm64
-          python scripts/validate_desktop_bundle.py "$bundle/macos/ZuTalk.app" --version "${GITHUB_REF_NAME#v}" --smoke --smoke-seconds 10
-          mkdir packages
+          python3 scripts/validate_desktop_bundle.py "$bundle/macos/ZuTalk.app" --version "${GITHUB_REF_NAME#v}" --smoke --smoke-seconds 10
+          mkdir -p packages
           COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf packages/ZuTalk.app.tar.gz -C "$bundle/macos" ZuTalk.app
           tar -tzf packages/ZuTalk.app.tar.gz > "$RUNNER_TEMP/bundle-files.txt"
           if grep -E '(^|/)\._|^__MACOSX/' "$RUNNER_TEMP/bundle-files.txt"; then exit 1; fi
@@ -78,9 +107,9 @@ jobs:
         run: |
           cd app
           printf '%s\n' '{"build":{"beforeBuildCommand":null},"bundle":{"createUpdaterArtifacts":false}}' > tauri-ci.json
-          npx --yes --package @tauri-apps/cli@2.13.1 tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis --config tauri-ci.json -- --locked
+          ../ui/node_modules/.bin/tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis --config tauri-ci.json -- --locked
           cd ..
-          mkdir packages
+          mkdir -p packages
           cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe "packages/ZuTalk_${GITHUB_REF_NAME#v}_x64-setup.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
