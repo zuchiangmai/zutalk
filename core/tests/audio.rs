@@ -33,16 +33,24 @@
 //!    hands out silence instead (macOS does, for the microphone and for a tap).
 //! 7. **Two hours.** `manual_both` for 7200 s with a meeting running. The block count must
 //!    equal the seconds times ten, and every `Restarted` must have a cause you can name.
+//! 8. **Another microphone, chosen while recording.** `ZUTALK_AUDIO_SWITCH=<id>` (empty for
+//!    the default one) chooses that microphone half way through `manual_microphone` or
+//!    `manual_both`. Speak across the switch: no `Restarted`, the timeline keeps its count,
+//!    the peak never falls to zero for a whole second, and the level is the new device's
+//!    from the second after. Try built-in to USB, to a Bluetooth headset and back, an id
+//!    that is not plugged in (the default one must be heard), and `manual_both` with a tone
+//!    playing, whose pitch must not move.
 
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use zutalk_core::capture::audio::{
-    Capture, Feed, Keep, MicAccess, Notice, Open, PUMP_MAIL_MSGS, Pump, Resampler, Ring, STALL_MS,
-    Source, Turner, ZERO_RUN_MS, check_mic_access, devices, mix, offer, zero_run,
+    Capture, Chosen, Downmix, Feed, Keep, MicAccess, Notice, Open, PUMP_MAIL_MSGS, Pump, Resampler,
+    Ring, STALL_MS, Source, Turner, ZERO_RUN_MS, check_mic_access, devices, mix, offer, pick_mic,
+    zero_run,
 };
 use zutalk_core::capture::clock::{BLOCK, Block, Gap, GapPolicy, wall_clock_policy};
 use zutalk_core::capture::codec::{FORMATS, Format};
@@ -925,6 +933,285 @@ fn a_device_that_is_no_longer_the_right_one_is_opened_again() {
     assert!(run.stop().notices.is_empty());
 }
 
+/// The microphones plugged in for the tests of choosing another one while it records, by id;
+/// the first is the system's default one. The person's choice is no fault: the new device is
+/// opened at once, by no clock, with no notice, and the one it replaces is heard until the
+/// new one has reached the pump.
+const PLUGGED: [&str; 3] = ["built-in", "usb", "desk"];
+
+/// A microphone that opens whichever device is chosen, by the rule the real one picks with,
+/// and what the test sees of it: each device opened, the ids they were opened as, how many
+/// were closed. When gated, each open says it has read the choice and waits to be let through,
+/// as a device that takes its time to open.
+struct Mics {
+    chosen: Chosen,
+    opened: mpsc::Receiver<Played>,
+    opened_as: Arc<Mutex<Vec<&'static str>>>,
+    closed: Arc<AtomicUsize>,
+    entered: mpsc::Receiver<()>,
+    through: mpsc::SyncSender<()>,
+}
+
+struct Closing(Arc<AtomicUsize>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+fn mics(gated: bool) -> (Mics, Open) {
+    let chosen = Chosen::default();
+    let (opened_tx, opened) = mpsc::sync_channel(ROOM);
+    let (entered_tx, entered) = mpsc::sync_channel(ROOM);
+    let (through, gate) = mpsc::sync_channel::<()>(ROOM);
+    let (opened_as, closed) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+    let (theirs, names, closes) = (chosen.clone(), opened_as.clone(), closed.clone());
+    let open: Open = Box::new(move |ender, lost| {
+        let there = |id: &str| PLUGGED.iter().copied().find(|plugged| *plugged == id);
+        let picked = pick_mic(theirs.device().as_deref(), there, || PLUGGED.first().copied());
+        let picked = picked.ok_or(End::Retry("test.none"))?;
+        if gated {
+            entered_tx.try_send(()).expect("no room to say an open began");
+            gate.recv_timeout(WAIT).expect("the open was never let through");
+        }
+        let (ring, feed) = Feed::new(16_000, 1, lost.clone())?;
+        names.lock().expect("names").push(picked);
+        opened_tx.try_send(Played { ring, ender: ender.clone() }).expect("no room for a device");
+        let closing = Closing(closes.clone());
+        Ok((
+            feed,
+            Box::new(move || {
+                let _open = &closing;
+                None
+            }) as Keep,
+        ))
+    });
+    (Mics { chosen, opened, opened_as, closed, entered, through }, open)
+}
+
+impl Mics {
+    fn opened_as(&self) -> Vec<&'static str> {
+        self.opened_as.lock().expect("names").clone()
+    }
+
+    /// A capture over this microphone alone, which `choose_mic` changes.
+    fn start(gated: bool) -> (Mics, Run) {
+        let (mics, open) = mics(gated);
+        let mut run = Run::start(vec![open]);
+        run.capture.mic_at(0, mics.chosen.clone());
+        (mics, run)
+    }
+}
+
+impl Run {
+    /// Waits until `n` devices have been closed in all.
+    fn closed(&mut self, mics: &Mics, n: usize) {
+        self.wait("the old device was never let go", |_| {
+            (mics.closed.load(SeqCst) >= n).then_some(())
+        });
+    }
+}
+
+/// What a switch must leave behind: no notice, no fault, nothing waited for.
+fn chosen_not_broken(done: &Stopped, times: usize) {
+    assert!(done.notices.is_empty(), "{:?}", done.notices);
+    let chosen = done.seen.of("capture.source.chosen");
+    assert_eq!(chosen.len(), times, "{chosen:?}");
+    assert!(chosen.iter().all(|e| e.level == Level::Info && e.u64("source") == Some(0)));
+    assert!(done.seen.of("capture.source.broke").is_empty());
+    assert_eq!(done.seen.of("capture.source.open").len(), times + 1);
+    assert_eq!(stat_count(&done.stats, "capture.reopens"), 0);
+    assert_eq!(done.seen.refused(), 0);
+}
+
+#[test]
+fn the_microphone_picked_is_the_named_one_while_it_is_there_else_the_default() {
+    let there = |id: &str| PLUGGED.iter().copied().find(|plugged| *plugged == id);
+    let default = || PLUGGED.first().copied();
+    assert_eq!(pick_mic(Some("usb"), there, default), Some("usb"));
+    assert_eq!(pick_mic(None, there, default), Some("built-in"));
+    assert_eq!(pick_mic(Some("unplugged"), there, default), Some("built-in"));
+    assert_eq!(pick_mic(Some("unplugged"), there, || None), None);
+    assert_eq!(pick_mic(Some("usb"), there, || None), Some("usb"));
+}
+
+/// The clock stands still from the choice to the new device: whatever a backoff would wait
+/// for never comes. Half scale before and a quarter after tell whose sound each block is.
+#[test]
+fn a_microphone_chosen_while_recording_is_opened_at_once_and_the_old_one_let_go() {
+    let (mics, mut run) = Mics::start(false);
+    let mut built_in = run.opened(&mics.opened);
+    run.play(Some(&mut built_in), 400, 0.5);
+    assert_eq!(run.heard.len(), 4);
+    assert!(run.capture.choose_mic(Some("usb".into())));
+    let mut usb = run.opened(&mics.opened);
+    run.closed(&mics, 1);
+    assert!(built_in.ring.is_abandoned(), "the pump still holds the old device's ring");
+    assert_eq!(mics.opened_as(), ["built-in", "usb"]);
+    run.play(Some(&mut usb), 600, 0.25);
+    assert_eq!(mics.closed.load(SeqCst), 1, "the new device was let go");
+    let done = run.stop();
+    chosen_not_broken(&done, 1);
+    assert!(done.seen.of("capture.pad").is_empty(), "the switch left a hole");
+    assert_eq!(stat_count(&done.stats, "capture.padded_ms"), 0);
+    let blocks = blocks(done.heard);
+    unbroken(&blocks);
+    assert_eq!(blocks.len(), 10);
+    assert!(!blocks.iter().any(silent));
+    assert!(blocks[..4].iter().all(|block| block.pcm[BLOCK - 1] == 16_384));
+    assert!(blocks[4..].iter().all(|block| block.pcm[BLOCK - 1] == 8_192));
+}
+
+/// The choice is seen within a tick of real time, whatever the capture's clock says; then the
+/// new device takes a second of that clock to open, and nothing is lost meanwhile.
+#[test]
+fn while_the_chosen_microphone_opens_the_old_one_is_still_heard() {
+    let (mics, mut run) = Mics::start(true);
+    mics.through.send(()).expect("gate");
+    let mut built_in = run.opened(&mics.opened);
+    mics.entered.recv_timeout(WAIT).expect("the first open began");
+    run.play(Some(&mut built_in), 300, 0.5);
+    assert!(run.capture.choose_mic(Some("usb".into())));
+    mics.entered.recv_timeout(WAIT).expect("the chosen device was never opened");
+    run.play(Some(&mut built_in), 1_000, 0.5);
+    assert_eq!(run.heard.len(), 13);
+    assert_eq!(mics.closed.load(SeqCst), 0, "the old device was let go before the new one came");
+    mics.through.send(()).expect("gate");
+    let mut usb = run.opened(&mics.opened);
+    run.closed(&mics, 1);
+    run.play(Some(&mut usb), 700, 0.25);
+    let done = run.stop();
+    chosen_not_broken(&done, 1);
+    assert!(done.seen.of("capture.pad").is_empty(), "the switch left a hole");
+    let blocks = blocks(done.heard);
+    unbroken(&blocks);
+    assert_eq!(blocks.len(), 20);
+    assert!(!blocks.iter().any(silent));
+    assert!(blocks[..13].iter().all(|block| block.pcm[BLOCK - 1] == 16_384));
+    assert!(blocks[13..].iter().all(|block| block.pcm[BLOCK - 1] == 8_192));
+}
+
+#[test]
+fn a_microphone_chosen_while_paused_is_the_one_heard_on_resume() {
+    let (mics, mut run) = Mics::start(false);
+    let mut built_in = run.opened(&mics.opened);
+    run.play(Some(&mut built_in), 300, 0.5);
+    run.capture.pause();
+    run.play(Some(&mut built_in), 200, 0.5);
+    assert!(run.capture.choose_mic(Some("usb".into())));
+    let mut usb = run.opened(&mics.opened);
+    run.closed(&mics, 1);
+    run.play(Some(&mut usb), 400, 0.25);
+    assert_eq!(run.heard.len(), 3, "blocks were delivered while paused");
+    run.capture.resume();
+    run.play(Some(&mut usb), 400, 0.25);
+    let done = run.stop();
+    chosen_not_broken(&done, 1);
+    assert!(done.heard.iter().all(|(_, at)| !(START + 301..START + 900).contains(at)));
+    let blocks = blocks(done.heard);
+    unbroken(&blocks);
+    assert_eq!(blocks.len(), 7);
+    assert!(!blocks.iter().any(silent));
+    assert!(blocks[..3].iter().all(|block| block.pcm[BLOCK - 1] == 16_384));
+    assert!(blocks[3..].iter().all(|block| block.pcm[BLOCK - 1] == 8_192));
+}
+
+/// Chosen a second time, the device that is not there is the choice already made: nothing is
+/// opened for it.
+#[test]
+fn a_chosen_microphone_that_is_not_there_falls_back_to_the_default_one() {
+    let (mics, mut run) = Mics::start(false);
+    let _built_in = run.opened(&mics.opened);
+    assert!(run.capture.choose_mic(Some("usb".into())));
+    let mut usb = run.opened(&mics.opened);
+    run.closed(&mics, 1);
+    run.play(Some(&mut usb), 300, 0.5);
+    assert!(run.capture.choose_mic(Some("unplugged".into())));
+    let mut fallback = run.opened(&mics.opened);
+    run.closed(&mics, 2);
+    assert_eq!(mics.opened_as(), ["built-in", "usb", "built-in"]);
+    run.play(Some(&mut fallback), 300, 0.25);
+    assert!(run.capture.choose_mic(Some("unplugged".into())));
+    run.play(Some(&mut fallback), 400, 0.25);
+    assert!(nothing_from(&mics.opened), "the same choice opened a device again");
+    let done = run.stop();
+    chosen_not_broken(&done, 2);
+    let blocks = blocks(done.heard);
+    unbroken(&blocks);
+    assert_eq!(blocks.len(), 10);
+    assert!(!blocks.iter().any(silent));
+}
+
+/// The second choice comes while the first is still being opened.
+#[test]
+fn two_choices_in_a_row_end_on_the_last_and_let_every_other_device_go() {
+    let (mics, mut run) = Mics::start(true);
+    mics.through.send(()).expect("gate");
+    let mut built_in = run.opened(&mics.opened);
+    mics.entered.recv_timeout(WAIT).expect("the first open began");
+    run.play(Some(&mut built_in), 300, 0.5);
+    assert!(run.capture.choose_mic(Some("usb".into())));
+    mics.entered.recv_timeout(WAIT).expect("the first choice was never opened");
+    assert!(run.capture.choose_mic(Some("desk".into())));
+    run.play(Some(&mut built_in), 200, 0.5);
+    mics.through.send(()).expect("gate");
+    let _usb = run.opened(&mics.opened);
+    mics.entered.recv_timeout(WAIT).expect("the second choice was never opened");
+    mics.through.send(()).expect("gate");
+    let mut desk = run.opened(&mics.opened);
+    run.closed(&mics, 2);
+    assert_eq!(mics.opened_as(), ["built-in", "usb", "desk"]);
+    run.play(Some(&mut desk), 500, 0.25);
+    assert_eq!(mics.closed.load(SeqCst), 2, "the last device chosen was let go");
+    let done = run.stop();
+    chosen_not_broken(&done, 2);
+    let blocks = blocks(done.heard);
+    unbroken(&blocks);
+    assert_eq!(blocks.len(), 10);
+    assert!(!blocks.iter().any(silent));
+    assert!(blocks[5..].iter().all(|block| block.pcm[BLOCK - 1] == 8_192));
+}
+
+/// A quarter second was to be waited after the break. The person does not wait for it.
+#[test]
+fn a_choice_cuts_short_the_wait_after_a_device_broke_and_starts_the_waits_over() {
+    let (mics, mut run) = Mics::start(false);
+    let mut built_in = run.opened(&mics.opened);
+    run.play(Some(&mut built_in), 300, 0.5);
+    built_in.ender.offer(End::Retry("test.unplugged")).expect("ender has room");
+    drop(built_in);
+    assert_eq!(run.notice(), Notice::Restarted("test.unplugged"));
+    run.play(None, 100, 0.0);
+    assert!(nothing_from(&mics.opened), "opened again before the wait was over");
+    assert!(run.capture.choose_mic(Some("usb".into())));
+    let mut usb = run.opened(&mics.opened);
+    assert_eq!(mics.opened_as(), ["built-in", "usb"]);
+    run.play(Some(&mut usb), 600, 0.25);
+    let done = run.stop();
+    assert!(done.notices.is_empty(), "{:?}", done.notices);
+    assert_eq!(stat_count(&done.stats, "capture.reopens"), 1);
+    assert!(done.seen.of("capture.source.chosen").is_empty(), "no device was held to let go");
+    let blocks = blocks(done.heard);
+    unbroken(&blocks);
+    assert_eq!(blocks.len(), 10);
+    assert!(blocks[3..4].iter().all(silent), "the break was not padded");
+    assert!(!blocks[4..].iter().any(silent), "the chosen device was not heard");
+}
+
+#[test]
+fn a_capture_with_no_microphone_of_its_own_refuses_a_choice() {
+    let (tx, rx) = mpsc::sync_channel(ROOM);
+    let mut run = Run::start(vec![device(&tx)]);
+    let mut computer = run.opened(&rx);
+    assert!(!run.capture.choose_mic(Some("usb".into())));
+    run.play(Some(&mut computer), 300, 0.5);
+    assert!(nothing_from(&rx), "a source that is no microphone was opened again");
+    let done = run.stop();
+    assert!(done.seen.of("capture.source.chosen").is_empty());
+    assert_eq!(done.heard.len(), 3);
+}
+
 #[test]
 fn paused_the_clock_stands_still_and_resumed_it_goes_on() {
     let (tx, rx) = mpsc::sync_channel(ROOM);
@@ -1190,7 +1477,17 @@ fn manual(source: Source) {
     )
     .unwrap();
     let (mut count, mut second) = (0usize, Vec::new());
+    let mut switch = std::env::var("ZUTALK_AUDIO_SWITCH").ok();
     while started.elapsed() < Duration::from_secs(seconds) {
+        if started.elapsed() >= Duration::from_secs(seconds / 2)
+            && let Some(id) = switch.take()
+        {
+            let taken = capture.choose_mic(Some(id).filter(|id| !id.is_empty()));
+            println!(
+                "{:>8.1} s  chose another microphone: {taken}",
+                started.elapsed().as_secs_f32()
+            );
+        }
         let Ok(block) = heard.recv_timeout(Duration::from_millis(500)) else { continue };
         assert_eq!(block.t_ms as usize, count * 100, "the timeline has a hole");
         count += 1;
@@ -1231,4 +1528,154 @@ fn manual_devices() {
     for device in devices() {
         println!("{}  {}  {}", if device.default { "*" } else { " " }, device.id, device.name);
     }
+}
+
+/// Builds interleaved multichannel frames carrying a 1 kHz sine wave on `active_channels`
+/// at `amplitude` and silence on all other channels.
+fn multichannel_sine(
+    channels: usize,
+    frames: usize,
+    rate: u32,
+    amplitude: f32,
+    active_channels: &[usize],
+) -> Vec<f32> {
+    (0..frames)
+        .flat_map(|frame| {
+            let tone = amplitude * (TAU * 1000.0 * frame as f32 / rate as f32).sin();
+            (0..channels).map(move |ch| if active_channels.contains(&ch) { tone } else { 0.0 })
+        })
+        .collect()
+}
+
+/// Identical stereo and multichannel signals downmix identically to a simple average.
+#[test]
+fn power_weighted_downmix_matches_simple_average_for_identical_stereo() {
+    let rate = 48_000;
+    let frames = 960;
+    let mut downmix = Downmix::new(2, rate);
+    assert_eq!(downmix.channels(), 2);
+    for _ in 0..4 {
+        let interleaved = multichannel_sine(2, frames, rate, 0.35, &[0, 1]);
+        let mono = downmix.mix(&interleaved);
+        assert_eq!(mono.len(), frames);
+        for (index, &sample) in mono.iter().enumerate() {
+            let avg = 0.5 * (interleaved[index * 2] + interleaved[index * 2 + 1]);
+            assert!((sample - avg).abs() < 1e-5, "frame {index}: {sample} vs {avg}");
+        }
+    }
+}
+
+/// A single active input on a 2-channel or 6-channel interface keeps its full level without
+/// the 1/N attenuation of a simple average.
+#[test]
+fn power_weighted_downmix_preserves_single_active_channel_level() {
+    let rate = 48_000;
+    let frames = 960;
+    let amplitude = 0.4;
+    let expected_rms = amplitude / 2.0_f32.sqrt();
+
+    for (channels, active) in [(1usize, 0usize), (2, 0), (6, 2)] {
+        let mut downmix = Downmix::new(channels, rate);
+        let interleaved = multichannel_sine(channels, frames, rate, amplitude, &[active]);
+        let mut mono = Vec::new();
+        for _ in 0..4 {
+            mono = downmix.mix(&interleaved);
+        }
+        assert_eq!(mono.len(), frames);
+        let rms = (mono.iter().map(|&s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
+        assert!(
+            (rms - expected_rms).abs() < 1e-3,
+            "{channels}ch single active rms={rms}, expected {expected_rms}"
+        );
+        if channels > 1 {
+            assert!(downmix.weights()[active] > 0.999);
+        }
+    }
+}
+
+/// Convex weights (non-negative, summing to 1) ensure full-scale multichannel audio never clips
+/// even as active channels switch or carry unequal amplitudes.
+#[test]
+fn power_weighted_downmix_never_clips_full_scale_inputs() {
+    let rate = 48_000;
+    let frames = 480;
+    let mut downmix = Downmix::new(6, rate);
+    let patterns: [&[usize]; 5] = [&[0], &[0, 1, 2, 3, 4, 5], &[3, 5], &[1], &[0, 2, 4]];
+    for active in patterns {
+        let interleaved: Vec<f32> = (0..frames)
+            .flat_map(|frame| {
+                let sign = if frame % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+                (0..6).map(move |ch| if active.contains(&ch) { sign } else { 0.0 })
+            })
+            .collect();
+        let mono = downmix.mix(&interleaved);
+        assert_eq!(mono.len(), frames);
+        for &sample in &mono {
+            assert!(sample.abs() <= 1.0 + 1e-6, "clipped sample {sample}");
+        }
+        let weight_sum: f32 = downmix.weights().iter().sum();
+        assert!((weight_sum - 1.0).abs() < 1e-5, "weights sum to {weight_sum}");
+        assert!(downmix.weights().iter().all(|&w| w >= 0.0));
+    }
+}
+
+/// Silence falls back to equal weights, a voice holds its weight across a short pause,
+/// and a trailing partial frame is dropped cleanly.
+#[test]
+fn power_weighted_downmix_handles_silence_pauses_and_partial_frames() {
+    let rate = 48_000;
+    let mut silent = Downmix::new(4, rate);
+    let out = silent.mix(&[0.0_f32; 4 * 64]);
+    assert!(out.iter().all(|&s| s == 0.0));
+    assert!(silent.weights().iter().all(|&w| (w - 0.25).abs() < 1e-5));
+
+    let mut voice = Downmix::new(4, rate);
+    let active = multichannel_sine(4, 480, rate, 0.3, &[0]);
+    voice.mix(&active);
+    let hiss: Vec<f32> = (0..480)
+        .flat_map(|f| {
+            let v = if f % 2 == 0 { 0.001_f32 } else { -0.001_f32 };
+            [v, v, v, v]
+        })
+        .collect();
+    for _ in 0..30 {
+        voice.mix(&hiss);
+    }
+    assert!(voice.weights()[0] > 0.9, "voice lost weight during pause: {:?}", voice.weights());
+
+    let mut stereo = Downmix::new(2, rate);
+    assert!(stereo.mix(&[0.5_f32]).is_empty());
+    assert_eq!(stereo.mix(&[0.5_f32, 0.5, 0.5]), vec![0.5]);
+}
+
+/// End-to-end through `Pump::step`, a 6-channel audio interface with a microphone only on
+/// channel 2 delivers full-level 16 kHz PCM blocks without 1/6 attenuation.
+#[test]
+fn pump_downmixes_six_channel_single_active_input_without_attenuation() {
+    let mut script = Script::new(1);
+    let rate = 48_000;
+    let channels = 6u16;
+    let (mut ring, feed) = Feed::new(rate, channels, detached_lost()).unwrap();
+    script.pump.attach(0, feed, script.now);
+    let mut played = 0u64;
+    script.run(1_000, |_| {
+        let frames = rate as u64 * 20 / 1_000;
+        let samples: Vec<f32> = (played..played + frames)
+            .flat_map(|n| {
+                let tone = 0.5 * (TAU * 1000.0 * n as f32 / rate as f32).sin();
+                (0..channels).map(move |ch| if ch == 2 { tone } else { 0.0 })
+            })
+            .collect();
+        played += frames;
+        offer(&mut ring, samples.into_iter());
+    });
+    assert!(script.out.len() >= 8);
+    let steady = script.out.last().unwrap();
+    let level = zutalk_core::app::proto::Level::of(&steady.pcm);
+    let expected_rms = (0.5 * 32_768.0 / 2.0_f64.sqrt()) as u16;
+    assert!(
+        level.rms.abs_diff(expected_rms) < 400,
+        "expected ~{expected_rms} RMS on single-channel 6ch input, got {}",
+        level.rms
+    );
 }

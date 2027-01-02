@@ -1,7 +1,7 @@
 import { waveLevel } from '../bus/monitor';
 import { recordingProblem } from './LiveControls';
-import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
-import { useId, useState, type ReactNode } from 'react';
+import { VoiceWave, useFreshLevel, type WaveStage } from '../ds/VoiceWave';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import type { Progress } from '$proto/Progress';
 import type { Session } from '$proto/Session';
 import type { Setup } from '$proto/Setup';
@@ -112,11 +112,35 @@ function HomeInput({ session, phase }: { session: Session | null; phase: State['
   const input = useSource(meterSource);
   const venueLevel = useSource(levelSource);
   const water = useSource(waterSource);
+  const problem = session ? recordingProblem(water) : null;
+  const paused = session ? session.status.is === 'Paused' : phase === 'Paused' || phase === 'Quiet' || phase === 'Off';
+  const captured = session ? !paused && (input?.sampled ?? (input?.at ?? 0) > 0) : phase === 'Capturing';
   const enabled = session
-    ? session.status.is !== 'Paused' && !!input?.sampled && !recordingProblem(water)?.inputStopped
+    ? !paused && captured && !problem?.inputStopped
     : phase === 'Capturing' || phase === 'Armed';
   const fresh = useFreshLevel(session ? (input?.at ?? 0) : venueLevel, enabled);
-  return <VoiceWave size="button" active={fresh} level={waveLevel(session ? (input?.rms ?? 0) : venueLevel.rms)} />;
+  const stage: WaveStage = paused
+    ? 'paused'
+    : problem?.kind === 'audio'
+      ? 'failed'
+      : session
+        ? !captured
+          ? 'connecting'
+          : 'recording'
+        : phase === 'Armed' && !fresh
+          ? 'connecting'
+          : 'recording';
+  const rawSub = session ? input?.subRms : venueLevel.sub_rms;
+  const subLevels = useMemo(() => rawSub?.map(waveLevel), [rawSub]);
+  return (
+    <VoiceWave
+      size="button"
+      stage={stage}
+      active={fresh}
+      level={waveLevel(session ? (input?.rms ?? 0) : venueLevel.rms)}
+      subLevels={subLevels}
+    />
+  );
 }
 
 /** Pure props Home screen (Main.dc.html): single primary Start button, next-recording setup, topics, import, 0.8 migration. */
@@ -376,7 +400,8 @@ export function HomeView({
           )}
         </SetupPanel>
 
-        <AudioInputMenu showLabel setup={setup} devices={devices} onSetup={onSetup}
+        <AudioInputMenu showLabel setup={setup} devices={devices}
+          systemAudio={state.system_audio} onSetup={onSetup}
           onRefreshDevices={onRefreshDevices} open={panel === 'audio'}
           onOpenChange={open => { setPicker(null); setPanel(open ? 'audio' : null); }} />
 

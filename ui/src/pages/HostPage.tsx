@@ -192,7 +192,7 @@ export function HostView({
           disabled={recording || host.is === 'Arming'}
           onClick={onStart}
         >
-          <VoiceWave size="button" artwork />
+          <VoiceWave size="button" artwork={host.is !== 'Arming'} stage={host.is === 'Arming' ? 'connecting' : 'recording'} />
         </button>
         <div className="stage-t">{t('host.start')}</div>
 
@@ -407,6 +407,7 @@ export function HostView({
                 <AudioInputMenu
                   setup={setup}
                   devices={devices}
+                  systemAudio={state.system_audio}
                   onSetup={onSetup}
                   onRefreshDevices={onRefreshDevices}
                   onOpen={() => setLangPicker(null)}

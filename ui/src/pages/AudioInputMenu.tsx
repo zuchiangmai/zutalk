@@ -11,15 +11,17 @@ export type AudioInputChoice =
   | { kind: 'both'; id: 'mode:both'; deviceId: string | null; label: string; active: boolean }
   | { kind: 'system'; id: 'mode:system'; label: string; active: boolean };
 
+type Input = Pick<Setup, 'sound' | 'device'>;
+
 /** Resolves the connected hardware microphone selected in setup, or null when following default or unplugged. */
-export function resolveConnectedDevice(setup: Setup, devices: readonly Device[]): Device | null {
+export function resolveConnectedDevice(setup: Input, devices: readonly Device[]): Device | null {
   if (!setup.device) return null;
   return devices.find((dev) => dev.id === setup.device) ?? null;
 }
 
 /** Resolves the summary text and muted-mic warning state shown on the closed audio input trigger. */
 export function resolveAudioInputTrigger(
-  setup: Setup,
+  setup: Input,
   devices: readonly Device[],
 ): { label: string; micMuted: boolean } {
   const defaultDevice = devices.find((dev) => dev.default) ?? null;
@@ -42,10 +44,11 @@ export function resolveAudioInputTrigger(
   };
 }
 
-/** Builds the upper hardware microphone items and lower online-meeting / computer-audio items. */
+/** Builds the upper hardware microphone items and, when the system can capture computer audio, the lower online-meeting items. */
 export function buildAudioInputChoices(
-  setup: Setup,
+  setup: Input,
   devices: readonly Device[],
+  systemAudio: boolean,
   t: typeof import('../bus').t = translate,
 ): { microphones: AudioInputChoice[]; computerModes: AudioInputChoice[] } {
   const defaultDevice = devices.find((dev) => dev.default) ?? null;
@@ -70,7 +73,7 @@ export function buildAudioInputChoices(
     })),
   ];
 
-  const computerModes: AudioInputChoice[] = [
+  const computerModes: AudioInputChoice[] = !systemAudio ? [] : [
     {
       kind: 'both',
       id: 'mode:both',
@@ -106,6 +109,7 @@ export function applyAudioInputChoice(setup: Setup, choice: AudioInputChoice): S
 export type AudioInputMenuProps = {
   setup: Setup;
   devices: readonly Device[];
+  systemAudio: boolean;
   disabled?: boolean;
   showLabel?: boolean;
   open?: boolean;
@@ -119,6 +123,7 @@ export type AudioInputMenuProps = {
 export function AudioInputMenu({
   setup,
   devices,
+  systemAudio,
   disabled = false,
   showLabel = false,
   open: controlledOpen,
@@ -144,7 +149,7 @@ export function AudioInputMenu({
   }, [open, wrapRef]);
 
   const { label, micMuted } = resolveAudioInputTrigger(setup, devices);
-  const { microphones, computerModes } = buildAudioInputChoices(setup, devices);
+  const { microphones, computerModes } = buildAudioInputChoices(setup, devices, systemAudio);
 
   const toggleOpen = () => {
     const next = !open;
@@ -206,6 +211,9 @@ export function AudioInputMenu({
             </button>
           ))}
           <hr />
+          {!systemAudio && (
+            <p className="audio-menu-note" role="note">{t('audio.system_unavailable')}</p>
+          )}
           {computerModes.map((choice) => (
             <button
               key={choice.id}

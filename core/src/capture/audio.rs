@@ -9,8 +9,13 @@
 //! again. A stop waits for the pump, and for no device.
 
 mod file;
+mod os;
 
 pub use file::decode_file;
+pub use os::{
+    HOST_OS, Os, OsVersion, SYSTEM_AUDIO_NEEDS, SYSTEM_AUDIO_UNSUPPORTED, SystemAudioNeed,
+    os_version, parse_os_version, system_audio_supported,
+};
 
 use crate::capture::clock::{BLOCK, Block, Clock, GapPolicy, RATE, Span, Wide, wall_ms};
 use crate::capture::codec::Format;
@@ -21,6 +26,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::{Fft, FixedSync, Resampler as _, audioadapter_buffers::direct::InterleavedSlice};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
 use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 use zutalk_log::{error, info, warn};
 
@@ -180,6 +186,41 @@ pub enum Notice {
     Ended,
 }
 
+/// The microphone a capture should be holding, which the person may change while it records:
+/// a device id from `devices()`, or `None` for the system's default one. A source reads it on
+/// its own thread when it opens its device, never in an audio callback.
+#[derive(Clone, Default)]
+pub struct Chosen(Arc<Mutex<Option<String>>>);
+
+impl Chosen {
+    pub fn new(device: Option<String>) -> Self {
+        Self(Arc::new(Mutex::new(device)))
+    }
+
+    /// The device wanted now.
+    pub fn device(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Replaces the choice. `false`: it already was this one.
+    fn replace(&self, device: Option<String>) -> bool {
+        let mut chosen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = *chosen != device;
+        *chosen = device;
+        changed
+    }
+}
+
+/// The device a microphone choice opens: the one named while it is there, else the default
+/// one, so that a device unplugged or never there is not a recording of nothing.
+pub fn pick_mic<D>(
+    wanted: Option<&str>,
+    named: impl FnOnce(&str) -> Option<D>,
+    default: impl FnOnce() -> Option<D>,
+) -> Option<D> {
+    wanted.and_then(named).or_else(default)
+}
+
 /// An open device, asked once a second why it must be opened again; dropped, it closes. It
 /// lives and dies on its source's thread.
 pub type Keep = Box<dyn FnMut() -> Option<&'static str>>;
@@ -202,6 +243,111 @@ impl Ring {
     }
 }
 
+/// Release time constant for multichannel power-weighted downmix so a voice keeps its weight
+/// across short pauses between words.
+const DOWNMIX_RELEASE_MS: u64 = 500;
+/// Total channel power floor (~-120 dBFS) below which downmix weights fall back to equal 1/N.
+const DOWNMIX_SILENT_POWER: f32 = 1e-12;
+
+/// Folds a multichannel interleaved stream to mono by weighting each channel by its share of
+/// tracked power: identical channels average equally, a lone live channel keeps full level,
+/// and convex weights (`>= 0`, summing to `1`) prevent clipping.
+pub struct Downmix {
+    channels: usize,
+    sample_rate_hz: f32,
+    levels: Vec<f32>,
+    weights: Vec<f32>,
+    scratch: Vec<f32>,
+}
+
+impl Downmix {
+    /// Creates a downmixer for `channels` interleaved channels at `sample_rate_hz`.
+    pub fn new(channels: usize, sample_rate_hz: u32) -> Self {
+        let channels = channels.max(1);
+        Self {
+            channels,
+            sample_rate_hz: sample_rate_hz.max(1) as f32,
+            levels: vec![0.0; channels],
+            weights: vec![1.0 / channels as f32; channels],
+            scratch: vec![0.0; channels],
+        }
+    }
+
+    /// Number of interleaved input channels handled by this downmixer.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Current per-channel mix weights after the latest processed chunk.
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+
+    /// Mixes interleaved `samples` into `out`, gliding smoothly from the previous chunk's weights
+    /// to the new power-share weights; any trailing partial frame is ignored.
+    pub fn mix_into(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        let channels = self.channels;
+        let frames = samples.len() / channels;
+        if frames == 0 {
+            return;
+        }
+        if channels == 1 {
+            out.extend_from_slice(&samples[..frames]);
+            return;
+        }
+        self.measure(samples, frames);
+        let step = 1.0 / frames as f32;
+        out.reserve(frames);
+        for frame in 0..frames {
+            let along = (frame + 1) as f32 * step;
+            let base = frame * channels;
+            let mut sum = 0.0_f32;
+            for channel in 0..channels {
+                let from = self.weights[channel];
+                let to = self.scratch[channel];
+                sum += samples[base + channel] * (from + (to - from) * along);
+            }
+            out.push(sum);
+        }
+        std::mem::swap(&mut self.weights, &mut self.scratch);
+    }
+
+    /// Mixes interleaved `samples` to mono and returns the resulting samples.
+    pub fn mix(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(samples.len() / self.channels);
+        self.mix_into(samples, &mut out);
+        out
+    }
+
+    fn measure(&mut self, samples: &[f32], frames: usize) {
+        let channels = self.channels;
+        self.scratch.fill(0.0);
+        for frame in 0..frames {
+            let base = frame * channels;
+            for (channel, power) in self.scratch.iter_mut().enumerate() {
+                let value = samples[base + channel];
+                *power += value * value;
+            }
+        }
+        let release_frames = self.sample_rate_hz * (DOWNMIX_RELEASE_MS as f32 / 1_000.0);
+        let release = 1.0 - (-(frames as f32) / release_frames).exp();
+        for (level, power) in self.levels.iter_mut().zip(&self.scratch) {
+            let mean_power = *power / frames as f32;
+            *level = if mean_power >= *level {
+                mean_power
+            } else {
+                *level + release * (mean_power - *level)
+            };
+        }
+        let total: f32 = self.levels.iter().sum();
+        let equal = 1.0 / channels as f32;
+        for (weight, level) in self.scratch.iter_mut().zip(&self.levels) {
+            *weight = if total > DOWNMIX_SILENT_POWER { *level / total } else { equal };
+        }
+    }
+}
+
 /// An opened device as the pump sees it: interleaved samples in a ring of `RING_MS`. A
 /// loopback sends nothing while nothing plays: it is not `steady`.
 pub struct Feed {
@@ -209,6 +355,7 @@ pub struct Feed {
     lost: Arc<AtomicU64>,
     channels: usize,
     rate: u32,
+    downmix: Downmix,
     resampler: Resampler,
     pub steady: bool,
 }
@@ -228,6 +375,7 @@ impl Feed {
                 lost: source_lost,
                 channels: channels as usize,
                 rate,
+                downmix: Downmix::new(channels as usize, rate),
                 resampler,
                 steady: true,
             },
@@ -444,10 +592,8 @@ impl Pump {
                 input.rebuilds = if deaf { input.rebuilds } else { 0 };
                 input.heard_ms = now;
             }
-            let mono: Vec<f32> = raw
-                .chunks_exact(feed.channels)
-                .map(|f| f.iter().sum::<f32>() / f.len() as f32)
-                .collect();
+            let mut mono = Vec::new();
+            feed.downmix.mix_into(&raw, &mut mono);
             match &mut input.wide {
                 Some(WideInput { up: Some(up), samples, .. }) => up.push_float(&mono, samples),
                 _ => feed.resampler.push(&mono, &mut input.pcm),
@@ -569,22 +715,24 @@ impl Input {
     }
 }
 
-/// A microphone by id, or the default one; with `output`, what the default output plays. In
-/// the format the device runs at, so nothing else using it is disturbed. A device that would
-/// no longer be the one picked (plugged in, unplugged, default changed) is opened again.
-fn cpal_source(output: bool, wanted: Option<String>) -> Open {
+/// The chosen microphone by id, or the default one when none is named or the named one is
+/// not there; with `output`, what the default output plays. In the format the device runs
+/// at, so nothing else using it is disturbed. A device that would no longer be the one picked
+/// for the choice it was opened with (plugged in, unplugged, default changed) is opened again.
+fn cpal_source(output: bool, chosen: Chosen) -> Open {
     let code = move |n: usize| CODES[output as usize][n];
     Box::new(move |ender, lost| {
         if !output {
             ensure_mic_access()?;
         }
-        let wanted = wanted.clone();
+        let wanted = chosen.device();
         let pick = move |host: &cpal::Host| match output {
             true => host.default_output_device(),
-            false => {
-                let named = wanted.as_deref().and_then(|id| host.device_by_id(&id.parse().ok()?));
-                named.or_else(|| host.default_input_device())
-            }
+            false => pick_mic(
+                wanted.as_deref(),
+                |id| host.device_by_id(&id.parse().ok()?),
+                || host.default_input_device(),
+            ),
         };
         let host = cpal::default_host();
         let device = pick(&host).ok_or(End::Retry(code(0)))?;
@@ -645,7 +793,9 @@ fn deliver(tx: &ThreadTx<Msg>, mut msg: Msg, over: &AtomicBool) -> bool {
 }
 
 /// One source's own thread: its device is opened, held and closed here and nowhere else. It
-/// ends once the pump is `over`, or when opening again cannot help.
+/// ends once the pump is `over`, or when opening again cannot help. A new `turn` is the person
+/// choosing another device: it is opened at once, with no wait and no notice, and the one it
+/// replaces stays open and heard until the new one has reached the pump.
 fn hold(
     i: usize,
     mut open: Open,
@@ -653,12 +803,19 @@ fn hold(
     tx: &ThreadTx<Msg>,
     stats: &Stats,
     over: &AtomicBool,
+    turn: &AtomicU64,
 ) {
     let reopens = stats.counter("capture.reopens");
     let lost = stats.counter("capture.ring.lost_samples");
     let (mut backoff, mut due) = (Backoff::default(), 0);
     let mut told_retry: Option<&'static str> = None;
+    let mut taken = turn.load(Relaxed);
+    let mut replaced: Option<Keep> = None;
     while !over.load(Relaxed) {
+        let asked = turn.load(Relaxed);
+        if asked != taken {
+            (taken, due, backoff, told_retry) = (asked, 0, Backoff::default(), None);
+        }
         if now_ms() < due {
             thread::sleep(Duration::from_millis(TICK_MS));
             continue;
@@ -667,21 +824,27 @@ fn hold(
         let (opened, (ender, ended)) =
             (now_ms(), queue::threads(stats, "capture.ended", ENDED_MSGS, Full::Drop));
         let (end, device) = match open(&ender, &lost) {
-            Err(end) => (Some(end), None),
+            Err(end) => (Some(Gone::Broke(end)), None),
             Ok((feed, mut keep)) => {
                 let open_ms = started.elapsed().as_millis() as u64;
                 if !over.load(Relaxed) {
                     info!("capture.source.open", source = i, ms = open_ms);
                 }
                 if deliver(tx, Msg::Feed(i, Box::new(feed), ender), over) {
-                    (held(&ended, &mut keep, opened, now_ms, over), Some(keep))
+                    drop(replaced.take());
+                    (held(&ended, &mut keep, opened, now_ms, over, (turn, taken)), Some(keep))
                 } else {
                     (None, Some(keep))
                 }
             }
         };
         let notice = match end {
-            Some(End::Retry(why)) => {
+            Some(Gone::Chosen) => {
+                info!("capture.source.chosen", source = i);
+                replaced = device;
+                continue;
+            }
+            Some(Gone::Broke(End::Retry(why))) => {
                 let ran_ms = now_ms().saturating_sub(opened);
                 if ran_ms >= Backoff::HEALTHY_MS {
                     told_retry = None;
@@ -697,7 +860,7 @@ fn hold(
                     Some(Notice::Restarted(why))
                 }
             }
-            Some(End::Fatal(why)) => {
+            Some(Gone::Broke(End::Fatal(why))) => {
                 error!("capture.source.ended", source = i, why = why);
                 Some(Notice::Fatal(why))
             }
@@ -710,28 +873,41 @@ fn hold(
             return;
         }
         drop(device);
+        drop(replaced.take());
     }
 }
 
+/// Why a source's thread lets go of the device it holds: it broke, or the person chose
+/// another one, which is no fault and waits for nothing.
+enum Gone {
+    Broke(End),
+    Chosen,
+}
+
 /// Holds a device opened at `looked` until it must be opened again; `None` once the pump is
-/// over.
+/// over. `chosen` is the source's turn counter and the turn this device was opened for: a
+/// new turn is seen within a `TICK_MS`.
 fn held(
     ended: &ThreadRx<End>,
     keep: &mut Keep,
     mut looked: u64,
     now_ms: &dyn Fn() -> u64,
     over: &AtomicBool,
-) -> Option<End> {
+    chosen: (&AtomicU64, u64),
+) -> Option<Gone> {
     loop {
         match ended.recv_timeout(Duration::from_millis(TICK_MS)) {
-            Ok(end) => return Some(end),
+            Ok(end) => return Some(Gone::Broke(end)),
             Err(RecvTimeoutError::Timeout) if !over.load(Relaxed) => {}
             Err(_) => return None,
+        }
+        if chosen.0.load(Relaxed) != chosen.1 {
+            return Some(Gone::Chosen);
         }
         if now_ms() >= looked + LOOK_MS {
             looked = now_ms();
             if let Some(why) = keep() {
-                return Some(End::Retry(why));
+                return Some(Gone::Broke(End::Retry(why)));
             }
         }
     }
@@ -856,6 +1032,12 @@ impl Drop for Turner {
 pub trait Hearing: Send {
     fn pause(&self);
     fn resume(&self);
+
+    /// The person chose another microphone while this runs. `false`: this capture has no
+    /// microphone it can change, and carries on as it was.
+    fn choose_mic(&self, _device: Option<String>) -> bool {
+        false
+    }
 }
 
 /// Receives 100 ms blocks in order on the capture's clock.
@@ -879,6 +1061,8 @@ pub struct Capture {
     stop: Arc<AtomicBool>,
     now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     thread: Option<thread::JoinHandle<()>>,
+    turns: Vec<Arc<AtomicU64>>,
+    mic: Option<(usize, Chosen)>,
 }
 
 impl Capture {
@@ -893,10 +1077,17 @@ impl Capture {
         sink: impl FnMut(Block) + Send + 'static,
         notice: impl FnMut(Notice) + Send + 'static,
     ) -> Result<Capture, End> {
-        let opens = match source {
-            Source::Mic { device } => vec![cpal_source(false, device)],
-            Source::System => vec![cpal_source(true, None)],
-            Source::Both { device } => vec![cpal_source(false, device), cpal_source(true, None)],
+        let system = || cpal_source(true, Chosen::default());
+        let (opens, chosen) = match source {
+            Source::Mic { device } => {
+                let chosen = Chosen::new(device);
+                (vec![cpal_source(false, chosen.clone())], Some(chosen))
+            }
+            Source::System => (vec![system()], None),
+            Source::Both { device } => {
+                let chosen = Chosen::new(device);
+                (vec![cpal_source(false, chosen.clone()), system()], Some(chosen))
+            }
             Source::File(path) => {
                 let decoder = file::Decoder::open(&path)?;
                 let (tx, rx) = queue::threads(stats, "capture.file", FILE_MAIL_MSGS, Full::Drop);
@@ -905,12 +1096,22 @@ impl Capture {
                 let thread = supervise::thread("capture.file", move || {
                     file::run(decoder, &rx, &stop_file, sink, notice);
                 });
-                return Ok(Capture { tx, stop, now_ms: Arc::new(wall_ms), thread: Some(thread) });
+                return Ok(Capture {
+                    tx,
+                    stop,
+                    now_ms: Arc::new(wall_ms),
+                    thread: Some(thread),
+                    turns: Vec::new(),
+                    mic: None,
+                });
             }
         };
         let wide = format.wide().then_some(format.rate_hz);
         let (mut capture, turner) =
             Self::by_hand_at(opens, policy, wide, stats, wall_ms, sink, notice);
+        if let Some(chosen) = chosen {
+            capture.mic_at(0, chosen);
+        }
         capture.turn_on(turner);
         Ok(capture)
     }
@@ -965,13 +1166,14 @@ impl Capture {
         let drop_tx = tx.with(Full::Drop);
         let count = opens.len();
         let (pump, enders) = (Pump::at(count, policy, wide_hz), vec![None; count]);
+        let turns: Vec<_> = (0..count).map(|_| Arc::new(AtomicU64::new(0))).collect();
         for (i, open) in opens.into_iter().enumerate() {
-            let (now_ms, tx, stats, over) =
-                (now_ms.clone(), tx.clone(), stats.clone(), over.clone());
+            let (now_ms, tx, stats, over, turn) =
+                (now_ms.clone(), tx.clone(), stats.clone(), over.clone(), turns[i].clone());
             let name = SOURCE_THREADS.get(i).copied().unwrap_or("capture.source.extra");
             // Not joined: a device call can hang in the OS, and stop must never wait on it; the
             // thread watches `over` and exits on its own.
-            supervise::thread(name, move || hold(i, open, &*now_ms, &tx, &stats, &over));
+            supervise::thread(name, move || hold(i, open, &*now_ms, &tx, &stats, &over, &turn));
         }
         let turner = Turner {
             pump,
@@ -990,7 +1192,29 @@ impl Capture {
             blocks: Vec::new(),
             rebuild: Vec::new(),
         };
-        (Capture { tx: drop_tx, stop, now_ms, thread: None }, turner)
+        (Capture { tx: drop_tx, stop, now_ms, thread: None, turns, mic: None }, turner)
+    }
+
+    /// Says which source is the microphone `choose_mic` changes: the one in `slot`, whose
+    /// `Open` reads `chosen` each time it opens.
+    pub fn mic_at(&mut self, slot: usize, chosen: Chosen) {
+        self.mic = Some((slot, chosen));
+    }
+
+    /// The person chose another microphone: the source that holds one opens it at once and
+    /// lets the old one go when the new one is heard; the other sources are left alone.
+    /// Choosing the one already chosen changes nothing. `false`: no source here has a
+    /// microphone to change (computer sound alone, or a file).
+    pub fn choose_mic(&self, device: Option<String>) -> bool {
+        let Some((chosen, turn)) =
+            self.mic.as_ref().and_then(|(slot, chosen)| Some((chosen, self.turns.get(*slot)?)))
+        else {
+            return false;
+        };
+        if chosen.replace(device) {
+            turn.fetch_add(1, Relaxed);
+        }
+        true
     }
 
     /// Paused, the sources stay open, nothing is delivered, and the clock stands from now.
@@ -1013,6 +1237,10 @@ impl Hearing for Capture {
 
     fn resume(&self) {
         Capture::resume(self);
+    }
+
+    fn choose_mic(&self, device: Option<String>) -> bool {
+        Capture::choose_mic(self, device)
     }
 }
 

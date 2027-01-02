@@ -2,6 +2,7 @@
 
 /**
  * Peak and RMS amplitude of the latest 100 ms audio block, or zero while paused or idle.
- * Recording blocks include their end on the capture clock. Idle and venue meters omit it.
+ * Recording blocks include their end on the capture clock and five 20 ms subframe RMS values.
+ * Idle and venue meters omit `at_ms`.
  */
-export type Level = { peak: number, rms: number, at_ms?: number, };
+export type Level = { peak: number, rms: number, at_ms?: number, sub_rms?: [number, number, number, number, number], };

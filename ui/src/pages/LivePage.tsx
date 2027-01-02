@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import type { Column } from '$proto/Column';
+import type { Setup } from '$proto/Setup';
 import type { Frame } from '$proto/Frame';
 import type { HostState } from '$proto/HostState';
 import type { Level } from '$proto/Level';
@@ -17,6 +18,7 @@ import {
   isRtlLang,
   langName,
   meterSource,
+  recordingInputSource,
   openIdentitySheet,
   say,
   send,
@@ -41,7 +43,8 @@ import { shortenAudienceLink } from './HostPage';
 import { CaptionAlerts, LiveCaptions } from './LiveCaptions';
 import { resolveAudioInputTrigger } from './AudioInputMenu';
 import { RecordingMonitor } from './RecordingMonitor';
-import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
+import type { AudioInputControl } from './RecordingInput';
+import { VoiceWave, useFreshLevel, type WaveStage } from '../ds/VoiceWave';
 import { waveLevel, levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
 export { LEVEL_BARS_COUNT, levelBarHeights } from '../bus/monitor';
 
@@ -138,6 +141,7 @@ export type LiveViewProps = {
   reading?: MeterReading | null;
   device?: string;
   system?: boolean;
+  audioInput?: AudioInputControl;
   notes: readonly Note[];
   elapsedMs: number;
   captionsOpen: boolean;
@@ -176,6 +180,7 @@ export function LiveView({
   reading,
   device = t('device.default'),
   system = false,
+  audioInput,
   notes,
   elapsedMs,
   captionsOpen,
@@ -223,10 +228,20 @@ export function LiveView({
   const input = reading ?? {
     bars: levelBarHeights(level, paused), quiet: !!level.at_ms && level.rms <= QUIET_RMS,
     at: level.at_ms ?? 0, review: false, rms: paused ? 0 : level.rms,
+    subRms: paused ? undefined : level.sub_rms,
   };
   const captured = !paused && (input.sampled ?? input.at > 0);
   const sampled = useFreshLevel(input.at, captured && !audioProblem?.inputStopped);
+  const connecting = !paused && !audioProblem && !captured;
   const recording = sampled && !audioProblem;
+  const waveStage: WaveStage = paused
+    ? 'paused'
+    : audioProblem?.kind === 'audio'
+      ? 'failed'
+      : connecting
+        ? 'connecting'
+        : 'recording';
+  const subLevels = useMemo(() => input.subRms?.map(waveLevel), [input.subRms]);
   const review = session.status.is === 'Recording' && input.review;
   const noteFrame = audioOnly || review ? null : frame;
 
@@ -269,7 +284,7 @@ export function LiveView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [noteFrame, elapsedMs, onAddNote]);
 
-  const columns = frame?.columns ?? [];
+  const columns = frame?.columns ?? NO_COLUMNS;
   const showAlerts = !paused && !audioOnly && columns.some(c => c.health.is !== 'Live');
   const monitorStatus: Session['status'] = showAlerts && session.status.is === 'Recording'
     ? { is: 'Behind' } : session.status;
@@ -470,7 +485,14 @@ export function LiveView({
         <div className="left live-stage" style={liveStageStyle}>
           <div ref={scrollRef} className="live-scroll" onScroll={handleScroll}>
             {featureInput && (
-              <VoiceWave className="meter" size="feature" active={sampled} level={waveLevel(input.rms)} />
+              <VoiceWave
+                className="meter"
+                size="feature"
+                stage={waveStage}
+                active={sampled}
+                level={waveLevel(input.rms)}
+                subLevels={subLevels}
+              />
             )}
             <div className="live-scroll-inner">
               {arrange === 'stacked' ? (
@@ -668,21 +690,23 @@ export function LiveView({
               quotaRefreshed={quotaRefreshed} onRefreshQuota={onRefreshQuota}
               onReconnect={onReconnect} onOpenSettings={onOpenSettings} onSignIn={onSignIn} />
             <div className="record-time">
-              <span className={recording ? 'dot live' : 'dot'} />
+              <span className={recording ? 'dot live' : connecting ? 'dot connecting' : 'dot'} />
               <span className="record-readout">
-                {(recording || paused) && (
-                  <span className="record-label" aria-hidden="true">{t(paused ? 'status.Paused' : 'status.Recording')}</span>
+                {(recording || paused || connecting) && (
+                  <span className="record-label" aria-hidden="true">
+                    {t(paused ? 'status.Paused' : connecting ? 'live.connecting' : 'status.Recording')}
+                  </span>
                 )}
                 <span className="clock">{clock(elapsedMs)}</span>
               </span>
-              {(!audioOnly || (localOnly && recording)) && !showAlerts && !audioProblem && !review && (
+              {(!audioOnly || (localOnly && (recording || connecting))) && !showAlerts && !audioProblem && !review && (
                 <span className="record-sr" role="status">
-                  {t(localOnly ? 'status.Recording' : sessionStatusView(session.status).labelKey)}
+                  {t(localOnly ? (connecting ? 'live.connecting' : 'status.Recording') : sessionStatusView(session.status).labelKey)}
                 </span>
               )}
             </div>
             <RecordingMonitor status={monitorStatus} input={input} device={device} columns={columns}
-              sampled={sampled} showDevice={featureInput} system={system} />
+              sampled={sampled} stage={waveStage} showDevice={featureInput} system={system} audioInput={audioInput} />
             <div className="record-actions">
               <Pill className="record-mark" aria-label={t('mark')} title={t('mark')} onClick={handleMark}>
                 <Icon name="flag" size="s" />
@@ -811,6 +835,10 @@ export function LiveView({
   );
 }
 
+const NO_COLUMNS: Column[] = [];
+const saveSetup = (setup: Setup) => void send({ do: 'Setup', setup });
+const refreshDevices = () => void send({ do: 'RefreshDevices' });
+
 /** Bus-connected LivePage container. */
 export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefreshed?: boolean }) {
   const state = useSource(stateSource);
@@ -819,6 +847,11 @@ export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefre
   const frame = useSource(frameSource);
   const reading = useSource(meterSource);
   const water = useSource(waterSource);
+  const inUse = useSource(recordingInputSource);
+  const audioInput = useMemo<AudioInputControl | undefined>(() => state ? {
+    setup: state.setup, inUse: inUse ?? state.setup, devices: state.devices, systemAudio: state.system_audio,
+    onSetup: saveSetup, onRefreshDevices: refreshDevices,
+  } : undefined, [state, inUse]);
   const [extraBackChunks, setExtraBackChunks] = useState<{ id: string; count: number }>({
     id: '',
     count: 1,
@@ -887,7 +920,7 @@ export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefre
   }
 
   const elapsedMs = reading?.at ?? 0;
-  const source = state && resolveAudioInputTrigger(state.setup, state.devices);
+  const source = state && resolveAudioInputTrigger(inUse ?? state.setup, state.devices);
   const recording = recQuery.data?.row?.id === session.id ? recQuery.data : null;
   const shown = recording?.shown ?? (frame?.columns.length ? frame.columns.map(c => c.language) : state?.setup.shown);
 
@@ -899,6 +932,7 @@ export function LivePage({ nowMs, quotaRefreshed }: { nowMs?: number; quotaRefre
       reading={reading}
       device={source?.label}
       system={source?.micMuted}
+      audioInput={audioInput}
       notes={recording?.notes ?? []}
       elapsedMs={elapsedMs}
       captionsOpen={state?.captions ?? false}

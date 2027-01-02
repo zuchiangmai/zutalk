@@ -1,7 +1,7 @@
-import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
+import { VoiceWave, useFreshLevel, type WaveStage } from '../ds/VoiceWave';
 import { lowQuotaMinutes, captionLimit } from '../bus/quota';
 import { cloudCaptions, setCloudCaptions } from '../bus/captionSetup';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Frame } from '$proto/Frame';
 import type { Level } from '$proto/Level';
 import type { Setup } from '$proto/Setup';
@@ -128,6 +128,14 @@ export function VenueView({
   const isMicOff = venue.phase === 'Paused' || venue.phase === 'Quiet' || venue.phase === 'Off';
   const sampled = useFreshLevel(level, !isMicOff);
   const inputLevel = waveLevel(level.rms);
+  const subLevels = useMemo(() => level.sub_rms?.map(waveLevel), [level.sub_rms]);
+  const venueStage: WaveStage = venue.last_error && !venue.offline && !sampled
+    ? 'failed'
+    : isMicOff
+      ? 'paused'
+      : venue.phase === 'Armed' && !sampled
+        ? 'connecting'
+        : 'recording';
 
   const activeSpaceName =
     venue.space_name || venueSetup.space_name || venue.space || venueSetup.space || t('venue.space_none');
@@ -237,7 +245,7 @@ export function VenueView({
               <span className="venue-clock num">{clock(liveElapsedMs)}</span>
             )}
             {cloudEnabled && !isMicOff && (
-              <VoiceWave className="venue-bars" level={inputLevel} active={sampled} />
+              <VoiceWave className="venue-bars" stage={venueStage} level={inputLevel} subLevels={subLevels} active={sampled} />
             )}
           </div>
 
@@ -319,7 +327,7 @@ export function VenueView({
             </div>
           ) : (
             <div className="venue-waveform-card" role="status">
-              <VoiceWave className="venue-wave-bars" size="feature" level={inputLevel} active={sampled} />
+              <VoiceWave className="venue-wave-bars" size="feature" stage={venueStage} level={inputLevel} subLevels={subLevels} active={sampled} />
               <h2 className="venue-state-title">{activeSpaceName}</h2>
               <p className="k">{t(`venue.phase.${venue.phase}`)}</p>
               <p className="k">{t('privacy.soniox')}</p>

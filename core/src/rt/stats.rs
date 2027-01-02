@@ -24,7 +24,7 @@ pub const STATS_MOST_COUNTS: usize = 40;
 /// The most peak rows one `Stats` holds: sized so the fullest `Tally` fits in 8192 bytes.
 pub const STATS_MOST_PEAKS: usize = 4;
 /// The most spread rows one `Stats` holds: sized so the fullest `Tally` fits in 8192 bytes.
-pub const STATS_MOST_SPREADS: usize = 12;
+pub const STATS_MOST_SPREADS: usize = 14;
 /// The most queue rows one `Stats` holds: sized so the fullest `Tally` fits in 8192 bytes.
 pub const STATS_MOST_QUEUES: usize = 16;
 /// The longest stat name kept in the table: bounds the fullest `Tally` to at most 8192 bytes.

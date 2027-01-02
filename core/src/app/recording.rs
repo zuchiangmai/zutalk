@@ -28,7 +28,7 @@ use crate::rt::water::{
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval};
@@ -61,178 +61,8 @@ const DRAFT_PENDING_TRANS_LINES: usize = 24;
 /// new speech smoothly without flooding IPC (`K6`).
 const DRAFT_INVALIDATE_MS: u64 = 1_000;
 
-/// Order of closing steps for one recording (`P1-16`).
-///
-/// 1. `Capture`: drop capture so the pump delivers its last blocks and `sink` drops.
-/// 2. `Tape`: wait for the tape writer to flush and sync remaining blocks.
-/// 3. `Lanes`: wait for caption lanes to drain last words (bounded by `TAIL_MS + PATIENCE_MS`).
-/// 4. `Frame`: wait for the frame task to process remaining events and close the draft queue.
-/// 5. `Draft`: wait for the draft writer to flush and sync remaining lines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    Capture,
-    Tape,
-    Lanes,
-    Frame,
-    Draft,
-}
-
-impl Step {
-    /// All closing steps in deterministic shutdown order.
-    pub const ALL: [Step; 5] = [Step::Capture, Step::Tape, Step::Lanes, Step::Frame, Step::Draft];
-
-    /// The next closing step, or `None` after `Draft` (moving to `Sealing`).
-    pub const fn next(self) -> Option<Step> {
-        match self {
-            Step::Capture => Some(Step::Tape),
-            Step::Tape => Some(Step::Lanes),
-            Step::Lanes => Some(Step::Frame),
-            Step::Frame => Some(Step::Draft),
-            Step::Draft => None,
-        }
-    }
-}
-
-/// Where a recording is (`P1.md` §3.6, §3.13.11). Each closing step waits for one thing, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    Opening,
-    Recording,
-    Paused,
-    Closing(Step),
-    Sealing,
-    Ended(&'static str),
-}
-
-impl Phase {
-    /// Stable plain code for `recording.phase` log events.
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Phase::Opening => "Opening",
-            Phase::Recording => "Recording",
-            Phase::Paused => "Paused",
-            Phase::Closing(Step::Capture) => "Closing.Capture",
-            Phase::Closing(Step::Tape) => "Closing.Tape",
-            Phase::Closing(Step::Lanes) => "Closing.Lanes",
-            Phase::Closing(Step::Frame) => "Closing.Frame",
-            Phase::Closing(Step::Draft) => "Closing.Draft",
-            Phase::Sealing => "Sealing",
-            Phase::Ended(_) => "Ended",
-        }
-    }
-}
-
-/// What the recording task observed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Happened {
-    Opened,
-    Mode(Mode),
-    Reconnect,
-    Failed(&'static str),
-    StepDone,
-}
-
-/// Side effect returned by [`step`] for the recording task to perform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effect {
-    Pause,
-    Resume,
-    Reconnect,
-    Say(&'static str),
-    Close(Step),
-    Seal,
-}
-
-/// Pure transition table of a recording (`P1.md` §3.13.11): given the current `phase`, the closing
-/// code carried toward `Ended` (initially `"done"`), and what `happened`, returns the next phase,
-/// updated closing code, and effects to run.
-pub fn step(
-    phase: Phase,
-    ending: &'static str,
-    happened: Happened,
-) -> (Phase, &'static str, Vec<Effect>) {
-    match (phase, happened) {
-        (Phase::Opening, Happened::Opened) => (Phase::Recording, ending, Vec::new()),
-        (Phase::Opening, Happened::Mode(Mode::Stopped)) => {
-            (Phase::Closing(Step::Capture), "done", vec![Effect::Close(Step::Capture)])
-        }
-        (Phase::Opening, Happened::Failed(code)) => {
-            let mut effects = Vec::new();
-            if code != "done" {
-                effects.push(Effect::Say(code));
-            }
-            effects.push(Effect::Close(Step::Capture));
-            (Phase::Closing(Step::Capture), code, effects)
-        }
-        (Phase::Recording, Happened::Mode(Mode::Paused)) => {
-            (Phase::Paused, ending, vec![Effect::Pause])
-        }
-        (Phase::Recording, Happened::Reconnect) => {
-            (Phase::Recording, ending, vec![Effect::Reconnect])
-        }
-        (Phase::Recording, Happened::Mode(Mode::Stopped)) => {
-            (Phase::Closing(Step::Capture), ending, vec![Effect::Close(Step::Capture)])
-        }
-        (Phase::Recording, Happened::Failed(code)) => {
-            let mut effects = Vec::new();
-            if code != "done" {
-                effects.push(Effect::Say(code));
-            }
-            effects.push(Effect::Close(Step::Capture));
-            (Phase::Closing(Step::Capture), code, effects)
-        }
-        (Phase::Paused, Happened::Mode(Mode::Recording)) => {
-            (Phase::Recording, ending, vec![Effect::Resume])
-        }
-        (Phase::Paused, Happened::Reconnect) => (Phase::Paused, ending, vec![Effect::Reconnect]),
-        (Phase::Paused, Happened::Mode(Mode::Stopped)) => {
-            (Phase::Closing(Step::Capture), ending, vec![Effect::Close(Step::Capture)])
-        }
-        (Phase::Paused, Happened::Failed(code)) => {
-            let mut effects = Vec::new();
-            if code != "done" {
-                effects.push(Effect::Say(code));
-            }
-            effects.push(Effect::Close(Step::Capture));
-            (Phase::Closing(Step::Capture), code, effects)
-        }
-        (Phase::Closing(current), Happened::StepDone) => match current.next() {
-            Some(next) => (Phase::Closing(next), ending, vec![Effect::Close(next)]),
-            None => (Phase::Sealing, ending, vec![Effect::Seal]),
-        },
-        (Phase::Closing(current), Happened::Failed(code)) => {
-            if ending == "done" && code != "done" {
-                (Phase::Closing(current), code, vec![Effect::Say(code)])
-            } else {
-                (Phase::Closing(current), ending, Vec::new())
-            }
-        }
-        (Phase::Sealing, Happened::StepDone) => (Phase::Ended(ending), ending, Vec::new()),
-        (Phase::Sealing, Happened::Failed(code)) => {
-            if ending == "done" && code != "done" {
-                (Phase::Ended(code), code, vec![Effect::Say(code)])
-            } else {
-                (Phase::Ended(ending), ending, Vec::new())
-            }
-        }
-        (Phase::Ended(c), _) => (Phase::Ended(c), c, Vec::new()),
-        (
-            Phase::Opening,
-            Happened::Mode(Mode::Recording | Mode::Paused)
-            | Happened::Reconnect
-            | Happened::StepDone,
-        )
-        | (
-            Phase::Recording,
-            Happened::Opened | Happened::Mode(Mode::Recording) | Happened::StepDone,
-        )
-        | (Phase::Paused, Happened::Opened | Happened::Mode(Mode::Paused) | Happened::StepDone)
-        | (Phase::Closing(_), Happened::Opened | Happened::Mode(_) | Happened::Reconnect)
-        | (Phase::Sealing, Happened::Opened | Happened::Mode(_) | Happened::Reconnect) => {
-            (phase, ending, Vec::new())
-        }
-    }
-}
+mod machine;
+pub use machine::{Effect, Happened, Phase, Step, step};
 
 /// Emits one `water.mark` event per stage in `water`: `debug!` for the 1 Hz stream (`snap == 0`),
 /// `warn!` when tagged with a stall snapshot (`snap > 0`).
@@ -328,6 +158,9 @@ pub(crate) struct Start {
     pub captions: Result<Vec<Stream>, &'static str>,
     pub mode: watch::Receiver<Mode>,
     pub reconnect: watch::Receiver<u64>,
+    /// The microphone the person wants this recording to hear, which they may change while it
+    /// runs; closed when its source has no microphone to change.
+    pub mic: watch::Receiver<Option<String>>,
     pub caption_tree: Tree,
     pub shelf: Arc<Shelf>,
     pub keys: Arc<Chain>,
@@ -591,6 +424,11 @@ struct FrameShared {
     frame_bound: Peak,
     draft_lost: Counter,
     caption_lag_ms: Spread,
+    caption_start_ms: Spread,
+    caption_first_ms: Spread,
+    started_at: Instant,
+    first_block_ms: Arc<AtomicU64>,
+    first_word_noted: AtomicBool,
 }
 
 struct FramePart {
@@ -656,17 +494,33 @@ impl Part for FramePart {
 
 impl FramePart {
     async fn note_lag(&self, event: &lane::Event) {
-        let (stream, max_t1) = match event {
+        let (stream, max_t1, has_text) = match event {
             lane::Event::Lines { stream, lines } => {
                 let Some(t1) = lines.iter().map(|l| l.t1).max() else { return };
-                (*stream, t1)
+                let has_text = lines.iter().any(|l| !l.text.trim().is_empty());
+                (*stream, t1, has_text)
             }
             lane::Event::Tail { stream, tail } => {
                 let Some(t1) = tail.iter().map(|l| l.t1).max() else { return };
-                (*stream, t1)
+                let has_text = tail.iter().any(|l| !l.text.trim().is_empty());
+                (*stream, t1, has_text)
             }
             lane::Event::Gap { .. } | lane::Event::Link { .. } => return,
         };
+        if has_text && !self.shared.first_word_noted.swap(true, Ordering::AcqRel) {
+            let start_ms = self.shared.started_at.elapsed().as_millis() as u64;
+            let first_at = self.shared.first_block_ms.load(Ordering::Acquire);
+            let first_ms =
+                if first_at != u64::MAX { start_ms.saturating_sub(first_at) } else { start_ms };
+            self.shared.caption_start_ms.note(start_ms);
+            self.shared.caption_first_ms.note(first_ms);
+            info!(
+                "recording.first_word",
+                rec = Id(&self.shared.id),
+                start_ms = start_ms,
+                first_ms = first_ms,
+            );
+        }
         let mut relay = self.shared.relay.lock().await;
         if stream >= relay.last_t1.len() {
             relay.last_t1.resize(stream + 1, 0);
@@ -1542,6 +1396,11 @@ pub(crate) async fn run(mut start: Start) -> Done {
                     frame_bound: stats.peak("frame.bound_bytes"),
                     draft_lost: stats.counter("draft.lost_lines"),
                     caption_lag_ms: stats.spread("caption.lag_ms"),
+                    caption_start_ms: stats.spread("caption.start_ms"),
+                    caption_first_ms: stats.spread("caption.first_ms"),
+                    started_at,
+                    first_block_ms: first_block_ms.clone(),
+                    first_word_noted: AtomicBool::new(false),
                 });
                 frame_done = Some(start_frame(&recording, frame_shared));
 
@@ -1581,6 +1440,7 @@ pub(crate) async fn run(mut start: Start) -> Done {
 
     // Main recording state-machine loop.
     let mut reconnect_open = true;
+    let mut mic_open = true;
     let mut detached = false;
     loop {
         // Carry out any effects produced by the latest transition.
@@ -1827,6 +1687,17 @@ pub(crate) async fn run(mut start: Start) -> Done {
                         );
                     }
                     Err(_) => reconnect_open = false,
+                }
+            }
+            changed = start.mic.changed(), if mic_open => {
+                match changed {
+                    Ok(()) => {
+                        let device = start.mic.borrow_and_update().clone();
+                        let named = device.is_some();
+                        let taken = capture.as_ref().is_some_and(|c| c.choose_mic(device));
+                        info!("recording.mic", rec = Id(&start.id), named = named, taken = taken);
+                    }
+                    Err(_) => mic_open = false,
                 }
             }
             changed = ended_rx.changed() => {
