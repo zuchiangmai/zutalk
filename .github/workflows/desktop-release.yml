@@ -2,7 +2,10 @@ name: ZuTalk desktop packages
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+      - '!v*-nightly.*'
+      - '!v*-preview.*'
 
 permissions:
   contents: read

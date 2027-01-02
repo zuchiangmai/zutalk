@@ -1,16 +1,17 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import en from '../lang/en.json';
 import { LANGS, pick, ui, word } from '../src/bus/words';
 
-const dir = new URL('../lang/', import.meta.url).pathname;
-const dicts = Object.fromEntries(readdirSync(dir).map((f) => [f.slice(0, -5), JSON.parse(readFileSync(dir + f, 'utf8'))]));
+const dir = fileURLToPath(new URL('../lang/', import.meta.url));
+const dicts = Object.fromEntries(readdirSync(dir).map((f) => [f.slice(0, -5), JSON.parse(readFileSync(join(dir, f), 'utf8'))]));
 const holes = (s: string) => [...s.matchAll(/\{\d\}/g)].map((m) => m[0]).sort();
 
 /** Every code the core can say: what ends a task or a source, what a command answers with, the
  * pump's verdicts, and what the tables of a source's troubles and our server's refusals hold. */
-function coreCodes(root = new URL('../../core/src/', import.meta.url).pathname): string[] {
+function coreCodes(root = fileURLToPath(new URL('../../core/src/', import.meta.url))): string[] {
   const files = readdirSync(root, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.rs'));
   const text = files.map((f) => readFileSync(join(root, f), 'utf8')).join('\n');
   const said = /(?:End::(?:Fatal|Retry)|Notice::(?:Fatal|Restarted)|Msg::Say|Err|ok_or|\.say)\("([^"]+)"\)|map_err\(\|_\| "([^"]+)"\)/g;
@@ -43,7 +44,7 @@ describe('words', () => {
   });
 
   it('cover every status, every code the core emits, every writing step and the interface’s own notices', () => {
-    const codes = [...coreCodes(), ...coreCodes(new URL('../../app/src/', import.meta.url).pathname)]; // and the shell's
+    const codes = [...coreCodes(), ...coreCodes(fileURLToPath(new URL('../../app/src/', import.meta.url)))];
     expect(codes.length).toBeGreaterThan(20);
     expect(codes).toEqual(expect.arrayContaining(['audio.silent', 'audio.system.output', 'room.owner', 'export.which', 'update']));
     const keys = [
