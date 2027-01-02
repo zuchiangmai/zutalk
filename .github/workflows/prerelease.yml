@@ -13,6 +13,14 @@ on:
         options:
           - preview
           - nightly
+      macos_arch:
+        description: 'macOS architecture for preview builds (nightly always builds universal)'
+        required: true
+        default: arm64
+        type: choice
+        options:
+          - arm64
+          - universal
       target_version:
         description: 'Optional base X.Y.Z version (defaults to next patch version from Cargo.toml)'
         required: false
@@ -34,6 +42,9 @@ jobs:
     outputs:
       should_build: ${{ steps.plan.outputs.should_build }}
       channel: ${{ steps.plan.outputs.channel }}
+      cargo_profile: ${{ steps.plan.outputs.cargo_profile }}
+      macos_arch: ${{ steps.plan.outputs.macos_arch }}
+      macos_target: ${{ steps.plan.outputs.macos_target }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       sha: ${{ steps.plan.outputs.sha }}
@@ -48,11 +59,12 @@ jobs:
         with:
           python-version: '3.12'
       - id: plan
-        name: Resolve channel, version, and build gate
+        name: Resolve channel, profile, arch, version, and build gate
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_MACOS_ARCH: ${{ inputs.macos_arch }}
           INPUT_TARGET_VERSION: ${{ inputs.target_version }}
           REF_NAME: ${{ github.ref_name }}
           HEAD_SHA: ${{ github.sha }}
@@ -81,6 +93,13 @@ jobs:
               sys.exit(f"unsupported channel: {channel}")
           if channel == "nightly" and ref_name != "main":
               sys.exit(f"nightly pre-releases must run on main, got {ref_name!r}")
+
+          cargo_profile = "release" if channel == "nightly" else "preview"
+          requested_arch = (os.environ.get("INPUT_MACOS_ARCH") or "arm64").strip()
+          if requested_arch not in ("arm64", "universal"):
+              sys.exit(f"unsupported macos_arch: {requested_arch}")
+          macos_arch = "universal" if channel == "nightly" else requested_arch
+          macos_target = "universal-apple-darwin" if macos_arch == "universal" else "aarch64-apple-darwin"
 
           def write_out(values):
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
@@ -119,10 +138,16 @@ jobs:
           stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
           version = f"{base}-{channel}.{stamp}.{run_number}"
           tag = f"v{version}"
-          print(f"Planning {channel} build: version={version} tag={tag} sha={short_sha}")
+          print(
+              f"Planning {channel} build: version={version} tag={tag} sha={short_sha} "
+              f"profile={cargo_profile} macos_arch={macos_arch} macos_target={macos_target}"
+          )
           write_out({
               "should_build": "true",
               "channel": channel,
+              "cargo_profile": cargo_profile,
+              "macos_arch": macos_arch,
+              "macos_target": macos_target,
               "version": version,
               "tag": tag,
               "sha": head_sha,
@@ -152,6 +177,9 @@ jobs:
       ZUTALK_ROOMS: https://zutalk.exe.xyz
       HANDOVER_08_REF: 400cc4104d3bc5de418690874c264112dfc239ff
       PRERELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+      CARGO_PROFILE: ${{ needs.preflight.outputs.cargo_profile }}
+      MACOS_ARCH: ${{ needs.preflight.outputs.macos_arch }}
+      MACOS_TARGET: ${{ needs.preflight.outputs.macos_target }}
     defaults:
       run:
         shell: bash
@@ -160,7 +188,7 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.platform == 'macos' && 0 || 1 }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
@@ -169,40 +197,78 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Prepare toolchain and UI
+      - name: Install Rust toolchain
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            if [ "$MACOS_ARCH" = "universal" ]; then
+              rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            else
+              rustup target add aarch64-apple-darwin
+            fi
+          fi
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "desktop-${{ matrix.platform }}-${{ matrix.platform == 'macos' && needs.preflight.outputs.macos_arch || 'x64' }}-${{ needs.preflight.outputs.cargo_profile }}-${{ env.RUSTUP_TOOLCHAIN }}"
+          key: "${{ env.ZUTALK_SERVER }}|${{ env.ZUTALK_ROOMS }}"
+          save-if: ${{ github.ref == 'refs/heads/main' || needs.preflight.outputs.channel == 'preview' }}
+          cache-on-failure: true
+      - name: Restore cached legacy migration helper (zutalk-handover-08)
+        id: handover-cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build/handover/zutalk-handover-08
+          key: handover-08-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.HANDOVER_08_REF }}-${{ hashFiles('scripts/build/build-handover-08.sh') }}
+      - name: Build legacy migration helper (zutalk-handover-08)
+        if: runner.os == 'macOS' && steps.handover-cache.outputs.cache-hit != 'true'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          bash scripts/build/build-handover-08.sh
+      - name: Verify cached legacy migration helper (zutalk-handover-08)
+        if: runner.os == 'macOS' && steps.handover-cache.outputs.cache-hit == 'true'
+        run: |
+          test -x build/handover/zutalk-handover-08
+          codesign --verify --strict build/handover/zutalk-handover-08
+          lipo build/handover/zutalk-handover-08 -verify_arch x86_64
+          lipo build/handover/zutalk-handover-08 -verify_arch arm64
+          lipo -info build/handover/zutalk-handover-08
+      - name: Fetch Cargo dependencies and build/test UI
+        run: |
           cargo fetch --locked
           npm ci --prefix ui
           npm run build --prefix ui
           npm test --prefix ui
-      - name: Build universal macOS test bundle
+      - name: Build macOS app and DMG
         if: runner.os == 'macOS'
         run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          bash scripts/build/build-handover-08.sh
           cd app
           python3 -c 'import json, os; print(json.dumps({"version": os.environ["PRERELEASE_VERSION"], "build": {"beforeBuildCommand": None}, "bundle": {"createUpdaterArtifacts": False, "macOS": {"files": {"Helpers/zutalk-handover-08": "../build/handover/zutalk-handover-08"}}}}))' > tauri-ci.json
-          npx --yes --package @tauri-apps/cli@2.13.1 tauri build --ci --target universal-apple-darwin --bundles app,dmg --config tauri-ci.json -- --locked
-          cd ..
-          bundle=target/universal-apple-darwin/release/bundle
+          ../ui/node_modules/.bin/tauri build --ci --target "$MACOS_TARGET" --bundles app,dmg --config tauri-ci.json -- --locked --profile "$CARGO_PROFILE"
+      - name: Verify macOS bundle and cold-start smoke test
+        if: runner.os == 'macOS'
+        run: |
+          bundle="target/${MACOS_TARGET}/${CARGO_PROFILE}/bundle"
           test -x "$bundle/macos/ZuTalk.app/Contents/Helpers/zutalk-title"
           test -x "$bundle/macos/ZuTalk.app/Contents/Helpers/zutalk-handover-08"
           codesign --verify --deep --strict "$bundle/macos/ZuTalk.app"
-          lipo "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk" -verify_arch x86_64
           lipo "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk" -verify_arch arm64
-          python scripts/validate_desktop_bundle.py "$bundle/macos/ZuTalk.app" --version "$PRERELEASE_VERSION" --smoke --smoke-seconds 10
-          mkdir packages
-          cp "$bundle"/dmg/*.dmg "packages/ZuTalk_${PRERELEASE_VERSION}_universal.dmg"
+          if [ "$MACOS_ARCH" = "universal" ]; then
+            lipo "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk" -verify_arch x86_64
+          fi
+          python3 scripts/validate_desktop_bundle.py "$bundle/macos/ZuTalk.app" --version "$PRERELEASE_VERSION" --smoke --smoke-seconds 10
+          mkdir -p packages
+          cp "$bundle"/dmg/*.dmg "packages/ZuTalk_${PRERELEASE_VERSION}_${MACOS_ARCH}.dmg"
       - name: Build Windows x64 test installer
         if: runner.os == 'Windows'
         run: |
           cd app
           python -c 'import json, os; print(json.dumps({"version": os.environ["PRERELEASE_VERSION"], "build": {"beforeBuildCommand": None}, "bundle": {"createUpdaterArtifacts": False}}))' > tauri-ci.json
-          npx --yes --package @tauri-apps/cli@2.13.1 tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis --config tauri-ci.json -- --locked
+          ../ui/node_modules/.bin/tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis --config tauri-ci.json -- --locked --profile "$CARGO_PROFILE"
           cd ..
-          mkdir packages
-          cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe "packages/ZuTalk_${PRERELEASE_VERSION}_x64-setup.exe"
+          mkdir -p packages
+          cp "target/x86_64-pc-windows-msvc/${CARGO_PROFILE}/bundle/nsis/"*_x64-setup.exe "packages/ZuTalk_${PRERELEASE_VERSION}_x64-setup.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prerelease-${{ matrix.platform }}
@@ -221,6 +287,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       CHANNEL: ${{ needs.preflight.outputs.channel }}
+      CARGO_PROFILE: ${{ needs.preflight.outputs.cargo_profile }}
+      MACOS_ARCH: ${{ needs.preflight.outputs.macos_arch }}
       VERSION: ${{ needs.preflight.outputs.version }}
       TAG: ${{ needs.preflight.outputs.tag }}
       HEAD_SHA: ${{ needs.preflight.outputs.sha }}
@@ -243,7 +311,7 @@ jobs:
       - name: Verify installers and publish isolated release
         run: |
           set -euo pipefail
-          dmg="dist/ZuTalk_${VERSION}_universal.dmg"
+          dmg="dist/ZuTalk_${VERSION}_${MACOS_ARCH}.dmg"
           exe="dist/ZuTalk_${VERSION}_x64-setup.exe"
           test -s "$dmg"
           test -s "$exe"
@@ -256,6 +324,8 @@ jobs:
           import subprocess
 
           channel = os.environ["CHANNEL"]
+          cargo_profile = os.environ["CARGO_PROFILE"]
+          macos_arch = os.environ["MACOS_ARCH"]
           version = os.environ["VERSION"]
           ref_name = os.environ["REF_NAME"]
           head_sha = os.environ["HEAD_SHA"]
@@ -272,6 +342,7 @@ jobs:
               ).splitlines()
               commits = [line.strip() for line in raw if line.strip()]
 
+          macos_label = "macOS Apple Silicon + Intel" if macos_arch == "universal" else "macOS Apple Silicon (arm64)"
           if channel == "preview":
               print(f"## ZuTalk Internal Preview (`{version}`)")
               print()
@@ -279,13 +350,14 @@ jobs:
           else:
               print(f"## ZuTalk Nightly Pre-release (`{version}`)")
               print()
-              print("> **Pre-release test build from `main`** — never marked `Latest`, omits `latest.json`, and does not push auto-updates to stable `v0.9.40` users.")
+              print("> **Pre-release test build from `main`** — never marked `Latest`, omits `latest.json`, and does not push auto-updates to stable users.")
 
           print()
           print("### Build Info")
           print(f"- **Branch:** `{ref_name}`")
           print(f"- **Commit:** `{head_sha}` (`{short_sha}`)")
-          print(f"- **Packages:** `ZuTalk_{version}_universal.dmg` (macOS Apple Silicon + Intel), `ZuTalk_{version}_x64-setup.exe` (Windows x64), `SHA256SUMS`")
+          print(f"- **Profile / Arch:** `{cargo_profile}` / macOS `{macos_arch}` + Windows `x64`")
+          print(f"- **Packages:** `ZuTalk_{version}_{macos_arch}.dmg` ({macos_label}), `ZuTalk_{version}_x64-setup.exe` (Windows x64), `SHA256SUMS`")
           print("- **Upgrade path:** Once the next stable release ships as `Latest`, installs running this pre-release will automatically upgrade to stable.")
 
           if commits:

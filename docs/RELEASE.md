@@ -46,8 +46,9 @@ rm -P "$K"
 
 为避免内部验收阶段影响线上正式用户，仓库提供独立工作流 `.github/workflows/prerelease.yml`（不触碰 `Latest` Release，不生成或上传 `latest.json` / `appcast.xml`，也不接触更新签名私钥）：
 
-- **`preview`（分支内部测试包，手动触发默认项）**：在 GitHub Actions 选择 **ZuTalk Nightly & Preview** → **Run workflow**，可选任意分支（含 PR 分支），动态生成 `X.Y.(Z+1)-preview.YYYYMMDD.<run_number>` 版本号（不改动分支代码或 `Cargo.toml`），编出通用 macOS DMG（带 10 秒冷启冒烟验证）与 Windows x64 安装包及 `SHA256SUMS`，全部通过后创建 **Draft Release**（仅仓库成员可见下载，绝不公开）。
-- **`nightly`（`main` 预发布）**：在 `main` 上手动选择 `nightly` 或每日定时（UTC 18:08，仅在 `main` 相比上次 Nightly 有新提交时构建）触发，动态生成 `vX.Y.(Z+1)-nightly.YYYYMMDD.<run_number>`，先传完双端草稿再原子公开为 **GitHub Pre-release**（`--prerelease --latest=false`）。
+- **`preview`（分支内部测试包，手动触发默认项）**：在 GitHub Actions 选择 **ZuTalk Nightly & Preview** → **Run workflow**，可选任意分支（含 PR 分支），动态生成 `X.Y.(Z+1)-preview.YYYYMMDD.<run_number>` 版本号（不改动分支代码或 `Cargo.toml`）。默认采用 `[profile.preview]`（继承 `release` 但关闭薄 LTO、16 路并行代码生成）且 `macos_arch` 默认 `arm64`（可按需切为 `universal`），编出 macOS DMG（带 10 秒冷启冒烟验证）与 Windows x64 安装包及 `SHA256SUMS`，全部通过后创建 **Draft Release**（仅仓库成员可见下载，绝不公开）。
+- **`nightly`（`main` 预发布）**：在 `main` 上手动选择 `nightly` 或每日定时（UTC 18:08，仅在 `main` 相比上次 Nightly 有新提交时构建）触发，动态生成 `vX.Y.(Z+1)-nightly.YYYYMMDD.<run_number>`，强制使用 `release`（薄 LTO）与 `universal` 双架构，先传完双端草稿再原子公开为 **GitHub Pre-release**（`--prerelease --latest=false`）。
+- **构建缓存与不可变产物复用**：三条工作流均接入 `Swatinem/rust-cache` 复用第三方 Rust 依赖编译产物（按平台、架构、profile、工具链与编译期服务端地址隔离；`nightly` 与正式发版 `desktop-release.yml` 共用同键缓存，`regression.yml` 仅在 `main` 写回以控制仓库 10 GB 缓存配额）；macOS 端不可变的 0.8 迁移助手 `build/handover/zutalk-handover-08` 按 `HANDOVER_08_REF` 独立缓存并校验复用；`@tauri-apps/cli` 固定在 `ui/package.json` 的 `devDependencies` 中复用既有 npm 缓存。
 - **一键暂停/恢复定时 Nightly**：通过仓库变量控制，无需改工作流文件：
   - 暂停：`gh variable set PAUSE_NIGHTLY --body true -R zuchiangmai/zutalk`
   - 恢复：`gh variable delete PAUSE_NIGHTLY -R zuchiangmai/zutalk`
