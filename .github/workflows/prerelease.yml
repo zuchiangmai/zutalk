@@ -248,38 +248,95 @@ jobs:
           test -s "$exe"
           (cd dist && sha256sum "$(basename "$dmg")" "$(basename "$exe")" > SHA256SUMS)
 
-          last_stable="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -n 1 || true)"
           notes="$RUNNER_TEMP/notes.md"
-          {
-            if [ "$CHANNEL" = "preview" ]; then
-              echo "## ZuTalk Internal Preview (\`${VERSION}\`)"
-              echo
-              echo "- **Draft-only internal test build** (never published to \`Latest\` and never triggers auto-updates for stable users)."
-            else
-              echo "## ZuTalk Nightly Pre-release (\`${VERSION}\`)"
-              echo
-              echo "- **Pre-release test build** from \`main\` (never marked \`Latest\`, omits \`latest.json\`, and does not push auto-updates to stable users)."
-            fi
-            echo "- Branch: \`${REF_NAME}\`"
-            echo "- Commit: \`${HEAD_SHA}\`"
-            echo "- Once the corresponding stable \`vX.Y.Z\` ships as \`Latest\`, installs on this build will upgrade smoothly to stable."
-            if [ -n "$last_stable" ]; then
-              echo
-              echo "### Changes since \`${last_stable}\`"
-              git log "${last_stable}..${HEAD_SHA}" --no-merges --max-count=30 --format='- %s'
-            fi
-          } > "$notes"
+          python3 - <<'PY' > "$notes"
+          import os
+          import re
+          import subprocess
+
+          channel = os.environ["CHANNEL"]
+          version = os.environ["VERSION"]
+          ref_name = os.environ["REF_NAME"]
+          head_sha = os.environ["HEAD_SHA"]
+          short_sha = os.environ["SHORT_SHA"]
+
+          tags = subprocess.check_output(["git", "tag", "-l", "v*", "--sort=-v:refname"], text=True).splitlines()
+          last_stable = next((t for t in tags if re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", t)), "")
+
+          commits = []
+          if last_stable:
+              raw = subprocess.check_output(
+                  ["git", "log", f"{last_stable}..{head_sha}", "--no-merges", "--max-count=50", "--format=%s"],
+                  text=True,
+              ).splitlines()
+              commits = [line.strip() for line in raw if line.strip()]
+
+          if channel == "preview":
+              print(f"## ZuTalk Internal Preview (`{version}`)")
+              print()
+              print("> **Internal draft test build** — visible only to repository collaborators. Never marked `Latest` and never pushes auto-updates to stable users.")
+          else:
+              print(f"## ZuTalk Nightly Pre-release (`{version}`)")
+              print()
+              print("> **Pre-release test build from `main`** — never marked `Latest`, omits `latest.json`, and does not push auto-updates to stable `v0.9.40` users.")
+
+          print()
+          print("### Build Info")
+          print(f"- **Branch:** `{ref_name}`")
+          print(f"- **Commit:** `{head_sha}` (`{short_sha}`)")
+          print(f"- **Packages:** `ZuTalk_{version}_universal.dmg` (macOS Apple Silicon + Intel), `ZuTalk_{version}_x64-setup.exe` (Windows x64), `SHA256SUMS`")
+          print("- **Upgrade path:** Once the next stable release ships as `Latest`, installs running this pre-release will automatically upgrade to stable.")
+
+          if commits:
+              print()
+              print(f"### Changelog (since `{last_stable}`)")
+              buckets = [
+                  ("Audio, Captions & Recording", []),
+                  ("Reader, Library & Filing", []),
+                  ("Telemetry & One-Click Feedback", []),
+                  ("Desktop Robustness, UI & Release Tooling", []),
+              ]
+              for msg in commits:
+                  low = msg.lower()
+                  if any(k in low for k in ("(audio)", "waveform", "microphone", "quiet", "caption", "voice")):
+                      buckets[0][1].append(msg)
+                  elif any(k in low for k in ("(reader", "library", "filing", "playback")):
+                      buckets[1][1].append(msg)
+                  elif any(k in low for k in ("(telemetry", "feedback")):
+                      buckets[2][1].append(msg)
+                  else:
+                      buckets[3][1].append(msg)
+              for heading, items in buckets:
+                  if not items:
+                      continue
+                  print()
+                  print(f"#### {heading}")
+                  for item in items:
+                      print(f"- {item}")
+
+          print()
+          print("### Internal Testing Notes")
+          print("- **macOS:** Open the `.dmg` and drag `ZuTalk.app` to Applications (ad-hoc signed test build; if Gatekeeper prompts on first launch, right-click → Open or allow in System Settings → Privacy & Security).")
+          print("- **Windows:** Run the `x64-setup.exe` installer to install or overwrite an existing test build.")
+          print("- **Feedback:** Use the in-app **Feedback** button (Settings → About → Diagnostics, or on any error toast) to send diagnostics and receive an 8-character receipt code.")
+          PY
 
           title="ZuTalk ${CHANNEL^} ${VERSION} (${SHORT_SHA})"
-          gh release create "$TAG" \
-            "$dmg" "$exe" dist/SHA256SUMS \
-            --target "$HEAD_SHA" \
-            --title "$title" \
-            --notes-file "$notes" \
-            --draft \
-            --prerelease \
-            --latest=false
-
-          if [ "$CHANNEL" = "nightly" ]; then
-            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          if [ "$CHANNEL" = "preview" ]; then
+            gh release create "$TAG" \
+              "$dmg" "$exe" dist/SHA256SUMS \
+              --target "$HEAD_SHA" \
+              --title "$title" \
+              --notes-file "$notes" \
+              --draft \
+              --prerelease \
+              --latest=false
+          else
+            gh release create "$TAG" \
+              "$dmg" "$exe" dist/SHA256SUMS \
+              --target "$HEAD_SHA" \
+              --title "$title" \
+              --notes-file "$notes" \
+              --prerelease \
+              --latest=false
           fi
