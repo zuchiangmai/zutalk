@@ -65,7 +65,8 @@ jobs:
           test -x "$bundle/macos/ZuTalk.app/Contents/Helpers/zutalk-title"
           test -x "$bundle/macos/ZuTalk.app/Contents/Helpers/zutalk-handover-08"
           codesign --verify --deep --strict "$bundle/macos/ZuTalk.app"
-          lipo -verify_arch x86_64 arm64 "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk"
+          lipo "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk" -verify_arch x86_64
+          lipo "$bundle/macos/ZuTalk.app/Contents/MacOS/zutalk" -verify_arch arm64
           python scripts/validate_desktop_bundle.py "$bundle/macos/ZuTalk.app" --version "${GITHUB_REF_NAME#v}" --smoke --smoke-seconds 10
           mkdir packages
           COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf packages/ZuTalk.app.tar.gz -C "$bundle/macos" ZuTalk.app
