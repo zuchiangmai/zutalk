@@ -4915,8 +4915,7 @@ mark.hl-noted:hover {
   gap: 10px;
   flex-wrap: wrap;
 }
-.guide-body header { position: relative; min-height: 40px; margin-bottom: 18px; }
-.guide-body header .btn { position: absolute; right: 0; font-size: 13px; }
+.guide-body header { min-height: 40px; margin-bottom: 18px; }
 .guide-progress { display: flex; gap: 6px; }
 .guide-progress i { height: 4px; width: min(38px, 7vw); border-radius: 4px; background: var(--sunk); }
 .guide-progress i[data-on=true] { background: var(--accent); }
@@ -4936,10 +4935,22 @@ mark.hl-noted:hover {
 .guide-body h2 { margin: 20px 0 8px; font-size: 23px; line-height: 1.28; letter-spacing: -.02em; }
 .guide-body p, .error-reporting p { margin: 0; font-size: 14px; color: var(--ink2); line-height: 1.55; }
 .guide-panel > p { max-width: 400px; margin-inline: auto; margin-bottom: 16px; }
-.guide-body footer { padding-top: 16px; }
+.guide-body footer { padding-top: 16px; justify-content: flex-end; flex-wrap: nowrap; }
 .guide-body :is(.btn, .pill) { white-space: normal; height: auto; min-height: 36px; }
-.guide-body footer .btn:last-child { min-height: 42px; min-width: 168px; border-radius: 11px; font-size: 15px; }
-.guide-body footer .btn.ghost { border-color: transparent; color: var(--ink2); }
+.guide-body footer .btn { min-height: 42px; border-radius: 11px; padding-inline: clamp(10px, 3vw, 18px); }
+.guide-body footer .btn:last-child { min-width: clamp(116px, 29vw, 168px); font-size: 15px; }
+.guide-body footer .btn.ghost { color: var(--ink2); }
+.guide-body footer .btn.guide-skip {
+  margin-inline-end: auto;
+  padding: 4px 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+  color: var(--ink3);
+  font-size: 13px;
+  font-weight: 500;
+}
+.guide-body footer .btn.guide-skip:hover { background: none; color: var(--ink); }
 .guide-panel[data-step="1"] { padding-top: 17px; }
 .guide-panel[data-step="1"] h2 { margin-top: 10px; }
 .guide-body .guide-warning { color: var(--warn); }

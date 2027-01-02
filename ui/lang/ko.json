@@ -1,7 +1,8 @@
 {
   "guide.title": "시작하기",
-  "guide.skip": "건너뛰기",
+  "guide.skip": "설정 건너뛰기",
   "guide.next": "다음",
+  "guide.back": "이전",
   "guide.access": "홈에서 녹음을 시작하세요. 요청 시 오디오 접근을 허용하세요.",
   "guide.cloud": "클라우드 자막은 잔액이 있는 계정으로 로그인하거나 개인 Soniox 키를 설정해야 합니다.",
   "captions.preset.default": "기본",
@@ -14,6 +15,7 @@
   "guide.product": "대화를 녹음하고 실시간 자막을 보세요. 나중에 보관함에서 찾아 들을 수 있어요.",
   "guide.local": "오디오는 이 기기에만 저장됩니다. 나중에 자막을 켤 수 있어요.",
   "guide.finish": "사용 시작",
+  "guide.unsaved": "계속하려면 입력한 키를 저장하거나 입력란을 비우세요.",
   "guide.immediate": "로그인 및 키 저장은 즉시 적용되며 설정을 건너뛰어도 유지됩니다.",
   "nav.collapse": "사이드바 숨기기",
   "nav.expand": "사이드바 보기",

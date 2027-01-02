@@ -1,6 +1,6 @@
 import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
 import { Dialog } from '@base-ui/react/dialog';
-import { barScale, QUIET_RMS } from '../bus/monitor';
+import { waveLevel, QUIET_RMS } from '../bus/monitor';
 import { levelSource } from '../bus/channel';
 import { previewFor, usePreviewClock, revealSample } from './previewSample';
 import { ErrorReporting } from './ErrorReporting';
@@ -192,7 +192,7 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !saving.current && !writing) dismiss();
+        if (!open && !saving.current && !writing && !unsaved) dismiss();
       }}
     >
       <Dialog.Portal className="zt" data-theme={theme}>
@@ -211,9 +211,6 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                   <i key={n} data-on={n <= index} />
                 ))}
               </div>
-              <Button variant="ghost" disabled={blocked} onClick={dismiss}>
-                {t('guide.skip')}
-              </Button>
             </header>
             <div key={index} data-step={index} className="guide-panel">
               {index === 0 || index === 2 ? (
@@ -353,7 +350,7 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                       </Pill>
                     </div>
                   )}
-                  <p>{t('guide.immediate')}</p>
+                  <p role="status">{t(unsaved ? 'guide.unsaved' : 'guide.immediate')}</p>
                   {(['soniox', 'openrouter'] as const).map((service) => {
                     const label = t(service === 'soniox' ? 'key.soniox' : 'key.openrouter');
                     const configured = state.keys.some(
@@ -417,9 +414,14 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
             </div>
             {failed && <p role="alert">{t('code.settings')}</p>}
             <footer>
+              {index !== 4 && (
+                <Button variant="ghost" className="guide-skip" disabled={blocked || unsaved} onClick={dismiss}>
+                  {t('guide.skip')}
+                </Button>
+              )}
               {index > 0 && (
                 <Button variant="ghost" disabled={blocked || unsaved} onClick={() => choose(pages[at - 1])}>
-                  {t('identity.back')}
+                  {t('guide.back')}
                 </Button>
               )}
               <Button
@@ -532,7 +534,7 @@ function MicTest({
     if (recent.length === micWindowSamples) recent.shift();
     recent.push(level.rms > QUIET_RMS);
     if (recent.filter(Boolean).length >= micAudibleSamples) heard(true);
-    setStrength(barScale(level.rms));
+    setStrength(waveLevel(level.rms));
   }, [level, fresh, heard, checked]);
   return (
     <>

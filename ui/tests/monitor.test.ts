@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { InputMonitor, captionState, dbfs, barScale } from '../src/bus/monitor';
+import { InputMonitor, captionState, dbfs, barScale, waveLevel } from '../src/bus/monitor';
 import type { Frame } from '$proto/Frame';
 
 const live = { is: 'Recording' } as const;
@@ -10,6 +10,22 @@ const frame = (t_audio: number, text: string): Frame => ({
 });
 
 describe('input and caption activity', () => {
+  it('shows soft syllables on the live wave without treating them as speech in a recording', () => {
+    const rest = barScale(0);
+    expect(waveLevel(31)).toBe(rest);
+    expect(waveLevel(43)).toBeGreaterThan(rest);
+    expect(waveLevel(43)).toBeLessThan(waveLevel(64));
+    expect(waveLevel(64)).toBeLessThan(waveLevel(81));
+    expect(waveLevel(167)).toBe(barScale(167));
+    expect(waveLevel(32_768)).toBe(1);
+    const monitor = new InputMonitor('a');
+    for (let at_ms = 100; at_ms <= 2000; at_ms += 100) {
+      monitor.level({ at_ms, rms: 64, peak: 223 }, live);
+    }
+    expect(monitor.read().quiet).toBe(true);
+    expect(monitor.read().bars.every(height => height === rest)).toBe(true);
+  });
+
   it('scales signed 16 bit samples using a fixed reference', () => {
     expect(dbfs(32768)).toBe(0);
     expect(dbfs(3277)).toBeCloseTo(-20, 1);

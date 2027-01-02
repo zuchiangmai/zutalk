@@ -1,7 +1,8 @@
 {
   "guide.title": "Primeros pasos",
-  "guide.skip": "Omitir",
+  "guide.skip": "Omitir configuración",
   "guide.next": "Siguiente",
+  "guide.back": "Anterior",
   "guide.access": "Inicia la grabación desde Inicio. Permite el acceso al audio cuando se solicite.",
   "guide.cloud": "Los subtítulos en la nube requieren una cuenta con saldo o tu propia clave de Soniox.",
   "captions.preset.default": "Predeterminado",
@@ -14,6 +15,7 @@
   "guide.product": "Graba conversaciones, sigue los subtítulos en vivo y vuelve a escucharlas en tu biblioteca.",
   "guide.local": "El audio permanece en este dispositivo. Puedes activar los subtítulos después.",
   "guide.finish": "Empezar",
+  "guide.unsaved": "Guarda o borra las claves que introdujiste para continuar.",
   "guide.immediate": "El inicio de sesión y las claves guardadas se mantienen aunque omitas la configuración.",
   "nav.collapse": "Ocultar barra lateral",
   "nav.expand": "Mostrar barra lateral",

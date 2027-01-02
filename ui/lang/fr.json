@@ -1,7 +1,8 @@
 {
   "guide.title": "Premiers pas",
-  "guide.skip": "Passer",
+  "guide.skip": "Passer la configuration",
   "guide.next": "Suivant",
+  "guide.back": "Précédent",
   "guide.access": "Lancez l’enregistrement depuis l’accueil. Autorisez l’accès audio si demandé.",
   "guide.cloud": "Les sous-titres cloud nécessitent un compte connecté avec du crédit ou votre propre clé Soniox.",
   "captions.preset.default": "Par défaut",
@@ -14,6 +15,7 @@
   "guide.product": "Enregistrez vos conversations, suivez les sous-titres en direct et retrouvez-les dans la bibliothèque.",
   "guide.local": "Le son reste sur cet appareil. Vous pourrez activer les sous-titres plus tard.",
   "guide.finish": "Commencer",
+  "guide.unsaved": "Enregistrez ou effacez les clés saisies pour continuer.",
   "guide.immediate": "La connexion et les clés enregistrées restent actives même si vous passez la configuration.",
   "nav.collapse": "Masquer la barre latérale",
   "nav.expand": "Afficher la barre latérale",

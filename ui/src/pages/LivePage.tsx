@@ -42,7 +42,7 @@ import { CaptionAlerts, LiveCaptions } from './LiveCaptions';
 import { resolveAudioInputTrigger } from './AudioInputMenu';
 import { RecordingMonitor } from './RecordingMonitor';
 import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
-import { barScale, levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
+import { waveLevel, levelBarHeights, QUIET_RMS, type MeterReading } from '../bus/monitor';
 export { LEVEL_BARS_COUNT, levelBarHeights } from '../bus/monitor';
 
 /** Stopwatch display interval in ms so live clock seconds tick steadily without jitter (P3.md §3.4). */
@@ -470,7 +470,7 @@ export function LiveView({
         <div className="left live-stage" style={liveStageStyle}>
           <div ref={scrollRef} className="live-scroll" onScroll={handleScroll}>
             {featureInput && (
-              <VoiceWave className="meter" size="feature" active={sampled} level={barScale(input.rms)} />
+              <VoiceWave className="meter" size="feature" active={sampled} level={waveLevel(input.rms)} />
             )}
             <div className="live-scroll-inner">
               {arrange === 'stacked' ? (

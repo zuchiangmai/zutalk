@@ -1,7 +1,8 @@
 {
   "guide.title": "Getting started",
-  "guide.skip": "Skip",
+  "guide.skip": "Skip setup",
   "guide.next": "Next",
+  "guide.back": "Previous",
   "guide.access": "Start recording on the home screen and allow audio access when prompted.",
   "guide.cloud": "Cloud captions need available credit or your own Soniox key.",
   "captions.preset.default": "Default",
@@ -14,6 +15,7 @@
   "guide.product": "Record with live bilingual captions. Search and replay recordings later.",
   "guide.local": "Audio stays on this device. Turn on cloud captions anytime.",
   "guide.finish": "Start using ZuTalk",
+  "guide.unsaved": "Save or clear the keys you entered to continue.",
   "guide.immediate": "Sign-ins and saved keys stay active even if you skip setup.",
   "nav.collapse": "Hide sidebar",
   "nav.expand": "Show sidebar",

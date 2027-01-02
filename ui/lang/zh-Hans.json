@@ -1,7 +1,8 @@
 {
   "guide.title": "使用引导",
-  "guide.skip": "跳过",
+  "guide.skip": "跳过引导",
   "guide.next": "下一步",
+  "guide.back": "上一步",
   "guide.access": "在首页开始录音，按提示允许音频访问。",
   "guide.cloud": "云端字幕需要可用额度或自己的 Soniox 密钥。",
   "captions.preset.default": "默认",
@@ -14,6 +15,7 @@
   "guide.product": "录音时看双语字幕，结束后搜索和回听。",
   "guide.local": "音频只保存在本机，稍后可开启云端字幕。",
   "guide.finish": "开始使用",
+  "guide.unsaved": "请先保存或清空已填写的密钥，再继续。",
   "guide.immediate": "登录和密钥保存立即生效，跳过引导也会保留。",
   "nav.collapse": "收起侧边栏",
   "nav.expand": "展开侧边栏",

@@ -1,7 +1,8 @@
 {
   "guide.title": "Erste Schritte",
-  "guide.skip": "Überspringen",
+  "guide.skip": "Einrichtung überspringen",
   "guide.next": "Weiter",
+  "guide.back": "Zurück",
   "guide.access": "Starte die Aufnahme auf der Startseite. Erlaube bei Nachfrage den Audiozugriff.",
   "guide.cloud": "Cloud-Untertitel erfordern ein Konto mit Guthaben oder einen eigenen Soniox-Schlüssel.",
   "captions.preset.default": "Standard",
@@ -14,6 +15,7 @@
   "guide.product": "Nimm Gespräche auf, lies Live-Untertitel und finde die Aufnahmen in deiner Mediathek wieder.",
   "guide.local": "Audio bleibt auf diesem Gerät. Untertitel lassen sich später aktivieren.",
   "guide.finish": "ZuTalk starten",
+  "guide.unsaved": "Speichere oder lösche die eingegebenen Schlüssel, um fortzufahren.",
   "guide.immediate": "Anmeldung und gespeicherte Schlüssel bleiben auch beim Überspringen aktiv.",
   "nav.collapse": "Seitenleiste ausblenden",
   "nav.expand": "Seitenleiste einblenden",

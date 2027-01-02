@@ -27,7 +27,7 @@ import { QrCode } from '../ds/QrCode';
 import { shortenAudienceLink } from './HostPage';
 import { LiveCaptions } from './LiveCaptions';
 import { CLOCK_TICK_MS } from './LivePage';
-import { barScale } from '../bus/monitor';
+import { waveLevel } from '../bus/monitor';
 
 function formatMinuteOfDay(min: number): string {
   const clamped = ((Math.floor(min) % 1440) + 1440) % 1440;
@@ -127,7 +127,7 @@ export function VenueView({
   const stageView = venueSetup.stage_view;
   const isMicOff = venue.phase === 'Paused' || venue.phase === 'Quiet' || venue.phase === 'Off';
   const sampled = useFreshLevel(level, !isMicOff);
-  const inputLevel = barScale(level.rms);
+  const inputLevel = waveLevel(level.rms);
 
   const activeSpaceName =
     venue.space_name || venueSetup.space_name || venue.space || venueSetup.space || t('venue.space_none');

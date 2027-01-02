@@ -1,7 +1,8 @@
 {
   "guide.title": "はじめに",
-  "guide.skip": "スキップ",
+  "guide.skip": "設定をスキップ",
   "guide.next": "次へ",
+  "guide.back": "前へ",
   "guide.access": "ホームから録音を開始します。確認画面が出たら音声へのアクセスを許可してください。",
   "guide.cloud": "クラウド字幕には残高のあるアカウントでのログイン、またはご自身の Soniox キーが必要です。",
   "captions.preset.default": "標準",
@@ -14,6 +15,7 @@
   "guide.product": "会話を録音し、リアルタイム字幕を見ながら、後からライブラリで検索・再生できます。",
   "guide.local": "音声はこの端末にのみ保存されます。字幕は後から有効にできます。",
   "guide.finish": "使い始める",
+  "guide.unsaved": "入力したキーを保存するか、入力欄を空にしてから続けてください。",
   "guide.immediate": "ログインとキーの保存はすぐに反映され、スキップしても維持されます。",
   "nav.collapse": "サイドバーを隠す",
   "nav.expand": "サイドバーを表示",

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Column } from '$proto/Column';
 import type { Status } from '$proto/Status';
 import { langName, t, word } from '../bus';
-import { barScale, captionState, dbfs, type MeterReading } from '../bus/monitor';
+import { waveLevel, captionState, dbfs, type MeterReading } from '../bus/monitor';
 import { Icon } from '../ds/icons';
 import { healthView } from '../ds/stateView';
 
@@ -65,7 +65,7 @@ export function RecordingMonitor({ status, input, sampled, showDevice, device, s
       <button type="button" className="monitor-input" aria-label={soundTip ? device + ' · ' + soundTip : device}
         aria-expanded={detail === 'input'} onClick={() => setDetail(detail === 'input' ? null : 'input')}>
         {showDevice ? <span className="monitor-device">{device}</span>
-          : <VoiceWave className="meter" active={sampled} level={barScale(input.rms)} />}
+          : <VoiceWave className="meter" active={sampled} level={waveLevel(input.rms)} />}
         <Icon name="chevron-down" size="s" />
       </button>
       {soundTip && <span className="monitor-tip input-tip" role="tooltip">{soundTip}</span>}

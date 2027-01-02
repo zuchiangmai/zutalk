@@ -22,9 +22,14 @@ export function dbfs(rms: number) {
   return Math.max(FLOOR_DB, Math.min(0, 20 * Math.log10(Math.max(1, rms) / PCM_FULL_SCALE)));
 }
 
+/** Live dots react down to the display floor, including quiet syllables below the caption gate. */
+export function waveLevel(rms: number) {
+  return REST + (1 - REST) * (1 - dbfs(rms) / FLOOR_DB);
+}
+
 /** Fixed gain keeps desktop and venue meters comparable across sessions. */
 export function barScale(rms: number) {
-  return rms <= QUIET_RMS ? REST : REST + (1 - REST) * (1 - dbfs(rms) / FLOOR_DB);
+  return rms <= QUIET_RMS ? REST : waveLevel(rms);
 }
 
 /** The newest block goes on the right. The preceding slots are idle until sampled. */

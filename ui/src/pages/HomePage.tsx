@@ -1,4 +1,4 @@
-import { barScale } from '../bus/monitor';
+import { waveLevel } from '../bus/monitor';
 import { recordingProblem } from './LiveControls';
 import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
 import { useId, useState, type ReactNode } from 'react';
@@ -116,7 +116,7 @@ function HomeInput({ session, phase }: { session: Session | null; phase: State['
     ? session.status.is !== 'Paused' && !!input?.sampled && !recordingProblem(water)?.inputStopped
     : phase === 'Capturing' || phase === 'Armed';
   const fresh = useFreshLevel(session ? (input?.at ?? 0) : venueLevel, enabled);
-  return <VoiceWave size="button" active={fresh} level={barScale(session ? (input?.rms ?? 0) : venueLevel.rms)} />;
+  return <VoiceWave size="button" active={fresh} level={waveLevel(session ? (input?.rms ?? 0) : venueLevel.rms)} />;
 }
 
 /** Pure props Home screen (Main.dc.html): single primary Start button, next-recording setup, topics, import, 0.8 migration. */

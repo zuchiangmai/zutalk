@@ -352,7 +352,7 @@ describe('Guided setup', () => {
       go({ page: 'home' });
       const first = render(<Shell />);
       await screen.findByRole('dialog', { name: 'Welcome to ZuTalk' });
-      fireEvent.click(button('Skip'));
+      fireEvent.click(button('Skip setup'));
       first.unmount();
       render(<Shell />);
       expect(screen.queryByRole('dialog')).toBeNull();
@@ -410,6 +410,83 @@ describe('Guided setup', () => {
     await act(async () => { fireEvent.click(button('Start using ZuTalk')); fireEvent.click(button('Start using ZuTalk')); });
     expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: true });
     expect(dismiss).toHaveBeenCalledOnce();
+  });
+
+  it('keeps only progress on top and orders exit, previous and primary actions at the bottom', () => {
+    const dismiss = vi.fn();
+    render(<GettingStarted state={state} fresh dismiss={dismiss} save={vi.fn()} />);
+    const guide = screen.getByRole('dialog');
+    const footer = () => [...guide.querySelectorAll('footer button')].map(item => item.textContent);
+    expect(guide.querySelector('header button')).toBeNull();
+    expect(guide.querySelector('header [role=progressbar]')).toBeTruthy();
+    expect(footer()).toEqual(['Skip setup', 'Next']);
+    expect(button('Skip setup').classList.contains('guide-skip')).toBe(true);
+    fireEvent.click(button('Next'));
+    expect(footer()).toEqual(['Skip setup', 'Previous', 'Next']);
+    expect(button('Previous').classList.contains('guide-skip')).toBe(false);
+    expect(button('Previous').classList.contains('ghost')).toBe(true);
+    fireEvent.click(button('Previous'));
+    expect(screen.getByRole('combobox', { name: 'App language' })).toBeTruthy();
+    for (let n = 0; n < 3; n++) fireEvent.click(button('Next'));
+    expect(footer()).toEqual(['Previous', 'Start using ZuTalk']);
+    fireEvent.click(button('Previous'));
+    expect(dismiss).not.toHaveBeenCalled();
+    fireEvent.click(button('Skip setup'));
+    expect(dismiss).toHaveBeenCalledOnce();
+  });
+
+  it('advances through every optional step without microphone access, an account, a key or caption languages', async () => {
+    const sent: Command[] = [];
+    const stop = startBus({ async send(command) { sent.push(command); }, listen() { return () => {}; } });
+    const save = vi.fn(async () => true);
+    try {
+      const props = { fresh: true, dismiss: vi.fn(), save };
+      const view = render(<GettingStarted {...props} state={state} />);
+      fireEvent.click(button('Next'));
+      fireEvent.click(button('Allow microphone access'));
+      view.rerender(<GettingStarted {...props} state={{ ...state, mic_check: 'audio.mic.denied' }} />);
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(button('Next').hasAttribute('disabled')).toBe(false);
+      fireEvent.click(button('Next'));
+      fireEvent.click(button('Cloud captions'));
+      fireEvent.click(button('Next'));
+      expect(screen.getByLabelText('Soniox key')).toBeTruthy();
+      expect(button('Next').hasAttribute('disabled')).toBe(false);
+      fireEvent.click(button('Next'));
+      await act(async () => { fireEvent.click(button('Start using ZuTalk')); });
+      expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: false });
+      expect(sent.filter(command => command.do !== 'MicCheck')).toEqual([]);
+    } finally { stop(); }
+  });
+
+  it('holds step changes while a typed key is unsaved or being stored', async () => {
+    let stored = () => {};
+    const dismiss = vi.fn();
+    const stop = startBus({
+      send: () => new Promise<void>(resolve => { stored = resolve; }),
+      listen() { return () => {}; },
+    });
+    try {
+      render(<GettingStarted state={state} fresh dismiss={dismiss} save={vi.fn()} />);
+      for (const name of ['Next', 'Next', 'Cloud captions', 'Next']) fireEvent.click(button(name));
+      fireEvent.change(screen.getByLabelText('Soniox key'), { target: { value: 'test-only' } });
+      expect(button('Next').hasAttribute('disabled')).toBe(true);
+      expect(button('Previous').hasAttribute('disabled')).toBe(true);
+      expect(button('Skip setup').hasAttribute('disabled')).toBe(true);
+      expect(screen.getByText(/save or clear/i)).toBeTruthy();
+      fireEvent.keyDown(screen.getByLabelText('Soniox key'), { key: 'Escape' });
+      expect(dismiss).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByLabelText('Soniox key'), { target: { value: '' } });
+      expect(button('Next').hasAttribute('disabled')).toBe(false);
+      expect(button('Skip setup').hasAttribute('disabled')).toBe(false);
+      fireEvent.change(screen.getByLabelText('Soniox key'), { target: { value: 'test-only' } });
+      fireEvent.click(button('Save Soniox key'));
+      await waitFor(() => expect(button('Skip setup').hasAttribute('disabled')).toBe(true));
+      expect(button('Next').hasAttribute('disabled')).toBe(true);
+      await act(async () => { stored(); });
+      await waitFor(() => expect(button('Next').hasAttribute('disabled')).toBe(false));
+      expect(button('Skip setup').hasAttribute('disabled')).toBe(false);
+    } finally { stop(); }
   });
 
   it('plays new example lines and delayed translations without starting a live session', () => {
@@ -491,8 +568,17 @@ describe('Guided setup', () => {
       });
       expect(waiting()).toBeNull();
       expect(screen.getByRole('heading', { name: 'Audio input' })).toBeTruthy();
+      const dots = document.querySelector('.guide-panel .voice-wave')!;
+      expect(dots.getAttribute('data-sound')).toBe('false');
+      act(() => {
+        take({ kind: 'Signal', is: { seq: 2, signal: { of: 'Level', is: { rms: 64, peak: 223 } } } });
+        flushPendingSignals();
+      });
+      expect(dots.getAttribute('data-sound')).toBe('true');
+      expect(screen.queryByRole('heading', { name: 'Sound detected' })).toBeNull();
       act(() => vi.advanceTimersByTime(500));
       expect(waiting()).toBeTruthy();
+      expect(dots.getAttribute('data-sound')).toBe('false');
       view.rerender(<GettingStarted {...props} state={state} />);
       expect(waiting()).toBeNull();
       view.unmount();
@@ -590,7 +676,7 @@ describe('Guided setup', () => {
       expect(button('Next').hasAttribute('disabled')).toBe(true);
       await act(async () => { fireEvent.click(button('Save Soniox key')); });
       expect(key.value).toBe('');
-      fireEvent.click(button('Skip'));
+      fireEvent.click(button('Skip setup'));
       expect(sent).toEqual([{ do: 'OwnKey', service: 'soniox', key: 'test-only' }]);
       expect(save).not.toHaveBeenCalled();
     } finally { stop(); }
