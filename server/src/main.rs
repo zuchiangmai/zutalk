@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use zu::Doc;
 use zutalk_server::{
     BoxFuture, Config, DEFAULT_DAILY_OPENROUTER_TIMES, DEFAULT_DAILY_SONIOX_TIMES, Directory,
-    Hosts, Invites, OpenRouter, Refusal, Server, Soniox, serve,
+    Hosts, Invites, OpenRouter, Refusal, Server, Soniox, Telegram, ops::OPS_KEY_MIN_BYTES, serve,
 };
 
 /// How long a DID's host has to give its document; the same as for any upstream
@@ -117,6 +117,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Charged whole, so small: a long write leases again.
         slice: env("OPENROUTER_SLICE_MICROS", "100000").parse()?,
     };
+    let secret = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    config.watch.ops_key = secret("ZUTALK_OPS_KEY");
+    if config.watch.ops_key.as_ref().is_some_and(|key| key.len() < OPS_KEY_MIN_BYTES) {
+        return Err(format!("ZUTALK_OPS_KEY: shorter than {OPS_KEY_MIN_BYTES} bytes").into());
+    }
+    config.watch.source_header = secret("ZUTALK_SOURCE_HEADER");
+    config.watch.telegram = match (secret("TELEGRAM_BOT_TOKEN"), secret("TELEGRAM_CHAT_ID")) {
+        (Some(token), Some(chat)) => Some(Telegram {
+            http: http.clone(),
+            api: env("TELEGRAM_API", "https://api.telegram.org"),
+            token,
+            chat,
+        }),
+        (None, None) => None,
+        _ => return Err("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID go together".into()),
+    };
+    zutalk_log::info!(
+        "server.watch",
+        pages = config.watch.ops_key.is_some(),
+        bot = config.watch.telegram.is_some(),
+        header = config.watch.source_header.is_some()
+    );
     let (directory, hosts) = (Arc::new(Resolver(http.clone())), Arc::new(Web(http)));
     let server = Server::open(config, directory, hosts, [Arc::new(soniox), Arc::new(openrouter)])?;
     let listener = tokio::net::TcpListener::bind(env("ZUTALK_LISTEN", "127.0.0.1:8000")).await?;

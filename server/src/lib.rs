@@ -4,14 +4,24 @@
 //! checks it, keeps what it needs as proof, and answers. Keys it makes it does not keep; rooms
 //! it keeps are ciphertext. It relays sign-ins, and sees no word of a conversation. Rate
 //! limits, TLS, and the pages it is read with are the edge's.
+//!
+//! Beside that it hears what installs report about themselves (`telemetry`), keeps what
+//! people choose to send (`feedback`), tells the operator when something is wrong (`alert`),
+//! and shows it all on pages of its own that only the operator's key opens (`ops`).
 
+pub mod alert;
 mod city;
+pub mod feedback;
 mod ledger;
+pub mod limit;
+pub mod ops;
 mod relay;
 mod reports;
 mod room;
 mod tasks;
+pub mod telemetry;
 
+pub use crate::alert::Telegram;
 pub use crate::city::{
     CITY_CACHE_MAX, CITY_DOC, CITY_FETCH_BUDGET_MS, CITY_HOST, CITY_MAX_PAGES, CITY_MAX_RECORDS,
     CITY_REFETCH_MS, CITY_SLOW, CITY_TTL_MS, CITY_WAIT_MS, CityTimes, Hosts, NOT_COORDINATOR,
@@ -67,6 +77,19 @@ pub struct Config {
     pub invites: Option<Invites>,
     /// Daily key-lease cap per service (`[soniox, openrouter]`).
     pub daily: [u32; 2],
+    /// How what installs report is watched and read.
+    pub watch: Watch,
+}
+
+/// What the operator decides about what installs report: the key that opens the pages (none:
+/// the pages are not there), the bot alerts go to (none: they are only logged), and the
+/// header the edge puts a client's address in (none: the connection's own address counts).
+/// The key and the bot's token are secrets: this has no `Debug`.
+#[derive(Default)]
+pub struct Watch {
+    pub ops_key: Option<String>,
+    pub telegram: Option<Telegram>,
+    pub source_header: Option<String>,
 }
 
 impl Config {
@@ -86,6 +109,7 @@ impl Config {
             relay: (1000, 300_000),
             invites: None,
             daily: [DEFAULT_DAILY_SONIOX_TIMES, DEFAULT_DAILY_OPENROUTER_TIMES],
+            watch: Watch::default(),
         }
     }
 }
@@ -100,6 +124,10 @@ pub struct Server {
     book: Mutex<ledger::Book>,
     rooms: Mutex<HashMap<String, room::Room>>,
     relay: Mutex<HashMap<String, (i64, axum::body::Bytes)>>,
+    pub(crate) telemetry: telemetry::Telemetry,
+    pub(crate) feedback: feedback::Counts,
+    pub(crate) sent: alert::Sent,
+    pub(crate) tries: ops::Tries,
     pub(crate) tasks: tasks::Tasks,
 }
 
@@ -144,6 +172,8 @@ impl Server {
             second,
             config.daily,
         )?);
+        let telemetry = telemetry::Telemetry::open(&config.data.join("telemetry.db"))
+            .map_err(|_| std::io::Error::other("telemetry.db"))?;
         Ok(Arc::new(Server {
             config,
             directory,
@@ -153,6 +183,10 @@ impl Server {
             book,
             rooms: Mutex::new(HashMap::new()),
             relay: Mutex::default(),
+            telemetry,
+            feedback: feedback::Counts::new(),
+            sent: alert::Sent::new(),
+            tries: ops::Tries::new(),
             tasks: tasks::Tasks::new(),
         }))
     }
@@ -168,6 +202,22 @@ impl Server {
                     () = tokio::time::sleep(std::time::Duration::from_millis(SWEEP_EVERY_MS)) => {
                         sweeper.sweep(now());
                     }
+                }
+            }
+        });
+    }
+
+    /// Start the supervised task that watches what installs report (`server.watch`): every
+    /// `WATCH_EVERY_MS` it removes what is past its keeping and raises what the rules find.
+    pub fn start_watch(self: &Arc<Self>) {
+        let watcher = self.clone();
+        let cancel = self.tasks.token();
+        self.tasks.spawn("server.watch", async move {
+            loop {
+                watcher.watch(now());
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(alert::WATCH_EVERY_MS)) => {}
                 }
             }
         });
@@ -241,10 +291,23 @@ type Route = fn() -> MethodRouter<Arc<Server>>;
 
 /// Every route: its path, the code the log says for it (a path has `{id}` in it, which is no
 /// plain text, and a request's own path may hold a room's id), and what answers it.
-const ROUTES: [(&str, &str, Route); 9] = [
+const ROUTES: [(&str, &str, Route); 16] = [
     ("/v1/errors", "errors", || {
         post(reports::receive).layer(DefaultBodyLimit::max(reports::MAX_BYTES))
     }),
+    ("/v1/telemetry", "telemetry", || {
+        post(telemetry::receive).layer(DefaultBodyLimit::max(telemetry::BATCH_MAX_BYTES))
+    }),
+    ("/v1/telemetry/forget", "telemetry.forget", || {
+        post(telemetry::forget).layer(DefaultBodyLimit::max(reports::MAX_BYTES))
+    }),
+    ("/v1/feedback", "feedback", || {
+        post(feedback::receive).layer(DefaultBodyLimit::max(feedback::BODY_MAX_BYTES))
+    }),
+    ("/ops", "ops", || get(ops::overview)),
+    ("/ops/install", "ops.install", || get(ops::install)),
+    ("/ops/feedback", "ops.feedback", || get(ops::feedback_list)),
+    ("/ops/feedback/bundle", "ops.bundle", || get(ops::bundle)),
     ("/healthz", "healthz", || get(|| async { "ok" })),
     ("/grants", "grants", || post(ledger::grant)),
     ("/quota", "quota", || post(ledger::quota)),
@@ -282,8 +345,10 @@ pub fn app(server: Arc<Server>) -> Router {
         response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         response
     };
+    let ops_enabled = server.config.watch.ops_key.is_some();
     ROUTES
         .iter()
+        .filter(|(path, _, _)| ops_enabled || !path.starts_with("/ops"))
         .fold(Router::new(), |router, (path, _, answer)| router.route(path, answer()))
         .layer(DefaultBodyLimit::max(relay::MESSAGE))
         .layer(map_response(no_store))
@@ -297,7 +362,9 @@ const SWEEP_EVERY_MS: u64 = 30_000;
 /// Serve on `listener`, and sweep every `SWEEP_EVERY_MS`, until the process ends.
 pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> std::io::Result<()> {
     server.start_sweeper();
-    let served = axum::serve(listener, app(server.clone())).await;
+    server.start_watch();
+    let service = app(server.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let served = axum::serve(listener, service).await;
     server.tasks.cancel();
     served
 }

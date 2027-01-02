@@ -50,6 +50,7 @@ mod capture;
 mod hear;
 mod line;
 mod sink;
+mod tap;
 
 pub use capture::{CAPTURE_KEEP_EVENTS, Carrier, Entered, Seen, capture, carrier, carry};
 pub use line::{Line, Value};
@@ -57,6 +58,7 @@ pub use sink::{
     Guard, LOG_FILE_BYTES, LOG_FILES_KEPT, LOG_FLUSH_WAIT_MS, LOG_QUEUE_LINES, Limits, Open, Scope,
     files, files_with, flush, install, lost, must_turn, refused,
 };
+pub use tap::{Reportable, Reported, TAP_QUEUE_EVENTS, TELEMETRY, Tap, reportable};
 
 /// The most bytes of any text in a line, a code's included: room for an id or a code, none for
 /// a sentence.
@@ -87,6 +89,13 @@ impl Level {
             Level::Info => "info",
             Level::Debug => "debug",
         }
+    }
+
+    /// The level a line says: the reverse of `code`.
+    pub fn from_code(code: &str) -> Option<Level> {
+        [Level::Error, Level::Warn, Level::Info, Level::Debug]
+            .into_iter()
+            .find(|level| level.code() == code)
     }
 
     /// The level a setting such as `ZUTALK_LOG` asks for: `debug`, or else `info`.

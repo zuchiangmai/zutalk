@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { Switch } from '@base-ui/react/switch';
 import type { Key } from '../bus/words';
 
@@ -10,18 +11,19 @@ export function ErrorReporting({
   change: (enabled: boolean) => void;
   t: (key: Key) => string;
 }) {
+  const hintId = useId();
   return (
     <div className="error-reporting">
       <div>
         <strong>{t('reports.title')}</strong>
-        <p id="report-hint">{t('reports.hint')}</p>
+        <p id={hintId}>{t('reports.hint')}</p>
       </div>
       <Switch.Root
         className="report-switch"
         checked={enabled}
         onCheckedChange={change}
         aria-label={t('reports.title')}
-        aria-describedby="report-hint"
+        aria-describedby={hintId}
       >
         <Switch.Thumb />
       </Switch.Root>
