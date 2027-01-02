@@ -12,14 +12,15 @@ pub use crate::app::core::{
 use crate::app::diagnostics::{DiagnosticFile, Diagnostics};
 pub use crate::app::proto::Notices;
 use crate::app::proto::{
-    AuthFlow, Change, CitySpace, Command, Device, From, HostState, IMPORT_BATCH_MAX_FILES,
-    Level as SoundLevel, LocalShelf, Quality, Quota, Session, Sound, State, Status, UpdateStatus,
-    VenuePhase, VenueStatus,
+    AuthFlow, Change, CitySpace, Command, Device, FEEDBACK_NOTE_MAX_CHARS, FeedbackState, From,
+    HostState, IMPORT_BATCH_MAX_FILES, Level as SoundLevel, LocalShelf, Quality, Quota, Session,
+    Sound, State, Status, UpdateStatus, VenuePhase, VenueStatus,
 };
 pub use crate::app::recording::{DRAFT_QUEUE_LINES, TAPE_QUEUE_BLOCKS};
+use crate::app::reporting::{ReportingMode, reporting_mode};
 pub use crate::app::work::DESK_QUEUE_JOBS;
 use crate::app::work::{BootOut, ImportSpec, OwnKeyOut, Refreshed, SignedOut, Survey, Work};
-use crate::capture::audio::Source;
+use crate::capture::audio::{SYSTEM_AUDIO_UNSUPPORTED, Source};
 use crate::capture::clock::wall_ms;
 use crate::id::identity::{self, AuthEvent, auth_step};
 use crate::id::keys::Service;
@@ -27,7 +28,7 @@ use crate::id::quota;
 use crate::knowledge::topic;
 use crate::live::frame::{Frame, MAX_COLUMNS};
 use crate::live::lane::{self, Mode};
-use crate::out::city::{Calendar, Filing};
+use crate::out::city::{self, Calendar, Filing};
 use crate::out::export::{EXPORTERS, Make};
 use crate::out::host::{HostStepEvent, host_step};
 use crate::record::migrate;
@@ -110,6 +111,7 @@ pub fn next_refresh(dirty: u64, in_flight: Option<u64>, synced: u64) -> Option<u
 
 pub(crate) enum Msg {
     Do(Command),
+    ReserveExitUpdate(tokio::sync::oneshot::Sender<bool>),
     Booted(Box<BootOut>),
     Devices(Vec<Device>),
     MicEnded(Arc<()>, Option<&'static str>),
@@ -130,6 +132,7 @@ pub(crate) enum Msg {
     LocalDiscarded(Result<LocalShelf, &'static str>),
     Copied,
     Diagnosed(Result<DiagnosticFile, &'static str>),
+    FeedbackDone(Result<String, &'static str>),
     RotationSaved,
     TopicsChanged,
     TopicRemembered,
@@ -159,6 +162,7 @@ impl Msg {
     fn kind(&self) -> &'static str {
         match self {
             Msg::Do(command) => command.kind(),
+            Msg::ReserveExitUpdate(_) => "ReserveExitUpdate",
             Msg::Booted(_) => "Booted",
             Msg::Devices(_) => "Devices",
             Msg::MicEnded(..) => "MicEnded",
@@ -179,6 +183,7 @@ impl Msg {
             Msg::LocalDiscarded(_) => "LocalDiscarded",
             Msg::Copied => "Copied",
             Msg::Diagnosed(_) => "Diagnosed",
+            Msg::FeedbackDone(_) => "FeedbackDone",
             Msg::RotationSaved => "RotationSaved",
             Msg::TopicsChanged => "TopicsChanged",
             Msg::TopicRemembered => "TopicRemembered",
@@ -243,6 +248,9 @@ pub(crate) struct Hub {
     state: State,
     sent: Option<State>,
     recording: Option<(String, u64, watch::Sender<Mode>, watch::Sender<u64>)>,
+    /// The sound the recording under way froze when it started and the microphone its capture
+    /// is told to hold: set while a recording with a microphone runs.
+    recording_mic: Option<(Sound, watch::Sender<Option<String>>)>,
     importing: BTreeMap<String, u64>,
     refining: BTreeMap<String, (u64, RecordingPhase)>,
     filing: BTreeMap<String, u64>,
@@ -291,6 +299,7 @@ impl Hub {
             version: env!("CARGO_PKG_VERSION").into(),
             languages: crate::live::lang::ALL.iter().map(|profile| profile.lang.into()).collect(),
             exporters: EXPORTERS.iter().map(|exporter| exporter.id.into()).collect(),
+            system_audio: work.system_audio(),
             ..State::default()
         };
         Self {
@@ -315,6 +324,7 @@ impl Hub {
             state,
             sent: None,
             recording: None,
+            recording_mic: None,
             importing: BTreeMap::new(),
             refining: BTreeMap::new(),
             filing: BTreeMap::new(),
@@ -612,6 +622,15 @@ impl Hub {
     fn take(&mut self, msg: Msg) -> Result<(), &'static str> {
         match msg {
             Msg::Do(command) => self.command(command)?,
+            Msg::ReserveExitUpdate(reply) => {
+                let idle = self.boot == Boot::Ready
+                    && matches!(self.state.update_status, UpdateStatus::Ready { .. })
+                    && !self.restart_busy();
+                if reply.send(idle).is_ok() && idle {
+                    self.set_boot(BootEvent::Install, "update.exit");
+                    self.state.update_status = UpdateStatus::Installing;
+                }
+            }
             Msg::Booted(out) => {
                 let BootOut { mut setup, signed, diagnostics, first_run } = *out;
                 let unconfigured =
@@ -626,6 +645,10 @@ impl Hub {
                     setup.record_only = true;
                 }
                 self.state.diagnostics = diagnostics;
+                if setup.sound.needs_system_audio() && !self.state.system_audio {
+                    setup.sound = Sound::Mic;
+                    self.said.say(SYSTEM_AUDIO_UNSUPPORTED);
+                }
                 setup.topics = topic::normalize_selected_topics(setup.topics);
                 setup.venue = setup.venue.normalized();
                 self.state.setup = setup;
@@ -781,6 +804,14 @@ impl Hub {
                     self.said.say(code);
                 }
             },
+            Msg::FeedbackDone(result) => match result {
+                Ok(receipt) => {
+                    self.state.feedback = FeedbackState::Sent { receipt };
+                }
+                Err(code) => {
+                    self.state.feedback = FeedbackState::Failed { code: code.into() };
+                }
+            },
             Msg::RotationSaved => self.state.rotation_unsaved = false,
             Msg::TopicsChanged => {
                 let _ = self.work.configure_venue(&self.state.setup, self.venue_active); // dropped: venue command queue shutting down
@@ -893,6 +924,7 @@ impl Hub {
                 self.state.title_model = status;
                 self.state.title_download_bytes = None;
             }
+            Msg::UpdateReported(_) if self.boot == Boot::Installing => {}
             Msg::UpdateReported(report) => match report {
                 UpdateReport::Disabled => {
                     self.update_manual = false;
@@ -955,7 +987,7 @@ impl Hub {
                 if self.filing.get(&id) == Some(&epoch) {
                     self.filing.remove(&id);
                     if let Some(code) = said {
-                        self.said.say(code);
+                        self.said.say_about(code, &id);
                     }
                     if self.state.setup.keep.is_some() {
                         self.need_retain = true;
@@ -1059,6 +1091,9 @@ impl Hub {
                 if setup.shown.len() > MAX_COLUMNS {
                     return Err("captions.columns");
                 }
+                if setup.sound.needs_system_audio() && !self.state.system_audio {
+                    return Err(SYSTEM_AUDIO_UNSUPPORTED);
+                }
                 setup.caption = setup.caption.normalized();
                 setup.topics = topic::normalize_selected_topics(setup.topics);
                 setup.venue = setup.venue.normalized();
@@ -1070,6 +1105,7 @@ impl Hub {
                     self.state.captions = false;
                 }
                 self.state.setup = setup.clone();
+                self.choose_recording_mic();
                 self.work.save_setup(setup)?;
                 self.work.configure_venue(&self.state.setup, self.venue_active)?;
                 if self.state.setup.venue.enabled
@@ -1387,6 +1423,23 @@ impl Hub {
             Command::File { id, event, audio } => {
                 self.work.begin_file(id, event, audio)?;
             }
+            Command::CancelFile { id } => {
+                if let Some(filing) = self.pending_filings.remove(&id) {
+                    let (said, kept) = city::withdrawn(filing, false);
+                    self.work.fail_filing(id.clone(), kept, said);
+                    self.said.say_about(said, &id);
+                } else if self.filing.contains_key(&id) {
+                    self.work.cancel_file(&id)?;
+                } else {
+                    return Err("city.file.none");
+                }
+            }
+            Command::RetryFile { id } => {
+                if !self.filing.contains_key(&id) {
+                    return Err("city.file.none");
+                }
+                self.work.hurry_file(&id)?;
+            }
             Command::VenueSpaces { address } => self.work.venue_spaces(address),
             Command::VenueSwitchSpace { space, space_name } => {
                 let trimmed_space = space.trim().to_owned();
@@ -1472,6 +1525,41 @@ impl Hub {
                     self.state.captions,
                 )?;
                 self.state.diagnostics = Diagnostics::Preparing;
+            }
+            Command::SendFeedback { note, include_diagnostics } => {
+                if matches!(self.state.feedback, FeedbackState::Sending) {
+                    return Err("busy");
+                }
+                let valid_note = note.chars().count() <= FEEDBACK_NOTE_MAX_CHARS
+                    && note.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'));
+                if !valid_note || (note.trim().is_empty() && !include_diagnostics) {
+                    return Err("feedback.invalid");
+                }
+                let attach_install = reporting_mode(&self.state.setup) == ReportingMode::Telemetry;
+                self.work.send_feedback(
+                    note,
+                    include_diagnostics,
+                    attach_install,
+                    self.state.setup.spoken.clone(),
+                    self.state.setup.shown.clone(),
+                    self.state.setup.sound,
+                    self.state.captions,
+                )?;
+                self.state.feedback = FeedbackState::Sending;
+            }
+            Command::ClearFeedback => {
+                if !matches!(self.state.feedback, FeedbackState::Sending) {
+                    self.state.feedback = FeedbackState::Idle;
+                }
+            }
+            Command::CopyFeedbackReceipt => {
+                if let FeedbackState::Sent { receipt } = &self.state.feedback {
+                    self.work.copy_text(receipt.clone())?;
+                }
+            }
+            Command::ResetTelemetryId => {
+                self.work.reset_telemetry_id();
+                self.said.say("telemetry.reset");
             }
         }
         Ok(())
@@ -1654,6 +1742,13 @@ impl Hub {
         };
         let (mode, watching) = watch::channel(Mode::Recording);
         let (reconnect, reconnect_rx) = watch::channel(0u64);
+        let (sound, device) = match &source {
+            Source::Mic { device } => (Some(Sound::Mic), device.clone()),
+            Source::Both { device } => (Some(Sound::Both), device.clone()),
+            Source::System | Source::File(_) => (None, None),
+        };
+        let (mic, mic_rx) = watch::channel(device);
+        let recording_mic = sound.map(|sound| (sound, mic));
         let refine_gen = self.bump_job_gen();
         let caption_tree = self.tree.child("captions");
         self.work.start_recording(
@@ -1665,6 +1760,7 @@ impl Hub {
             captions,
             watching,
             reconnect_rx,
+            mic_rx,
             caption_tree.clone(),
             self.frame_reg.clone(),
             self.session_reg.clone(),
@@ -1698,7 +1794,25 @@ impl Hub {
         }));
         self.caption_tree = Some(caption_tree);
         self.recording = Some((id, refine_gen, mode, reconnect));
+        self.recording_mic = recording_mic;
         Ok(())
+    }
+
+    /// A recording under way follows the setup's microphone for as long as the setup's sound
+    /// is the one it started with: the same sources, another device in one of them. A setup
+    /// with another sound is for the next recording, and this one keeps what it has.
+    fn choose_recording_mic(&self) {
+        if let Some((sound, mic)) = &self.recording_mic
+            && *sound == self.state.setup.sound
+        {
+            mic.send_if_modified(|device| {
+                let changed = *device != self.state.setup.device;
+                if changed {
+                    device.clone_from(&self.state.setup.device);
+                }
+                changed
+            });
+        }
     }
 
     fn mode(&self, mode: Mode) -> Result<(), &'static str> {
@@ -1722,6 +1836,7 @@ impl Hub {
     fn stop(&mut self) {
         self.reconnect_after_key = false;
         if let Some((id, refine_gen, mode, _)) = self.recording.take() {
+            self.recording_mic = None;
             self.caption_tree = None;
             mode.send_replace(Mode::Stopped);
             self.state.captions = false;

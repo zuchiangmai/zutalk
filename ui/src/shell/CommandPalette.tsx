@@ -7,6 +7,7 @@ import { go } from '../bus/route';
 import { langName, t, when, word } from '../bus/words';
 import { Icon } from '../ds/icons';
 import { Tag } from '../ds/primitives';
+import { searchSettings, setSettingLanding, type SettingEntry } from './settingsIndex';
 
 /** Input debounce for ⌘K search so rapid typing does not flood SQLite query cancellations (P3.md §3.4). */
 export const SEARCH_DEBOUNCE_MS = 120;
@@ -42,10 +43,12 @@ export type CommandPaletteViewProps = {
   query: string;
   onQueryChange: (next: string) => void;
   hits: readonly SearchHit[];
+  settings?: readonly SettingEntry[];
   titleById?: ReadonlyMap<string, string>;
   loading: boolean;
   error: string | null;
   onSelect: (hit: SearchHit) => void;
+  onSelectSetting?: (entry: SettingEntry) => void;
   onClose: () => void;
 };
 
@@ -55,10 +58,12 @@ export function CommandPaletteView({
   query,
   onQueryChange,
   hits,
+  settings = [],
   titleById,
   loading,
   error,
   onSelect,
+  onSelectSetting,
   onClose,
 }: CommandPaletteViewProps) {
   const paletteRef = useRef<HTMLDivElement>(null);
@@ -66,6 +71,8 @@ export function CommandPaletteView({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
   const [selected, setSelected] = useState(0);
+  const settingItems = onSelectSetting ? settings : [];
+  const totalItems = settingItems.length + hits.length;
 
   useEffect(() => {
     if (open) {
@@ -88,7 +95,7 @@ export function CommandPaletteView({
 
   useEffect(() => {
     setSelected(0);
-  }, [query, hits.length]);
+  }, [query, totalItems]);
 
   if (!open) return null;
 
@@ -122,17 +129,25 @@ export function CommandPaletteView({
     }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (hits.length > 0) setSelected((prev) => (prev + 1) % hits.length);
+      if (totalItems > 0) setSelected((prev) => (prev + 1) % totalItems);
       return;
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (hits.length > 0) setSelected((prev) => (prev - 1 + hits.length) % hits.length);
+      if (totalItems > 0) setSelected((prev) => (prev - 1 + totalItems) % totalItems);
       return;
     }
-    if (e.key === 'Enter' && hits[selected]) {
-      e.preventDefault();
-      onSelect(hits[selected]);
+    if (e.key === 'Enter') {
+      if (selected < settingItems.length && onSelectSetting) {
+        e.preventDefault();
+        onSelectSetting(settingItems[selected]);
+      } else {
+        const hit = hits[selected - settingItems.length];
+        if (hit) {
+          e.preventDefault();
+          onSelect(hit);
+        }
+      }
     }
   };
 
@@ -163,18 +178,40 @@ export function CommandPaletteView({
 
         <div className="palette-list" role="listbox">
           {error && <div className="palette-empty">{word('code', error)}</div>}
-          {!error && query.trim() && !loading && hits.length === 0 && (
+          {!error && query.trim() && !loading && totalItems === 0 && (
             <div className="palette-empty">{t('nomatch')}</div>
           )}
+          {settingItems.map((entry, idx) => (
+            <button
+              key={`setting:${entry.id}`}
+              type="button"
+              role="option"
+              aria-selected={idx === selected}
+              className={`palette-item${idx === selected ? ' on' : ''}`}
+              onMouseEnter={() => setSelected(idx)}
+              onClick={() => onSelectSetting?.(entry)}
+            >
+              <Tag>{t('nav.settings')}</Tag>
+              <span className="palette-snippet">{t(entry.titleKey)}</span>
+              {entry.sectionKey !== entry.titleKey && (
+                <span className="k palette-rec-title" title={t(entry.sectionKey)}>
+                  {t(entry.sectionKey)}
+                </span>
+              )}
+            </button>
+          ))}
           {!error &&
-            hits.map((hit, idx) => {
+            hits.map((hit, hitIdx) => {
+              const idx = settingItems.length + hitIdx;
               const resolvedTitle =
-                hit.kind === 'Title' ? undefined : titleById?.get(hit.recording_id);
+                hit.kind === 'Title'
+                  ? undefined
+                  : (titleById?.get(hit.recording_id) ?? (hit.title || when(hit.started)));
               const subtitle =
                 resolvedTitle ?? (hit.lang ? langName(hit.lang, hit.lang) : null);
               return (
                 <button
-                  key={`${hit.recording_id}:${hit.kind}:${hit.key}:${hit.lang}:${idx}`}
+                  key={`${hit.recording_id}:${hit.kind}:${hit.key}:${hit.lang}:${hitIdx}`}
                   type="button"
                   role="option"
                   aria-selected={idx === selected}
@@ -183,7 +220,7 @@ export function CommandPaletteView({
                   onClick={() => onSelect(hit)}
                 >
                   <Tag>{hitKindLabel(hit.kind)}</Tag>
-                  <span className="palette-snippet">{hit.snippet}</span>
+                  <span className="palette-snippet">{hit.snippet || when(hit.started)}</span>
                   {subtitle && (
                     <span className="k palette-rec-title" title={subtitle}>
                       {subtitle}
@@ -230,8 +267,16 @@ export function CommandPalette({ open, recentRows = [], onClose }: CommandPalett
       : null,
   );
 
+  const tzOffsetMin = useMemo(() => -new Date().getTimezoneOffset() || 0, []);
   const result = useQuery(
-    open && debounced ? { view: 'Search', query: debounced, limit: SEARCH_PALETTE_MAX_HITS } : null,
+    open && debounced
+      ? {
+          view: 'Search',
+          query: debounced,
+          limit: SEARCH_PALETTE_MAX_HITS,
+          tz_offset_min: tzOffsetMin,
+        }
+      : null,
   );
   const hits = result.data?.hits ?? [];
 
@@ -251,16 +296,24 @@ export function CommandPalette({ open, recentRows = [], onClose }: CommandPalett
     return map;
   }, [recentRows, recentTitlesQuery.data?.rows, hits]);
 
+  const settingHits = useMemo(() => (raw.trim() ? searchSettings(raw) : []), [raw]);
+
   return (
     <CommandPaletteView
       open={open}
       query={raw}
       onQueryChange={setRaw}
       hits={hits}
+      settings={settingHits}
       titleById={titleById}
       loading={result.status === 'loading'}
       error={result.error}
       onClose={onClose}
+      onSelectSetting={(entry) => {
+        setSettingLanding(entry.anchor ?? null);
+        go(entry.route);
+        onClose();
+      }}
       onSelect={(hit) => {
         go({
           page: 'reader',

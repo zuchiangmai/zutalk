@@ -13,16 +13,17 @@ use std::sync::{Arc, OnceLock};
 use tauri::{Manager, RunEvent, State, WebviewWindow, WindowEvent, ipc::Channel};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use zutalk::pump::{self, Joins, SHELL_JOINS_MSGS};
-use zutalk::{beat, updates, windows};
+use zutalk::{beat, instance, updates, windows};
 use zutalk_core::app::hub::{Clip, Config, Core};
 use zutalk_core::app::proto::{Command, Event, Query, QueryReply, Session};
+use zutalk_core::app::reporting::TelemetryConfig;
 use zutalk_core::id::keys;
 use zutalk_core::record::migrate::HANDOVER_HELPER_NAME;
 use zutalk_core::rt::queue::{self, Full};
 use zutalk_core::rt::signal::Reading;
 use zutalk_core::rt::stats::{Counter, Spread};
 use zutalk_core::rt::supervise::Tree;
-use zutalk_log::{LOG_FLUSH_WAIT_MS, info};
+use zutalk_log::{LOG_FLUSH_WAIT_MS, info, warn};
 
 /// Exit lifecycle state before any quit or main-window close request.
 const EXIT_IDLE: u8 = 0;
@@ -157,12 +158,19 @@ fn main() {
             let rooms = option_env!("ZUTALK_ROOMS").unwrap_or("https://zutalk.exe.xyz");
             let base = Config::new(data.clone(), server).from_env();
             // The log first, so that all after it is said; without one the app still starts.
-            match zutalk_log::install(&base.logs(), "zutalk", base.log, cfg!(debug_assertions)) {
-                Ok(guard) => {
-                    let _ = app.manage(guard); // dropped: `false` only if one was managed already
-                }
-                Err(error) => eprintln!("ZuTalk has no log: {error}"), // before the log: none
-            }
+            let telemetry_tap =
+                match zutalk_log::install(&base.logs(), "zutalk", base.log, cfg!(debug_assertions))
+                {
+                    Ok(guard) => {
+                        let tap = guard.tap();
+                        let _ = app.manage(guard); // dropped: `false` only if one was managed already
+                        tap
+                    }
+                    Err(error) => {
+                        eprintln!("ZuTalk has no log: {error}"); // before the log: none
+                        None
+                    }
+                };
             info!(
                 "app.start",
                 version = env!("CARGO_PKG_VERSION"),
@@ -170,6 +178,20 @@ fn main() {
                 arch = std::env::consts::ARCH,
                 level = base.log.code()
             );
+            match instance::acquire(&data) {
+                Ok(lock) => {
+                    let _ = app.manage(lock); // dropped: `false` only if one was managed already
+                }
+                Err(instance::AcquireError::AlreadyRunning) => {
+                    warn!("app.instance", code = "busy");
+                    let _ = zutalk_log::flush(LOG_FLUSH_WAIT_MS); // dropped: exiting duplicate instance
+                    std::process::exit(0);
+                }
+                Err(instance::AcquireError::Io(error)) => {
+                    warn!("app.instance", code = "error");
+                    return Err(error.into());
+                }
+            }
             keys::open_store(&data).map_err(|end| format!("{end:?}"))?;
             let primary = app.config().identifier == "xyz.voice.zutalk";
             let old = (cfg!(target_os = "macos") && primary)
@@ -202,6 +224,7 @@ fn main() {
                 clip,
                 check_update,
                 install,
+                telemetry: TelemetryConfig::production(rooms, telemetry_tap),
                 ..base
             };
             let (core, outlet) = Core::start(config).map_err(|end| format!("{end:?}"))?;
@@ -211,6 +234,7 @@ fn main() {
                 gaps: shell.stats().counter("ui.gaps"),
             };
             let (update_tx, update_rx) = updates::channel(shell.stats());
+            app.manage(updates::Options::load(data.join("update-channel"), update_tx.clone()));
             let _ = update_slot.set(update_tx); // dropped: initialized once before any update call
             let (joins_tx, joins_rx) = queue::bounded::<(String, Channel<Event>)>(
                 shell.stats(),
@@ -267,8 +291,10 @@ fn main() {
                             let recording_active = main_close_handle
                                 .try_state::<Reading<Option<Session>>>()
                                 .is_some_and(|s| s.now().1.is_some());
-                            let hosting_active = main_close_handle.state::<Core>().is_hosting();
-                            if recording_active || hosting_active {
+                            let core = main_close_handle.state::<Core>();
+                            let scheduled =
+                                main_close_handle.state::<updates::Options>().scheduled();
+                            if recording_active || core.is_recording_or_hosting() || scheduled {
                                 api.prevent_close();
                                 let _ = main_win_hide.hide(); // dropped: hide window while active recording/hosting shuts down cleanly
                             } else {
@@ -372,6 +398,7 @@ fn main() {
             subscribe,
             drawn,
             query,
+            zutalk::updates::update_options,
             zutalk::diagnostics::diagnostic_file
         ])
         .build(context);
@@ -414,7 +441,9 @@ fn main() {
                                 let recording_active =
                                     session.as_ref().is_some_and(|s| s.now().1.is_some());
                                 let hosting_active = core.is_hosting();
-                                if recording_active
+                                let scheduled = handle.state::<updates::Options>().scheduled();
+                                if scheduled
+                                    || recording_active
                                     || hosting_active
                                     || core.is_recording_or_hosting()
                                 {
@@ -427,6 +456,9 @@ fn main() {
                                     }
                                     let exit_handle = handle.clone();
                                     let exit_flag = exit_phase.clone();
+                                    let watchdog_done =
+                                        Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                    instance::arm_exit_watchdog(watchdog_done.clone(), scheduled);
                                     handle.state::<Tree>().spawn("shell.exit_clean", async move {
                                         if let Some(ref mut sess) = session {
                                             windows::await_clean_exit(
@@ -441,6 +473,10 @@ fn main() {
                                             .wait_exit_idle(EXIT_CLEANUP_WAIT_MS)
                                             .await;
                                         let _ = zutalk_log::flush(LOG_FLUSH_WAIT_MS); // dropped: quitting goes on anyway
+                                        if scheduled {
+                                            updates::apply_on_quit(&exit_handle).await;
+                                        }
+                                        watchdog_done.store(true, Ordering::Release);
                                         exit_flag.store(EXIT_READY, Ordering::Release);
                                         exit_handle.exit(0);
                                     });
@@ -454,6 +490,7 @@ fn main() {
                     }
                 }
                 RunEvent::Exit => {
+                    handle.state::<Core>().mark_clean_exit();
                     let _ = zutalk_log::flush(LOG_FLUSH_WAIT_MS); // dropped: quitting goes on anyway
                 }
                 _ => {}

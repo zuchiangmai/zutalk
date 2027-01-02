@@ -10,7 +10,10 @@ import {
   langSource,
   leaveSettings,
   listenFileDrop,
+  microphoneSettings,
   noticesSource,
+  openFeedbackDialog,
+  openIdentitySheet,
   overlaySource,
   progressSource,
   resolvedThemeSource,
@@ -29,6 +32,7 @@ import {
   useSource,
   venueSelectedSource,
 } from '../bus';
+import { showUpdate, updateSource } from '../bus/updates';
 import { captionOutputsSource } from '../bus/captionOutputs';
 import { importableDrops } from '../bus/diagnostics';
 import { activeStyle, updateActiveStyle } from '../captions/style';
@@ -52,6 +56,7 @@ import { cloudCaptions } from '../bus/captionSetup';
 import { lowQuotaMinutes } from '../bus/quota';
 import { VenuePage } from '../pages/VenuePage';
 import { CommandPalette } from './CommandPalette';
+import { FeedbackDialog } from './FeedbackDialog';
 import { HealthOverlayConnected } from './HealthOverlay';
 import { NoticeToast } from './NoticeToast';
 import { SettingsSidebarConnected } from './SettingsSidebar';
@@ -163,7 +168,7 @@ export function Shell() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || identitySheet !== 'closed' || document.querySelector('.guide-dialog')) return;
+      if (e.defaultPrevented || identitySheet !== 'closed' || document.querySelector('[role="dialog"], .guide-dialog')) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
@@ -259,8 +264,9 @@ export function Shell() {
       (host.is === 'Live' && host.outbound) ||
       (host.is === 'Armed' && host.captions),
   );
-  const hasUpdate = Boolean(
-    state?.update || state?.update_status.is === 'Ready',
+  const updates = useSource(updateSource);
+  const hasUpdate = showUpdate(
+    state?.update ?? (state?.update_status.is === 'Ready' ? state.update_status.version : null), updates,
   );
 
   const unlockCaptionsClickThrough = () => {
@@ -288,14 +294,6 @@ export function Shell() {
     if (!guideAllowed && (guide === 'open' || guide === 'fresh')) setGuide('off');
     if (guide === 'auto' && eligible && guideAllowed && identitySheet === 'closed') setGuide('fresh');
   }, [guide, eligible, guideAllowed, identitySheet]);
-  useEffect(() => {
-    if (!state?.version || state.first_run || state.setup.error_reporting != null) return;
-    try {
-      if (localStorage.getItem('zutalk.reports.v1')) return;
-      localStorage.setItem('zutalk.reports.v1', 'shown');
-      say('reports.notice');
-    } catch { return; }
-  }, [state?.version, state?.first_run, state?.setup.error_reporting]);
   useEffect(() => routeSource.subscribe(() => {
     if (isSettingsRoute(routeSource.getSnapshot()) && identitySheetSource.getSnapshot() === 'closed') {
       setGuide(current => current === 'fresh' || current === 'open' ? 'off' : current);
@@ -469,6 +467,17 @@ export function Shell() {
           liveStatus={route.page === 'live' ? session?.status : undefined}
           onDismiss={seen}
           onShowDiagnostics={diagnosticsVisible ? undefined : () => go({ page: 'settings', section: 'system' })}
+          onOpenRecording={(id) => go({ page: 'reader', id })}
+          onAction={(action) => {
+            if (action.kind === 'mic_settings') {
+              void microphoneSettings();
+            } else if (action.kind === 'account') {
+              go({ page: 'settings', section: 'account' });
+            } else if (action.kind === 'signin') {
+              openIdentitySheet('login');
+            }
+          }}
+          onOpenFeedback={openFeedbackDialog}
           onUndo={(item) => {
             if (item.undo) void send(item.undo);
           }}
@@ -482,6 +491,7 @@ export function Shell() {
       />
 
       <IdentitySheet />
+      <FeedbackDialog />
       {state && showGuide && (
         <GettingStarted state={state} fresh={guide === 'fresh'}
           dismiss={() => { rememberGuide(); setGuide('off'); }}

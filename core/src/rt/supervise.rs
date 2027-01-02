@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -398,6 +398,34 @@ where
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(End::Done),
+                    () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                }
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Like [`again`], ending a retry wait early when `hurry` is notified: the person asked for the
+/// next try now. A notification while an attempt runs is not kept, so it never skips a later wait.
+pub async fn again_hurried<T, F>(
+    hurry: &Notify,
+    mut attempt: impl FnMut() -> F,
+    mut on_wait: impl FnMut(&'static str, u64, u32),
+) -> Result<T, End>
+where
+    F: Future<Output = Result<T, End>>,
+{
+    let mut n: u32 = 0;
+    loop {
+        match attempt().await {
+            Err(End::Retry(why)) => {
+                n = n.saturating_add(1);
+                let wait_ms = again_wait_ms(n);
+                on_wait(why, wait_ms, n);
+                tokio::select! {
+                    biased;
+                    () = hurry.notified() => {}
                     () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
                 }
             }

@@ -3,6 +3,7 @@ import type { Event } from '$proto/Event';
 import type { Frame } from '$proto/Frame';
 import type { HostEvent } from '$proto/HostEvent';
 import type { Level } from '$proto/Level';
+import type { Setup } from '$proto/Setup';
 import type { Progress } from '$proto/Progress';
 import type { Query } from '$proto/Query';
 import type { QueryReply } from '$proto/QueryReply';
@@ -11,6 +12,7 @@ import type { Signal } from '$proto/Signal';
 import type { State } from '$proto/State';
 import type { Tally } from '$proto/Tally';
 import type { Water } from '$proto/Water';
+import { filingOutcomeShown, resetFilingOutcomes } from './filing';
 import { dispatchIdentityEvent, resetIdentitySheet } from './identity';
 import { InputMonitor, type MeterReading, type Overview } from './monitor';
 import { queryCache } from './query';
@@ -41,6 +43,7 @@ export type NoticeItem = {
   n: number;
   code: string;
   undo?: Command;
+  rec?: string;
   at: number;
 };
 
@@ -115,6 +118,7 @@ const sessionCell = createCell<Session | null>(null);
 const levelCell = createCell<Level>(EMPTY_LEVEL);
 let monitor: InputMonitor | null = null;
 const meterCell = createCell<MeterReading | null>(null);
+const recordingInputCell = createCell<RecordingInput | null>(null);
 const elapsedCell = createCell(0);
 const overviewCell = createCell<Overview | null>(null);
 const progressCell = createCell<Progress>(EMPTY_PROGRESS);
@@ -133,6 +137,17 @@ export const frameSource: Source<Frame | null> = frameCell;
 export const sessionSource: Source<Session | null> = sessionCell;
 export const levelSource: Source<Level> = levelCell;
 export const meterSource: Source<MeterReading | null> = meterCell;
+/** The input the running recording hears: the sound it started with, and the microphone of the setup for as long as the setup keeps that sound. */
+export type RecordingInput = Pick<Setup, 'sound' | 'device'>;
+
+/** What a recording hears once the core holds `setup`: it follows the microphone of a setup with its own sound at once, and a setup with another sound is for the next recording. */
+export function followInput(hearing: RecordingInput | null, setup: Setup): RecordingInput {
+  if (hearing && (hearing.sound !== setup.sound || hearing.device === setup.device)) return hearing;
+  return { sound: setup.sound, device: setup.device };
+}
+
+/** The input of the recording under way, null when none runs. */
+export const recordingInputSource: Source<RecordingInput | null> = recordingInputCell;
 export const elapsedSource: Source<number> = elapsedCell;
 export const overviewSource: Source<Overview | null> = overviewCell;
 export const progressSource: Source<Progress> = progressCell;
@@ -155,13 +170,13 @@ export function failCityLoad(address: string, error: string): void {
 
 let noticeSeq = 0;
 
-/** Appends a notice, dropping the oldest if NOTICE_MAX_ITEMS is exceeded. */
-export function say(code: string, undo?: Command): number {
+/** Appends a notice, dropping the oldest if NOTICE_MAX_ITEMS is exceeded; `rec` is the recording it is about. */
+export function say(code: string, undo?: Command, rec?: string): number {
   if (code === 'sign_in.first') {
     dispatchIdentityEvent({ is: 'SignInRequired' });
   }
   const id = ++noticeSeq;
-  const item: NoticeItem = { n: id, code, undo, at: Date.now() };
+  const item: NoticeItem = { n: id, code, undo, rec, at: Date.now() };
   noticesCell.update((prev) => {
     const next = [...prev, item];
     return next.length > NOTICE_MAX_ITEMS ? next.slice(next.length - NOTICE_MAX_ITEMS) : next;
@@ -231,6 +246,8 @@ function applySignal(signal: Signal): void {
         overviewCell.set(!signal.is && monitor ? monitor.finish() : null);
         monitor = signal.is ? new InputMonitor(signal.is.id) : null;
         meterCell.set(null);
+        const setup = signal.is && stateCell.getSnapshot()?.setup;
+        recordingInputCell.set(setup ? followInput(null, setup) : null);
         if (signal.is) waterCell.set(null);
         elapsedCell.set(0);
       } else if (signal.is?.status.is === 'Paused' && monitor) {
@@ -335,6 +352,7 @@ export function take(event: Event): void {
       if (detachedSession) navigate({ is: 'SessionStarted' });
     }
     stateCell.set(event.is);
+    if (sessionCell.getSnapshot()) recordingInputCell.set(followInput(recordingInputCell.getSnapshot(), event.is.setup));
     queryCache.retryPending();
     if (event.is.captions) {
       wakeVitals?.();
@@ -369,12 +387,14 @@ export function take(event: Event): void {
     }
     queryCache.invalidate(event.is);
   } else if (event.kind === 'Notice') {
-    if (CITY_CALENDAR_ERROR_CODES.has(event.is)) {
-      cityLoadCell.update((prev) =>
-        prev.status === 'loading' ? { status: 'error', address: prev.address, error: event.is } : prev,
-      );
+    const load = cityLoadCell.getSnapshot();
+    if (load.status === 'loading' && CITY_CALENDAR_ERROR_CODES.has(event.is)) {
+      cityLoadCell.set({ status: 'error', address: load.address, error: event.is });
+      return;
     }
     say(event.is);
+  } else if (event.kind === 'About') {
+    if (!filingOutcomeShown(event.is.id)) say(event.is.code, undefined, event.is.id);
   }
 }
 
@@ -527,12 +547,14 @@ export function resetChannel(): void {
   for (const k of Object.keys(pendingSignals) as Signal['of'][]) delete pendingSignals[k];
   lastLiveHostEvent = null;
   detachedSession = null;
+  resetFilingOutcomes();
   stateCell.set(null);
   frameCell.set(null);
   sessionCell.set(null);
   levelCell.set(EMPTY_LEVEL);
   monitor = null;
   meterCell.set(null);
+  recordingInputCell.set(null);
   elapsedCell.set(0);
   overviewCell.set(null);
   progressCell.set(EMPTY_PROGRESS);

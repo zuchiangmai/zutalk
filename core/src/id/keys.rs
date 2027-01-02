@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -167,11 +167,8 @@ fn read(dir: &Path) -> Result<Kept, End> {
 fn write(dir: &Path, kept: &Kept) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     private(dir, 0o700)?;
-    let (json, new) = (Zeroizing::new(serde_json::to_vec(&**kept)?), dir.join("secrets.new"));
-    let mut file = fs::File::create(&new)?;
-    private(&new, 0o600)?;
-    file.write_all(&json).and_then(|()| file.sync_all())?;
-    fs::rename(new, dir.join("secrets.json"))
+    let json = Zeroizing::new(serde_json::to_vec(&**kept)?);
+    crate::rt::durable::write_private(&dir.join("secrets.json"), &json)
 }
 
 /// Only this account may open `path`. Only macOS keeps the file, so other systems need not.

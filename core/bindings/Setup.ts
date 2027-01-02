@@ -6,7 +6,8 @@ import type { Sound } from "./Sound";
 import type { VenueSetup } from "./VenueSetup";
 
 /**
- * What the next recording will be, which a recording freezes; the interface's language; and
- * how long audio stays on this device once a recording's record is written (`retain`).
+ * What the next recording will be, which a recording freezes, all but the microphone of the
+ * sound it started with: that one it follows while it runs. Also the interface's language,
+ * and how long audio stays on this device once a recording's record is written (`retain`).
  */
-export type Setup = { spoken: Array<string>, shown: Array<string>, record_only: boolean, error_reporting?: boolean, sound: Sound, device: string | null, mode: Mode, language: string | null, keep: number | null, quality: Quality, caption: CaptionPrefs, city: string | null, topics: Array<string>, venue: VenueSetup, };
+export type Setup = { spoken: Array<string>, shown: Array<string>, record_only: boolean, error_reporting?: boolean, telemetry_consent_v?: number, sound: Sound, device: string | null, mode: Mode, language: string | null, keep: number | null, quality: Quality, caption: CaptionPrefs, city: string | null, topics: Array<string>, venue: VenueSetup, };

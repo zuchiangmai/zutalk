@@ -408,7 +408,12 @@ describe('Guided setup', () => {
     expect(save).not.toHaveBeenCalled();
     fireEvent.click(button('Next'));
     await act(async () => { fireEvent.click(button('Start using ZuTalk')); fireEvent.click(button('Start using ZuTalk')); });
-    expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: true });
+    expect(save).toHaveBeenCalledExactlyOnceWith({
+      ...state.setup,
+      record_only: true,
+      error_reporting: true,
+      telemetry_consent_v: 2,
+    });
     expect(dismiss).toHaveBeenCalledOnce();
   });
 
@@ -454,7 +459,12 @@ describe('Guided setup', () => {
       expect(button('Next').hasAttribute('disabled')).toBe(false);
       fireEvent.click(button('Next'));
       await act(async () => { fireEvent.click(button('Start using ZuTalk')); });
-      expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: false });
+      expect(save).toHaveBeenCalledExactlyOnceWith({
+        ...state.setup,
+        record_only: false,
+        error_reporting: true,
+        telemetry_consent_v: 2,
+      });
       expect(sent.filter(command => command.do !== 'MicCheck')).toEqual([]);
     } finally { stop(); }
   });
@@ -507,6 +517,20 @@ describe('Guided setup', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('marks both key providers with equal marks and reminds system audio users to allow access', () => {
+    const system = { ...state, setup: { ...state.setup, sound: 'System' as const } };
+    render(<GettingStarted state={system} fresh dismiss={vi.fn()} save={vi.fn()} />);
+    fireEvent.click(button('Next'));
+    fireEvent.click(button('Next'));
+    fireEvent.click(button('Cloud captions'));
+    fireEvent.click(button('Next'));
+    const marks = [...document.querySelectorAll<HTMLElement>('.guide-key label .model-mark')];
+    expect(marks.map(mark => mark.dataset.model)).toEqual(['soniox', 'openrouter']);
+    expect(new Set(marks.map(mark => mark.style.width + 'x' + mark.style.height)).size).toBe(1);
+    fireEvent.click(button('Next'));
+    expect(screen.getByText('Start recording on the home screen and allow audio access when prompted.')).toBeTruthy();
+  });
+
   it('only tests the microphone on request and releases it when leaving the step', async () => {
     const sent: Command[] = [];
     const stop = startBus({ async send(command) { sent.push(command); }, listen() { return () => {}; } });
@@ -526,7 +550,7 @@ describe('Guided setup', () => {
       fireEvent.click(button('Next'));
       fireEvent.click(screen.getByRole('switch'));
       await act(async () => { fireEvent.click(button('Start using ZuTalk')); });
-      expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: true, error_reporting: false });
+      expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, record_only: true, error_reporting: false, telemetry_consent_v: 2 });
     } finally { stop(); }
   });
 
@@ -655,7 +679,10 @@ describe('Guided setup', () => {
       expect(within(current).getByText('@demo')).toBeTruthy();
       fireEvent.click(button('Next'));
       await act(async () => { fireEvent.click(within(current).getByRole('button', { name: 'Start using ZuTalk' })); });
-      expect(sent.filter(c => c.do === 'Setup')).toEqual([{ do: 'Setup', setup: { ...state.setup, record_only: false } }]);
+      expect(sent.filter(c => c.do === 'Setup')).toEqual([{
+        do: 'Setup',
+        setup: { ...state.setup, record_only: false, error_reporting: true, telemetry_consent_v: 2 },
+      }]);
       expect(sent).not.toContainEqual({ do: 'Start' });
     } finally {
       closeIdentitySheet();
@@ -715,7 +742,13 @@ describe('Guided setup', () => {
     expect(state.setup.language).toBe('en');
     for (let n = 0; n < 3; n++) fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('button').at(-1)!);
     await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('button').at(-1)!); });
-    expect(save).toHaveBeenCalledExactlyOnceWith({ ...state.setup, language: 'zh-Hans', record_only: true });
+    expect(save).toHaveBeenCalledExactlyOnceWith({
+      ...state.setup,
+      language: 'zh-Hans',
+      record_only: true,
+      error_reporting: true,
+      telemetry_consent_v: 2,
+    });
   });
 
   it('keeps caption setup compact and searches each language picker independently', async () => {
@@ -756,7 +789,12 @@ describe('Guided setup', () => {
     expect(save).not.toHaveBeenCalled();
     for (const name of ['Next', 'Next', 'Start using ZuTalk']) await user.click(button(name));
     expect(save).toHaveBeenCalledExactlyOnceWith({
-      ...state.setup, spoken: [], shown: ['en', 'fr', 'de', 'zh'], record_only: false,
+      ...state.setup,
+      spoken: [],
+      shown: ['en', 'fr', 'de', 'zh'],
+      record_only: false,
+      error_reporting: true,
+      telemetry_consent_v: 2,
     });
   });
 
@@ -826,8 +864,8 @@ describe('CommandPalette (⌘K) inside Shell', () => {
               view: 'Search',
               data: {
                 hits: [
-                  { recording_id: 'r1', kind: 'Title', key: 'title', lang: 'en', snippet: 'Kitchen intro' },
-                  { recording_id: 'r2', kind: 'Note', key: 'n7', lang: 'en', snippet: 'Kitchen schedule note' },
+                  { recording_id: 'r1', kind: 'Title', key: 'title', lang: 'en', snippet: 'Kitchen intro', title: '', started: 0 },
+                  { recording_id: 'r2', kind: 'Note', key: 'n7', lang: 'en', snippet: 'Kitchen schedule note', title: '', started: 0 },
                 ],
                 truncated: false,
               },
@@ -900,8 +938,8 @@ describe('CommandPalette (⌘K) inside Shell', () => {
               view: 'Search',
               data: {
                 hits: [
-                  { recording_id: 'r-tag', kind: 'Tag', key: '40000', lang: '', snippet: 'Valdrada' },
-                  { recording_id: 'r-line', kind: 'Line', key: 'k12', lang: 'en', snippet: 'Valdrada line' },
+                  { recording_id: 'r-tag', kind: 'Tag', key: '40000', lang: '', snippet: 'Valdrada', title: '', started: 0 },
+                  { recording_id: 'r-line', kind: 'Line', key: 'k12', lang: 'en', snippet: 'Valdrada line', title: '', started: 0 },
                 ],
                 truncated: false,
               },
@@ -1066,7 +1104,7 @@ describe('Standalone Settings workspace inside Shell', () => {
           return { version: 1, value: { view: 'LibrarySummary', data: { total: 5, months: [] } } };
         }
         if (q.view === 'Outbound') {
-          return { version: 1, value: { view: 'Outbound', data: [] } };
+          return { version: 1, value: { view: 'Outbound', data: { rows: [], total: 0 } } };
         }
         return { version: 1, value: { view: 'LibraryPage', data: { total: 0, rows: [], has_more: false } } };
       },
@@ -1262,6 +1300,8 @@ describe('Standalone Settings workspace inside Shell', () => {
                     key: 'k2',
                     lang: 'en',
                     snippet: 'Tea kettle boiled cleanly',
+                    title: '',
+                    started: 0,
                   },
                 ],
                 truncated: false,

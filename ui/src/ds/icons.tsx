@@ -69,7 +69,7 @@ import {
 } from '@tabler/icons-react';
 import openrouterMark from './models/openrouter.svg';
 import qwenMark from './models/qwen.svg';
-import sonioxWordmark from './models/soniox-wordmark.svg';
+import sonioxMark from './models/soniox.svg';
 
 const icons = {
   'lock': IconLock,
@@ -167,13 +167,7 @@ export function Icon({ name, size = 'm', filled = false, label, className = '' }
   );
 }
 
-const SONIOX_WORDMARK_WIDTH_PER_HEIGHT = 100 / 17.35;
-
-const modelMarks = {
-  qwen: { src: qwenMark, widthPerHeight: 1 },
-  openrouter: { src: openrouterMark, widthPerHeight: 1 },
-  soniox: { src: sonioxWordmark, widthPerHeight: SONIOX_WORDMARK_WIDTH_PER_HEIGHT },
-} as const;
+const modelMarks = { qwen: qwenMark, openrouter: openrouterMark, soniox: sonioxMark } as const;
 
 type ModelName = keyof typeof modelMarks;
 
@@ -181,13 +175,10 @@ const MODEL_MARK_PX = 20;
 
 const MODEL_MARK_INLINE_PX = 16;
 
-const MODEL_WORDMARK_PX = 12;
-
-/** Brand mark or wordmark of a named model or provider, tinted with the surrounding text color. */
+/** Square brand mark of a named model or provider, tinted with the surrounding text color. */
 export function ModelMark({ model, inline = false }: { model: ModelName; inline?: boolean }) {
-  const mark = modelMarks[model];
-  const wordmark = mark.widthPerHeight !== 1;
-  const px = wordmark ? MODEL_WORDMARK_PX : inline ? MODEL_MARK_INLINE_PX : MODEL_MARK_PX;
+  const src = modelMarks[model];
+  const px = inline ? MODEL_MARK_INLINE_PX : MODEL_MARK_PX;
   return (
     <span
       className="model-mark"
@@ -196,11 +187,11 @@ export function ModelMark({ model, inline = false }: { model: ModelName; inline?
       style={{
         display: 'inline-block',
         flex: 'none',
-        width: px * mark.widthPerHeight,
+        width: px,
         height: px,
         background: 'currentColor',
-        mask: `url("${mark.src}") center / contain no-repeat`,
-        WebkitMask: `url("${mark.src}") center / contain no-repeat`,
+        mask: `url("${src}") center / contain no-repeat`,
+        WebkitMask: `url("${src}") center / contain no-repeat`,
       }}
     />
   );

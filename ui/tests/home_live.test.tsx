@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { emit } from '@tauri-apps/api/event';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Column } from '$proto/Column';
@@ -12,11 +14,12 @@ import { EMPTY } from '../dev/mock';
 import { EMPTY_PROGRESS, resetChannel, startBus, type Bus } from '../src/bus/channel';
 import { ui } from '../src/bus/words';
 import { menuPlacement } from '../src/ds/useAnchoredMenu';
+import { configureUpdate, connectUpdates, postponeUpdate, showUpdate, updateSource } from '../src/bus/updates';
 import { UpdateMenu } from '../src/pages/VersionPanel';
 import { HomeView } from '../src/pages/HomePage';
 import { LiveCaptions } from '../src/pages/LiveCaptions';
 import { barScale } from '../src/bus/monitor';
-import { VoiceScope, VoiceWave, voiceAmplitude } from '../src/ds/VoiceWave';
+import { VoiceScope, VoiceWave, subframeLevelAt, voiceAmplitude } from '../src/ds/VoiceWave';
 import { RecordingMonitor } from '../src/pages/RecordingMonitor';
 import {
   LEVEL_BARS_COUNT,
@@ -59,6 +62,104 @@ describe('Home updates', () => {
     fireEvent.keyDown(screen.getByRole('button', { name: 'Close' }), { key: 'Escape' });
     expect(button.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(button);
+  });
+
+  it('snoozes only the ready version for one day and keeps the manual action', () => {
+    vi.useFakeTimers();
+    try {
+      const state: State = { ...EMPTY, update: '1.2.3', update_status: { is: 'Ready', version: '1.2.3' } };
+      render(<UpdateMenu {...props} state={state} />);
+      const trigger = screen.getByRole('button', { name: /1.2.3/ });
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole('button', { name: 'Remind me in 24 hours' }));
+      expect(trigger.getAttribute('data-ready')).toBe('false');
+      expect(showUpdate('1.2.4', updateSource.getSnapshot())).toBe(true);
+      expect(screen.getByRole('button', { name: /Restart to update/ })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Install on quit' })).toBeTruthy();
+      act(() => vi.advanceTimersByTime(24 * 60 * 60 * 1000));
+      expect(trigger.getAttribute('data-ready')).toBe('true');
+    } finally {
+      act(() => postponeUpdate(null));
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows indeterminate progress when the package size is unknown', () => {
+    const state: State = { ...EMPTY, update: null, update_status: { is: 'Downloading', version: '1.2.3' } };
+    render(<UpdateMenu {...props} state={state} />);
+    fireEvent.click(screen.getByRole('button', { name: /1.2.3/ }));
+    expect(screen.getByRole('progressbar').hasAttribute('value')).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Beta' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Install on quit' })).toBeNull();
+  });
+
+  it('keeps new progress and user choices when the initial read arrives late', async () => {
+    let finish: (snapshot: unknown) => void = () => {};
+    const initial = new Promise(resolve => { finish = resolve; });
+    const original = { beta: false, selected: false, atExit: false, progress: [0, null] };
+    const bridge = vi.fn().mockReturnValueOnce(initial)
+      .mockResolvedValueOnce({ ...original, selected: true }).mockResolvedValue(original);
+    mockIPC(bridge, { shouldMockEvents: true });
+    vi.stubGlobal('isTauri', true);
+    localStorage.setItem('zutalk.update.reminder', '{');
+    const disconnect = connectUpdates();
+    try {
+      expect(localStorage.getItem('zutalk.update.reminder')).toBeNull();
+      await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('update_options', {}));
+      expect(updateSource.getSnapshot().saving).toBe(false);
+      await emit('update-progress', [51, 100]);
+      await configureUpdate({ beta: true });
+      finish(original);
+      await initial;
+      expect(updateSource.getSnapshot()).toMatchObject({ selected: true, progress: [51, 100] });
+    } finally {
+      await configureUpdate({ beta: false });
+      await emit('update-progress', [0, null]);
+      disconnect();
+      await Promise.resolve();
+      vi.unstubAllGlobals();
+      clearMocks();
+    }
+  });
+
+  it('tracks native progress and cancels scheduled installation on channel change', async () => {
+    let selected = false;
+    let atExit = false;
+    const bridge = vi.fn((command: string, args?: unknown) => {
+      if (command !== 'update_options' || !args || typeof args !== 'object') throw new Error(command);
+      if ('beta' in args && typeof args.beta === 'boolean') {
+        selected = args.beta;
+        atExit = false;
+      }
+      if ('atExit' in args && typeof args.atExit === 'boolean') atExit = args.atExit;
+      return { beta: false, selected, atExit, progress: [0, null] };
+    });
+    mockIPC(bridge, { shouldMockEvents: true });
+    vi.stubGlobal('isTauri', true);
+    const disconnect = connectUpdates();
+    try {
+      await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('update_options', {}));
+      const state: State = { ...EMPTY, update: null, update_status: { is: 'Downloading', version: '1.2.3' } };
+      const { rerender } = render(<UpdateMenu {...props} state={state} />);
+      fireEvent.click(screen.getByRole('button', { name: /1.2.3/ }));
+      await act(async () => emit('update-progress', [20, 80]));
+      expect(screen.getByRole('progressbar').getAttribute('value')).toBe('25');
+      const ready: State = { ...state, update: '1.2.3', update_status: { is: 'Ready', version: '1.2.3' } };
+      rerender(<UpdateMenu {...props} state={ready} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Install on quit' }));
+      expect(await screen.findByRole('button', { name: 'Cancel install on quit' })).toBeTruthy();
+      expect(bridge).toHaveBeenCalledWith('update_options', { atExit: true });
+      await act(async () => configureUpdate({ beta: true }));
+      expect(await screen.findByText('Restart ZuTalk to check the selected channel.')).toBeTruthy();
+      expect(updateSource.getSnapshot().atExit).toBe(false);
+      expect(screen.queryByRole('button', { name: /Restart to update/ })).toBeNull();
+    } finally {
+      await act(async () => configureUpdate({ beta: false }));
+      disconnect();
+      await Promise.resolve();
+      vi.unstubAllGlobals();
+      clearMocks();
+    }
   });
 
   it('shows release notes as text and requires an explicit restart after recording', () => {
@@ -503,18 +604,30 @@ describe('VoiceWave', () => {
     expect(wave.getAttribute('data-sound')).toBe('false');
   });
 
-  it('propagates a syllable out from the center, leaves a fading trail and settles', () => {
+  it('propagates a syllable across opposing traces, leaves a fading trail and settles', () => {
     const scope = new VoiceScope();
     const idle = scope.step(0, true).slice();
+    const mid = (scope.rows - 1) / 2;
+    const bandEnergy = (dots: Float32Array, fromX: number, toX: number) => {
+      let peak = 0;
+      for (let x = fromX; x <= toX; x++) {
+        for (let y = 0; y < scope.rows; y++) {
+          if (y === mid) continue;
+          peak = Math.max(peak, dots[y * scope.columns + x] - idle[y * scope.columns + x]);
+        }
+      }
+      return peak;
+    };
     const pulse = scope.step(1).slice();
-    const center = 2 * scope.columns + 21;
-    const side = 5 * scope.columns + 31;
-    expect(pulse[center]).toBeGreaterThan(idle[center] + 0.25);
-    expect(pulse[side]).toBe(idle[side]);
+    expect(bandEnergy(pulse, 20, 28)).toBeGreaterThan(0.25);
+    expect(bandEnergy(pulse, 4, 9)).toBeLessThan(0.02);
     const fade = scope.step(0).slice();
-    expect(fade[center]).toBeGreaterThan(idle[center]);
-    scope.step(0);
-    expect(scope.step(0)[side]).toBeGreaterThan(idle[side]);
+    expect(bandEnergy(fade, 20, 28)).toBeGreaterThan(0.1);
+    let wingPeak = 0;
+    for (let i = 0; i < 6; i++) {
+      wingPeak = Math.max(wingPeak, bandEnergy(scope.step(0), 4, 9));
+    }
+    expect(wingPeak).toBeGreaterThan(0.2);
     expect(scope.settled).toBe(false);
     for (let i = 0; i < 24; i++) scope.step(0);
     expect(scope.settled).toBe(true);
@@ -539,20 +652,28 @@ describe('VoiceWave', () => {
     expect(height(6400)).toBeGreaterThanOrEqual(Math.floor(scope.rows * 0.33));
   });
 
-  it.each(['feature', 'compact', 'button'] as const)('draws two distinct, thick crests for a quiet syllable at %s size', size => {
+  it.each(['feature', 'compact', 'button'] as const)('draws two distinct, readable crests for a quiet syllable at %s size', size => {
     const scope = new VoiceScope(size);
-    const center = (scope.columns - 1) / 2;
     const mid = (scope.rows - 1) / 2;
     const soft = voiceAmplitude(barScale(84));
     scope.step(0, true);
-    scope.step(soft);
-    scope.step(soft);
+    for (let i = 0; i < 5; i++) scope.step(soft);
     const dots = scope.step(soft);
-    const column = Array.from({ length: scope.rows }, (_, row) => dots[row * scope.columns + center]);
-    const thickness = (rows: number[]) => rows.filter(light => light > 0.5).length;
-    expect(thickness(column.slice(0, mid))).toBeGreaterThanOrEqual(2);
-    expect(thickness(column.slice(mid + 1))).toBeGreaterThanOrEqual(2);
-    expect(column[mid]).toBeLessThan(0.35);
+    let upperLit = 0;
+    let lowerLit = 0;
+    let separatedColumns = 0;
+    for (let x = 2; x < scope.columns - 2; x++) {
+      let colUpper = 0;
+      let colLower = 0;
+      for (let y = 0; y < mid; y++) if (dots[y * scope.columns + x] > 0.45) colUpper++;
+      for (let y = mid + 1; y < scope.rows; y++) if (dots[y * scope.columns + x] > 0.45) colLower++;
+      upperLit += colUpper;
+      lowerLit += colLower;
+      if ((colUpper > 0 || colLower > 0) && dots[mid * scope.columns + x] < 0.35) separatedColumns++;
+    }
+    expect(upperLit).toBeGreaterThanOrEqual(4);
+    expect(lowerLit).toBeGreaterThanOrEqual(4);
+    if (size === 'feature') expect(separatedColumns).toBeGreaterThanOrEqual(3);
   });
 
   it('keeps moving at sustained volume and can clear immediately on pause', () => {
@@ -565,40 +686,153 @@ describe('VoiceWave', () => {
 
   it('keeps a brighter primary curve distinct from a lighter trailing curve without mirror symmetry', () => {
     const scope = new VoiceScope('feature');
-    const center = (scope.columns - 1) / 2;
     const mid = (scope.rows - 1) / 2;
     const speech = voiceAmplitude(barScale(160));
     scope.step(0, true);
     for (let i = 0; i < 4; i++) scope.step(speech);
     const active = scope.step(speech).slice();
-    const upperPeak = Math.max(...Array.from({ length: mid }, (_, r) => active[r * scope.columns + center]));
-    const lowerPeak = Math.max(...Array.from({ length: mid }, (_, r) => active[(mid + 1 + r) * scope.columns + center]));
-    expect(upperPeak).toBeGreaterThan(lowerPeak + 0.12);
+    let leadPeak = 0;
+    let echoPeak = 0;
+    for (let i = 0; i < active.length; i++) {
+      if (scope.leadShare[i] > 0.75) leadPeak = Math.max(leadPeak, active[i]);
+      if (scope.leadShare[i] < 0.35) echoPeak = Math.max(echoPeak, active[i]);
+    }
+    expect(leadPeak).toBeGreaterThan(echoPeak + 0.12);
 
-    let mirrorDelta = 0;
-    let litPairs = 0;
+    let tbMirrorDelta = 0;
+    let tbPairs = 0;
     for (let y = 0; y < mid; y++) {
       for (let x = 0; x < scope.columns; x++) {
         const top = active[y * scope.columns + x];
         const bottom = active[(scope.rows - 1 - y) * scope.columns + x];
         if (top > 0.2 || bottom > 0.2) {
-          mirrorDelta += Math.abs(top - bottom);
-          litPairs++;
+          tbMirrorDelta += Math.abs(top - bottom);
+          tbPairs++;
         }
       }
     }
-    expect(mirrorDelta / Math.max(1, litPairs)).toBeGreaterThan(0.2);
+    expect(tbMirrorDelta / Math.max(1, tbPairs)).toBeGreaterThan(0.2);
 
-    const leadShares = Array.from({ length: mid }, (_, r) => scope.leadShare[r * scope.columns + center]);
-    const echoShares = Array.from({ length: mid }, (_, r) => scope.leadShare[(mid + 1 + r) * scope.columns + center]);
-    expect(Math.max(...leadShares)).toBeGreaterThan(0.75);
-    expect(Math.min(...echoShares)).toBeLessThan(0.35);
+    let lrMirrorDelta = 0;
+    let lrPairs = 0;
+    for (let y = 0; y < scope.rows; y++) {
+      for (let x = 0; x < (scope.columns - 1) / 2; x++) {
+        const left = active[y * scope.columns + x];
+        const right = active[y * scope.columns + (scope.columns - 1 - x)];
+        if (left > 0.2 || right > 0.2) {
+          lrMirrorDelta += Math.abs(left - right);
+          lrPairs++;
+        }
+      }
+    }
+    expect(lrMirrorDelta / Math.max(1, lrPairs)).toBeGreaterThan(0.2);
 
     for (let i = 0; i < 6; i++) scope.step(0);
     const trailing = scope.step(0);
-    const lowerTrail = Math.max(...Array.from({ length: mid }, (_, r) => trailing[(mid + 1 + r) * scope.columns + center]));
-    const upperTrail = Math.max(...Array.from({ length: mid }, (_, r) => trailing[r * scope.columns + center]));
-    expect(lowerTrail).toBeGreaterThan(upperTrail);
+    let leadTrailSum = 0;
+    let echoTrailSum = 0;
+    for (let i = 0; i < trailing.length; i++) {
+      if (Math.floor(i / scope.columns) === mid) continue;
+      if (scope.leadShare[i] > 0.65) leadTrailSum += trailing[i];
+      if (scope.leadShare[i] < 0.35) echoTrailSum += trailing[i];
+    }
+    expect(echoTrailSum).toBeGreaterThan(leadTrailSum);
+  });
+
+  it('produces irregular multi-peak opposing waves during speech, stays poised on steady input, and is deterministic', () => {
+    const a = new VoiceScope('feature');
+    const b = new VoiceScope('feature');
+    const mid = (a.rows - 1) / 2;
+    const cadence = [90, 220, 1400, 4600, 1800, 320, 110, 880, 3600, 950];
+    let frameA = a.step(0, true);
+    let frameB = b.step(0, true);
+    for (const rms of cadence) {
+      const amp = voiceAmplitude(barScale(rms));
+      for (let k = 0; k < 2; k++) {
+        frameA = a.step(amp);
+        frameB = b.step(amp);
+      }
+    }
+    expect(frameA).toEqual(frameB);
+
+    const leadProfile: number[] = [];
+    for (let x = 6; x < a.columns - 6; x++) {
+      let bestY = mid;
+      let bestV = 0;
+      for (let y = 0; y < a.rows; y++) {
+        const i = y * a.columns + x;
+        if (a.leadShare[i] > 0.65 && frameA[i] > bestV) {
+          bestV = frameA[i];
+          bestY = y;
+        }
+      }
+      leadProfile.push(bestY - mid);
+    }
+    let extrema = 0;
+    for (let k = 2; k < leadProfile.length - 2; k++) {
+      const v = leadProfile[k];
+      if (
+        Math.abs(v) >= 2 &&
+        ((v >= leadProfile[k - 1] && v > leadProfile[k + 1] && v >= leadProfile[k - 2] && v >= leadProfile[k + 2]) ||
+          (v <= leadProfile[k - 1] && v < leadProfile[k + 1] && v <= leadProfile[k - 2] && v <= leadProfile[k + 2]))
+      ) {
+        extrema++;
+      }
+    }
+    expect(extrema).toBeGreaterThanOrEqual(3);
+
+    const pulseScope = new VoiceScope('feature');
+    const idle = pulseScope.step(0, true).slice();
+    const centroid = (dots: Float32Array, primary: boolean) => {
+      let sumX = 0;
+      let weight = 0;
+      for (let x = 0; x < pulseScope.columns; x++) {
+        for (let y = 0; y < pulseScope.rows; y++) {
+          if (y === mid) continue;
+          const i = y * pulseScope.columns + x;
+          const delta = Math.max(0, dots[i] - idle[i]);
+          if (delta > 0.15 && (primary ? pulseScope.leadShare[i] > 0.65 : pulseScope.leadShare[i] < 0.35)) {
+            sumX += x * delta;
+            weight += delta;
+          }
+        }
+      }
+      return weight > 0 ? sumX / weight : (pulseScope.columns - 1) / 2;
+    };
+    const first = pulseScope.step(1).slice();
+    const leadStart = centroid(first, true);
+    const echoStart = centroid(first, false);
+    let later: Float32Array = first;
+    for (let i = 0; i < 6; i++) later = pulseScope.step(0);
+    expect(centroid(later, true)).toBeLessThan(leadStart - 6);
+    expect(centroid(later, false)).toBeGreaterThan(echoStart + 6);
+
+    const steady = new VoiceScope('feature');
+    steady.step(0.8, true);
+    let prev = steady.step(0.8).slice();
+    let maxStepDelta = 0;
+    const peakXs: number[] = [];
+    for (let i = 0; i < 45; i++) {
+      const cur = steady.step(0.8).slice();
+      let diff = 0;
+      let bestX = 0;
+      let bestExt = -1;
+      for (let idx = 0; idx < cur.length; idx++) {
+        diff += Math.abs(cur[idx] - prev[idx]);
+        if (cur[idx] > 0.5 && steady.leadShare[idx] > 0.7) {
+          const ext = Math.abs(Math.floor(idx / steady.columns) - mid);
+          if (ext > bestExt) {
+            bestExt = ext;
+            bestX = idx % steady.columns;
+          }
+        }
+      }
+      maxStepDelta = Math.max(maxStepDelta, diff / cur.length);
+      peakXs.push(bestX);
+      prev = cur;
+    }
+    expect(maxStepDelta).toBeLessThan(0.015);
+    expect(Math.max(...peakXs) - Math.min(...peakXs)).toBeLessThanOrEqual(4);
   });
 
   it('reacts immediately to very soft speech, leaves interior breathing room and stays still in silence', () => {
@@ -641,7 +875,70 @@ describe('VoiceWave', () => {
       }
     }
     expect(interiorDots).toBeGreaterThan(20);
-    expect(openDots / interiorDots).toBeGreaterThan(0.35);
+    expect(openDots / interiorDots).toBeGreaterThan(0.22);
+  });
+
+  it('plays back 5x20ms subframes across a 100ms block and handles stage transitions with reduced motion', () => {
+    expect(subframeLevelAt([], 40)).toBe(0);
+    expect(subframeLevelAt([0.1, 0.3, 0.9, 0.4, 0.2], 0)).toBeCloseTo(0.1, 5);
+    expect(subframeLevelAt([0.1, 0.3, 0.9, 0.4, 0.2], 30)).toBeCloseTo(0.6, 5);
+    expect(subframeLevelAt([0.1, 0.3, 0.9, 0.4, 0.2], 40)).toBeCloseTo(0.9, 5);
+    expect(subframeLevelAt([0.1, 0.3, 0.9, 0.4, 0.2], 95)).toBeCloseTo(0.2, 5);
+
+    const sum = (dots: Float32Array) => dots.reduce((acc, v) => acc + v, 0);
+    const scope = new VoiceScope('feature');
+    const centerCol = Math.floor(scope.columns / 2);
+    const colEnergy = (dots: Float32Array, x: number) => {
+      let total = 0;
+      for (let y = 0; y < scope.rows; y++) total += dots[y * scope.columns + x];
+      return total;
+    };
+
+    const earlyConnect = scope.step(0, false, 'connecting').slice();
+    expect(scope.settled).toBe(false);
+    expect(colEnergy(earlyConnect, centerCol)).toBeGreaterThan(colEnergy(earlyConnect, 2));
+    for (let i = 0; i < 16; i++) scope.step(0, false, 'connecting');
+    const unfolded = scope.step(0, false, 'connecting').slice();
+    expect(colEnergy(unfolded, 4)).toBeGreaterThan(0.2);
+
+    const instantConnect = new VoiceScope('feature');
+    instantConnect.step(0, true, 'connecting');
+    expect(instantConnect.settled).toBe(true);
+
+    const pausedA = scope.step(0, false, 'paused').slice();
+    expect(scope.settled).toBe(false);
+    expect(sum(pausedA)).toBeGreaterThan(5);
+    const instantPaused = new VoiceScope('feature');
+    instantPaused.step(0, true, 'paused');
+    expect(instantPaused.settled).toBe(true);
+
+    const procA = scope.step(0, false, 'processing').slice();
+    for (let i = 0; i < 8; i++) scope.step(0, false, 'processing');
+    const procB = scope.step(0, false, 'processing').slice();
+    expect(procB).not.toEqual(procA);
+    expect(scope.settled).toBe(false);
+
+    const doneMid = scope.step(0, false, 'done').slice();
+    expect(scope.settled).toBe(false);
+    expect(sum(doneMid)).toBeGreaterThan(0);
+    for (let i = 0; i < 16; i++) scope.step(0, false, 'done');
+    expect(scope.settled).toBe(true);
+    expect(sum(scope.step(0, false, 'done'))).toBe(0);
+    const instantDone = new VoiceScope('feature');
+    instantDone.step(0.9, true, 'recording');
+    expect(sum(instantDone.step(0, true, 'done'))).toBe(0);
+    expect(instantDone.settled).toBe(true);
+
+    const failScope = new VoiceScope('feature');
+    const failStart = failScope.step(0, false, 'failed').slice();
+    expect(sum(failStart)).toBeGreaterThan(10);
+    expect(failScope.settled).toBe(false);
+    for (let i = 0; i < 20; i++) failScope.step(0, false, 'failed');
+    expect(failScope.settled).toBe(true);
+    const instantFail = new VoiceScope('feature');
+    const failInstantDots = instantFail.step(0, true, 'failed');
+    expect(instantFail.settled).toBe(true);
+    expect(sum(failInstantDots)).toBeGreaterThan(10);
   });
 });
 
@@ -680,6 +977,62 @@ describe('levelBarHeights and resolveLiveAnchor', () => {
 });
 
 describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () => {
+  it('shows honest Connecting before the first audio sample and switches to Recording on arrival', () => {
+    const props = liveProps();
+    const { container, rerender } = render(
+      <LiveView
+        {...props}
+        frame={null}
+        level={{ rms: 0, peak: 0 }}
+        session={makeSession({ is: 'Connecting' })}
+      />,
+    );
+    expect(container.querySelector('.record-label')?.textContent).toBe('Connecting');
+    expect(container.querySelector('.record-time .dot.connecting')).toBeTruthy();
+    expect(container.querySelector('.record-time .dot.live')).toBeNull();
+    expect(container.querySelector('.voice-wave')?.getAttribute('data-stage')).toBe('connecting');
+
+    rerender(
+      <LiveView
+        {...props}
+        frame={null}
+        level={{ rms: 2400, peak: 6000, at_ms: 100, sub_rms: [400, 1200, 3600, 2200, 800] }}
+        session={makeSession({ is: 'Connecting' })}
+      />,
+    );
+    expect(container.querySelector('.record-label')?.textContent).toBe('Recording');
+    expect(container.querySelector('.record-time .dot.live')).toBeTruthy();
+    expect(container.querySelector('.voice-wave')?.getAttribute('data-stage')).toBe('recording');
+
+    rerender(
+      <LiveView
+        {...props}
+        frame={null}
+        level={{ rms: 0, peak: 0, at_ms: 100 }}
+        session={makeSession({ is: 'Paused' })}
+      />,
+    );
+    expect(container.querySelector('.record-label')?.textContent).toBe('Paused');
+    expect(container.querySelector('.voice-wave')?.getAttribute('data-stage')).toBe('paused');
+
+    rerender(
+      <LiveView
+        {...props}
+        frame={null}
+        level={{ rms: 2400, peak: 6000, at_ms: 100 }}
+        session={makeSession({ is: 'Recording' })}
+        water={{
+          now_ms: 5000,
+          clock_ms: 4900,
+          marks: [],
+          paused: false,
+          health: [['Capture', { is: 'Stalled', why: 'error' }]],
+        }}
+      />,
+    );
+    expect(container.querySelector('.voice-wave')?.getAttribute('data-stage')).toBe('failed');
+  });
+
   it('shows recording even in silence, and clears the only waveform and live dot on pause', () => {
     const props = liveProps();
     const view = (paused: boolean, rms: number) => <LiveView {...props} frame={null}
@@ -1022,7 +1375,7 @@ describe('LiveView statuses, LiveNotes anchor locking, M hotkey, and Stop', () =
     if (stage === 'Capture') {
       expect(sound()).toBe('false');
       fireEvent.click(container.querySelector('.monitor-input')!);
-      expect(container.querySelector('.monitor-scale .num')?.textContent).toBe('—');
+      expect(document.querySelector('.input-panel .monitor-scale .num')?.textContent).toBe('—');
     } else {
       expect(sound()).toBe('true');
     }

@@ -1,0 +1,42 @@
+[
+  {
+    "file": "core/src/ai/write.rs",
+    "max": 2312
+  },
+  {
+    "file": "core/src/app/hub.rs",
+    "max": 1871
+  },
+  {
+    "file": "core/src/app/recording.rs",
+    "max": 1746
+  },
+  {
+    "file": "core/src/app/work.rs",
+    "max": 3204
+  },
+  {
+    "file": "core/src/app/work/desk.rs",
+    "max": 1943
+  },
+  {
+    "file": "core/src/id/keys.rs",
+    "max": 1800
+  },
+  {
+    "file": "core/src/out/venue.rs",
+    "max": 2507
+  },
+  {
+    "file": "core/src/view/index.rs",
+    "max": 2150
+  },
+  {
+    "file": "ui/src/pages/ReaderPage.tsx",
+    "max": 1248
+  },
+  {
+    "file": "ui/src/pages/TranscriptList.tsx",
+    "max": 1293
+  }
+]

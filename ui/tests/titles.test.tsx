@@ -510,7 +510,7 @@ describe('LibraryView tags subtitle, tag filter, and Tag search hit', () => {
 
     // Tag search hit renders "Topic" badge.
     const hits: SearchHit[] = [
-      { recording_id: 'rec-tag-1', kind: 'Tag', key: 'tag:0', lang: '', snippet: 'Valdrada' },
+      { recording_id: 'rec-tag-1', kind: 'Tag', key: 'tag:0', lang: '', snippet: 'Valdrada', title: '', started: 0 },
     ];
     rerender(
       <LibraryView

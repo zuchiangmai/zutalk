@@ -148,7 +148,7 @@ impl<S: Sink> Fan<S> {
                 }
                 *slot = Some(stamped.clone());
             }
-            Event::Invalidate(_) | Event::Notice(_) => {}
+            Event::Invalidate(_) | Event::Notice(_) | Event::About { .. } => {}
         }
 
         let mut gone = Vec::new();
@@ -377,8 +377,13 @@ impl<S: Sink> PumpState<S> {
         let first = notices.next.saturating_sub(notices.codes.len() as u64);
         let start = self.said_at.max(first);
         if notices.next > start {
-            for code in &notices.codes[(start - first) as usize..] {
-                self.push_event(Event::Notice(code.clone()));
+            let from = (start - first) as usize;
+            for (code, at) in notices.codes[from..].iter().zip(from..) {
+                let id = notices.about.get(at).filter(|id| !id.is_empty());
+                self.push_event(match id {
+                    Some(id) => Event::About { code: code.clone(), id: id.clone() },
+                    None => Event::Notice(code.clone()),
+                });
             }
             self.said_at = notices.next;
         }

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type KeyboardEvent } from 'react';
+import { useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from 'react';
 
 const EDGE = 12;
 const GAP = 6;
@@ -27,14 +27,14 @@ export function moveMenuFocus(event: KeyboardEvent<HTMLElement>) {
   options[next].focus();
 }
 
-export function useAnchoredMenu(open: boolean, onDismiss: () => void) {
+export function useAnchoredMenu(open: boolean, onDismiss: () => void, floating?: RefObject<HTMLElement | null>) {
   const root = useRef<HTMLDivElement>(null);
   const dismiss = useRef(onDismiss);
   dismiss.current = onDismiss;
   useLayoutEffect(() => {
     const wrap = root.current;
     const trigger = wrap?.querySelector('button');
-    const menu = wrap?.querySelector<HTMLElement>(':scope > .anchored-menu');
+    const menu = floating ? floating.current : wrap?.querySelector<HTMLElement>(':scope > .anchored-menu');
     if (!open || !wrap || !trigger || !menu) return;
     const place = () => {
       const box = trigger.getBoundingClientRect();
@@ -47,7 +47,7 @@ export function useAnchoredMenu(open: boolean, onDismiss: () => void) {
       menu.style.setProperty('--room', p.height + 'px');
     };
     const outside = (event: Event) => {
-      if (event.target instanceof Node && !wrap.contains(event.target)) dismiss.current();
+      if (event.target instanceof Node && !wrap.contains(event.target) && !menu.contains(event.target)) dismiss.current();
     };
     const scroll = (event: Event) => {
       if (event.target instanceof Node && menu.contains(event.target)) return;
@@ -68,6 +68,6 @@ export function useAnchoredMenu(open: boolean, onDismiss: () => void) {
       document.removeEventListener('pointerdown', outside);
       document.removeEventListener('focusin', outside);
     };
-  }, [open]);
+  }, [open, floating]);
   return root;
 }

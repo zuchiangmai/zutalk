@@ -52,5 +52,10 @@ if [ -f ui/package.json ]; then
   (cd ui && npm run --silent check && npm test --silent)
 fi
 
+step "visual"
+if [ -f scripts/build/visual.sh ]; then
+  bash scripts/build/visual.sh --if-available
+fi
+
 echo
 echo "check: all green"

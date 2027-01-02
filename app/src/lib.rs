@@ -4,6 +4,8 @@
 
 pub mod beat;
 pub mod diagnostics;
+pub mod instance;
 pub mod pump;
+pub mod update_cache;
 pub mod updates;
 pub mod windows;

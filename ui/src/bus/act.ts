@@ -19,7 +19,7 @@ export async function send(command: Command): Promise<boolean> {
   const bus = getBus();
   if (!bus) {
     if (command.do === 'City') failCityLoad(command.address, 'starting');
-    say('starting');
+    else say('starting');
     return false;
   }
   if (command.do === 'City') {
@@ -31,7 +31,7 @@ export async function send(command: Command): Promise<boolean> {
   } catch (err) {
     const code = refusalCode(err);
     if (command.do === 'City') failCityLoad(command.address, code);
-    say(code);
+    else say(code);
     return false;
   }
 }
@@ -50,10 +50,12 @@ export function pick(name?: string): Promise<string | null> {
     : save({ defaultPath: name });
 }
 
+const IMPORT_EXTENSIONS = ['wav', 'mp3', 'm4a', 'mp4', 'mov', 'aac', 'flac', 'ogg', 'oga'] as const;
+
 /** Opens a multi-file selection dialog for audio imports in Tauri; returns chosen paths or `[]`. */
 export async function pickImportPaths(): Promise<string[]> {
   if (!('__TAURI_INTERNALS__' in globalThis)) return [];
-  const selected = await open({ multiple: true, directory: false });
+  const selected = await open({ multiple: true, directory: false, filters: [{ name: 'Audio', extensions: [...IMPORT_EXTENSIONS] }] });
   if (!selected) return [];
   return Array.isArray(selected) ? selected.filter(Boolean) : [selected];
 }

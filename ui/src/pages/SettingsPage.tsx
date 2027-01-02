@@ -2,13 +2,14 @@ import { ErrorReporting } from "./ErrorReporting";
 import { Choice } from '../ds/Choice';
 import { VersionPanel } from './VersionPanel';
 import { cloudCaptions, setCloudCaptions } from '../bus/captionSetup';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Command } from '$proto/Command';
 import type { Quality } from '$proto/Quality';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
 import {
   LANGS,
+  TELEMETRY_CONSENT_VERSION,
   type SettingsSection,
   type ThemePref,
   clock,
@@ -16,6 +17,7 @@ import {
   go,
   langName,
   langSource,
+  openFeedbackDialog,
   openIdentitySheet,
   progressSource,
   send,
@@ -30,12 +32,25 @@ import {
 } from '../bus';
 import { Icon, ModelMark } from '../ds/icons';
 import { DiagnosticButton, DiagnosticResult } from '../shell/DiagnosticExport';
+import {
+  SETTING_LANDING_MS,
+  setSettingLanding,
+  settingLandingSource,
+} from '../shell/settingsIndex';
 import { Button, InlineConfirm, Pill, Seg, Tag, type SegOption } from '../ds/primitives';
 import { keyFromView, titleModelInstalled, TITLE_MODEL_BYTES } from '../ds/stateView';
 import { captionLanesFor, captionLimit, hasGrantedQuota, lowQuotaMinutes, quotaRemainingMs, usesCaptionQuota } from '../bus/quota';
 
 /** All four audio retention policies exposed by Settings (null = forever, 30d, 7d, 0 = delete after refined). */
 export const KEEP_OPTIONS: readonly (number | null)[] = [null, 30, 7, 0];
+
+/** Returns true when changing audio retention from `from` to `to` makes the window strictly shorter. */
+export function isRetentionShortened(from: number | null, to: number | null): boolean {
+  if (from === to) return false;
+  if (from === null) return to !== null;
+  if (to === null) return false;
+  return to < from;
+}
 
 const QUALITY_OPTIONS: readonly Quality[] = ['Meeting', 'Podcast', 'Master'];
 
@@ -119,6 +134,8 @@ export type SettingsViewProps = {
   recording: boolean;
   importing?: boolean;
   section?: SettingsSection | 'all';
+  landingAnchor?: string | null;
+  onClearLanding?: () => void;
   onOpenIdentity: (step: 'ask' | 'login' | 'create' | 'recover') => void;
   onSignOut: () => void;
   onRefreshQuota: () => void;
@@ -131,6 +148,7 @@ export type SettingsViewProps = {
   onGuide?: () => void;
   onOpenKnowledge: () => void;
   onDiagnose: () => void;
+  onOpenFeedback?: () => void;
   onTitleModel: (command: Extract<Command, {
     do: 'DownloadTitleModel' | 'CancelTitleDownload' | 'RemoveTitleModel' | 'SetAutoTitles';
   }>) => void;
@@ -151,6 +169,8 @@ export function SettingsView({
   recording,
   importing = false,
   section = 'all',
+  landingAnchor = null,
+  onClearLanding,
   onOpenIdentity,
   onSignOut,
   onRefreshQuota,
@@ -163,6 +183,7 @@ export function SettingsView({
   onGuide,
   onOpenKnowledge,
   onDiagnose,
+  onOpenFeedback,
   onTitleModel,
   onCheckUpdate = () => {},
   onUpdate,
@@ -173,6 +194,24 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
   const [venueCityDraft, setVenueCityDraft] = useState<string | null>(null);
+  const [pendingKeep, setPendingKeep] = useState<number | null | undefined>(undefined);
+  const pageRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setPendingKeep(undefined);
+  }, [state.setup.keep]);
+
+  useEffect(() => {
+    if (!landingAnchor) return;
+    const target = pageRef.current?.querySelector<HTMLElement>(
+      `[data-setting-anchor="${landingAnchor}"]`,
+    );
+    if (target) {
+      target.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    }
+    const id = setTimeout(() => onClearLanding?.(), SETTING_LANDING_MS);
+    return () => clearTimeout(id);
+  }, [landingAnchor, onClearLanding]);
 
   const keepOptions: SegOption<string>[] = KEEP_OPTIONS.map((k) => ({
     value: encodeKeep(k),
@@ -216,7 +255,7 @@ export function SettingsView({
   const [keysOpen, setKeysOpen] = useState(() => (section === 'quota' || showAll) && !usesCaptionQuota(state));
 
   return (
-    <div className={account ? 'page account-page preferences' : 'page preferences'}>
+    <div ref={pageRef} className={account ? 'page account-page preferences' : 'page preferences'}>
       <header className="preferences-heading">
         <h1 className="page-t">{account ? t('settings.account_group') : sectionTitle(section)}</h1>
         {(showAll || section === 'general') && onGuide && (
@@ -227,7 +266,10 @@ export function SettingsView({
       </header>
 
       {(showAll || account) && (
-        <section className="group">
+        <section
+          className={`group${landingAnchor === 'identity' ? ' setting-landing' : ''}`}
+          data-setting-anchor="identity"
+        >
           {showAll && <h2 className="h">{t('s.identity')}</h2>}
           {state.me ? (
             <div className="line">
@@ -292,7 +334,10 @@ export function SettingsView({
       )}
 
       {(showAll || account) && (
-        <section className="group">
+        <section
+          className={`group${landingAnchor === 'quota' ? ' setting-landing' : ''}`}
+          data-setting-anchor="quota"
+        >
           {(showAll || state.me) && <h2 className="h">{t('settings.quota_section')}</h2>}
 
           {(state.me || showAll) && <div className="card quota-card">
@@ -386,15 +431,8 @@ export function SettingsView({
                   }}
                 >
                   <div className="key-provider">
-                    {service === 'openrouter' && <ModelMark model="openrouter" inline />}
-                    {service === 'soniox' ? (
-                      <strong className="key-provider-wordmark">
-                        <ModelMark model="soniox" />
-                        <span className="record-sr">{displayName}</span>
-                      </strong>
-                    ) : (
-                      <strong>{displayName}</strong>
-                    )}
+                    {(service === 'openrouter' || service === 'soniox') && <ModelMark model={service} inline />}
+                    <strong>{displayName}</strong>
                     <Tag tone={badge.tone === 'ok' ? 'ok' : 'neutral'}>{t(from === 'Granted' && state.left === null ? 'quota.waiting' : badge.labelKey)}</Tag>
                   </div>
                   <input
@@ -433,7 +471,10 @@ export function SettingsView({
       {(showAll || section === 'general') && (
         <>
           <section className="group preference-list">
-            <div className="preference-row">
+            <div
+              className={`preference-row${landingAnchor === 'language' ? ' setting-landing' : ''}`}
+              data-setting-anchor="language"
+            >
               <div>
                 <h2 className="h">{t('settings.app_language')}</h2>
               </div>
@@ -443,7 +484,10 @@ export function SettingsView({
                   ...sortedLangs.map(code => ({ value: code, lang: code, label: langName(code, code) }))]}
               />
             </div>
-            <div className="preference-row">
+            <div
+              className={`preference-row${landingAnchor === 'appearance' ? ' setting-landing' : ''}`}
+              data-setting-anchor="appearance"
+            >
               <div>
                 <h2 className="h">{t('settings.appearance')}</h2>
               </div>
@@ -456,7 +500,10 @@ export function SettingsView({
             </div>
           </section>
           <section className="group preference-list">
-            <div className="preference-row">
+            <div
+              className={`preference-row${landingAnchor === 'quality' ? ' setting-landing' : ''}`}
+              data-setting-anchor="quality"
+            >
               <div>
                 <h2 className="h">{t('quality.title')}</h2>
                 <p className="k">{t('quality.tip', t(`quality.${state.setup.quality}.tip`))}</p>
@@ -468,21 +515,54 @@ export function SettingsView({
                 onChange={(quality) => onSetup({ ...state.setup, quality })}
               />
             </div>
-            <div className="preference-row">
+            <div
+              className={`preference-row${landingAnchor === 'retention' ? ' setting-landing' : ''}`}
+              data-setting-anchor="retention"
+            >
               <div>
                 <h2 className="h">{t('home.keep')}</h2>
                 <p className="k">{t('keep.tip')}</p>
               </div>
               <Seg
                 options={keepOptions}
-                value={encodeKeep(state.setup.keep)}
+                value={encodeKeep(pendingKeep !== undefined ? pendingKeep : state.setup.keep)}
                 ariaLabel={t('home.keep')}
-                onChange={(val) => onSetup({ ...state.setup, keep: decodeKeep(val) })}
+                onChange={(val) => {
+                  const next = decodeKeep(val);
+                  if (isRetentionShortened(state.setup.keep, next)) {
+                    setPendingKeep(next);
+                  } else {
+                    setPendingKeep(undefined);
+                    onSetup({ ...state.setup, keep: next });
+                  }
+                }}
               />
             </div>
+            {pendingKeep !== undefined && (
+              <div className="line keep-shorten-confirm" role="alert">
+                <span className="grow k">{t('keep.shorten_confirm')}</span>
+                <Pill quiet onClick={() => setPendingKeep(undefined)}>
+                  {t('reader.cancel')}
+                </Pill>
+                <Pill
+                  active
+                  onClick={() => {
+                    const next = pendingKeep;
+                    setPendingKeep(undefined);
+                    onSetup({ ...state.setup, keep: next });
+                  }}
+                >
+                  {t('confirm', t('home.keep'))}
+                </Pill>
+              </div>
+            )}
           </section>
 
-          <section className="group local-titles" aria-labelledby="local-titles-heading">
+          <section
+            className={`group local-titles${landingAnchor === 'titles' ? ' setting-landing' : ''}`}
+            data-setting-anchor="titles"
+            aria-labelledby="local-titles-heading"
+          >
             <h2 className="h" id="local-titles-heading">{t('titles.local')}</h2>
             {model === 'Unsupported' ? (
               <div className="line">{t('titles.unsupported')}</div>
@@ -603,7 +683,10 @@ export function SettingsView({
       )}
 
       {(showAll || section === 'venue') && (
-        <section className="group venue-preferences">
+        <section
+          className={`group venue-preferences${landingAnchor === 'venue' ? ' setting-landing' : ''}`}
+          data-setting-anchor="venue"
+        >
           {showAll && <h2 className="h">{t('settings.nav.venue')}</h2>}
           <div className="line">
             <span className="grow" style={{ fontWeight: 500 }}>
@@ -762,17 +845,36 @@ export function SettingsView({
 
       {(showAll || section === 'system') && (
         <>
-          <section className="group">
+          <section
+            className={`group${landingAnchor === 'updates' ? ' setting-landing' : ''}`}
+            data-setting-anchor="updates"
+          >
             <h2 className="h">{t('settings.version_title')}</h2>
             <VersionPanel state={state} recording={recording} importing={importing}
               onUpdate={onUpdate} onCheckUpdate={onCheckUpdate} />
           </section>
 
-          <section className="group">
-            <ErrorReporting t={t} enabled={state.setup.error_reporting !== false}
-              change={(error_reporting) => onSetup({ ...state.setup, error_reporting })} />
+          <section
+            className={`group${landingAnchor === 'telemetry' ? ' setting-landing' : ''}`}
+            data-setting-anchor="telemetry"
+          >
+            <ErrorReporting
+              t={t}
+              enabled={state.setup.error_reporting !== false}
+              change={(error_reporting) =>
+                onSetup({
+                  ...state.setup,
+                  error_reporting,
+                  telemetry_consent_v: TELEMETRY_CONSENT_VERSION,
+                })
+              }
+            />
           </section>
-          <details className="group diagnostics-fold" open={showAll || state.diagnostics.is !== 'Idle'}>
+          <details
+            className={`group diagnostics-fold${landingAnchor === 'diagnostics' ? ' setting-landing' : ''}`}
+            data-setting-anchor="diagnostics"
+            open={showAll || landingAnchor === 'diagnostics' || state.diagnostics.is !== 'Idle'}
+          >
             <summary>
               <Icon name="activity" />{t('settings.diagnostics')}
               <Icon name="chevron-down" className="disclosure" />
@@ -780,6 +882,12 @@ export function SettingsView({
             <div className="line">
               <span className="grow k">{t('settings.diagnose_tip')}</span>
               <DiagnosticButton state={state.diagnostics} onExport={onDiagnose} />
+              {onOpenFeedback && (
+                <Pill onClick={onOpenFeedback}>
+                  <Icon name="captions-wait" />
+                  {t('feedback.open')}
+                </Pill>
+              )}
             </div>
             <DiagnosticResult state={state.diagnostics} />
           </details>
@@ -795,6 +903,7 @@ export function SettingsPage({ section = 'all', nowMs, onGuide }: { onGuide?: ()
   const session = useSource(sessionSource);
   const progress = useSource(progressSource);
   const theme = useSource(themeSource);
+  const landingAnchor = useSource(settingLandingSource);
   useSource(langSource);
   const topicsQuery = useQuery({ view: 'Topics' });
   const topicsCount = Array.isArray(topicsQuery.data) ? topicsQuery.data.length : 0;
@@ -816,6 +925,8 @@ export function SettingsPage({ section = 'all', nowMs, onGuide }: { onGuide?: ()
       recording={session !== null}
       importing={progress.imports.length > 0 || progress.queued_imports > 0}
       section={section}
+      landingAnchor={landingAnchor}
+      onClearLanding={() => setSettingLanding(null)}
       onOpenIdentity={openIdentitySheet}
       onSignOut={() => void send({ do: 'SignOut' })}
       onRefreshQuota={() => void send({ do: 'RefreshQuota' })}
@@ -828,6 +939,7 @@ export function SettingsPage({ section = 'all', nowMs, onGuide }: { onGuide?: ()
       onGuide={onGuide}
       onOpenKnowledge={() => go({ page: 'knowledge' })}
       onDiagnose={() => void diagnose()}
+      onOpenFeedback={openFeedbackDialog}
       onTitleModel={(command) => void send(command)}
       onCheckUpdate={() => void send({ do: 'CheckUpdate' })}
       onUpdate={() => void send({ do: 'Update' })}

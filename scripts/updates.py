@@ -30,6 +30,17 @@ def key_id(blob: str) -> bytes | None:
         return None
 
 
+def signed_version(blob: str) -> str | None:
+    try:
+        line = base64.b64decode(blob, validate=True).decode().splitlines()[2]
+    except (ValueError, IndexError):
+        return None
+    if not line.startswith("trusted comment: "):
+        return None
+    fields = line.removeprefix("trusted comment: ").split("\t")
+    return next((field.removeprefix("version:") for field in fields if field.startswith("version:")), None)
+
+
 def manifest(folder: pathlib.Path) -> dict:
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     updater = json.loads((ROOT / "app/tauri.conf.json").read_text())["plugins"]["updater"]
@@ -45,6 +56,8 @@ def manifest(folder: pathlib.Path) -> dict:
         signature = sig.read_text().strip() if sig.exists() else ""
         if key_id(signature) != key:
             sys.exit(f"{file.name} is not signed with the update key")
+        if updater.get("requireSignedVersion") and signed_version(signature) != version:
+            sys.exit(f"{file.name} needs a signature bound to {version}")
         if platforms.keys() & set(targets):
             sys.exit(f"{file.name} is a second file for {', '.join(targets)}")
         url = f"{releases}/download/v{version}/{file.name}"

@@ -5,6 +5,8 @@ import type { State } from "./State";
 
 /**
  * Bounded state replaced whole, latest-value signals stamped with per-kind sequence numbers,
- * view invalidations, or one-shot notice codes (`P1.md` §3.3, `P2.md` §3.6.2).
+ * view invalidations, or one-shot notice codes (`P1.md` §3.3, `P2.md` §3.6.2). `About` is a
+ * notice code about one recording, so a page already showing that recording's outcome need not
+ * say it twice.
  */
-export type Event = { "kind": "State", "is": State } | { "kind": "Signal", "is": Stamped } | { "kind": "Invalidate", "is": Invalidate } | { "kind": "Notice", "is": string };
+export type Event = { "kind": "State", "is": State } | { "kind": "Signal", "is": Stamped } | { "kind": "Invalidate", "is": Invalidate } | { "kind": "Notice", "is": string } | { "kind": "About", "is": { code: string, id: string, } };

@@ -794,7 +794,30 @@ impl WriteCtx {
         let result = if self.cancel.is_cancelled() {
             false
         } else {
-            let recovered = recording::recover_tape(&self.root, self.tape(), &self.id).await;
+            let dir = self.tape();
+            let attempts = self
+                .root
+                .blocking("tape.recover.attempt", move || tape::note_recovery_attempt(&dir))
+                .await
+                .unwrap_or(Ok(1))
+                .unwrap_or(1);
+            let recovered = if tape::recovery_exhausted(attempts) {
+                warn!("tape.recover", rec = Id(&self.id), code = "exhausted", attempts = attempts);
+                Err("tape")
+            } else {
+                let res = recording::recover_tape(&self.root, self.tape(), &self.id).await;
+                if res.is_ok() {
+                    let clear_dir = self.tape();
+                    let cleared = self
+                        .root
+                        .blocking("tape.recover.clear", move || {
+                            tape::clear_recovery_attempts(&clear_dir)
+                        })
+                        .await;
+                    let _ = cleared; // dropped: best-effort cleanup of recovery attempt marker
+                }
+                res
+            };
             if let Err(c) = recovered {
                 self.jobs_failed.add(1);
                 self.said.say(c);

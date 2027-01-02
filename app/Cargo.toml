@@ -12,6 +12,9 @@ name = "app_it"
 path = "tests/it/main.rs"
 
 [dependencies]
+base64 = "0.23.1"
+minisign-verify = "0.2.5"
+semver = "1.0.28"
 arboard = { version = "3.7.0", default-features = false }
 drag = "2.1.1"
 tempfile = "3.27.0"
@@ -34,7 +37,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWi
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
 
 [dev-dependencies]
-base64 = "0.23.1"
+tauri = { version = "2.12.5", features = ["test"] }
 tokio = { version = "1.54.1", features = ["rt", "test-util"] }
 
 [build-dependencies]

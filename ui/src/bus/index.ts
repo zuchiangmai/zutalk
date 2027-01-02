@@ -5,6 +5,7 @@ import type { Query } from '$proto/Query';
 import type { QueryReply } from '$proto/QueryReply';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { resolvedThemeSource, themeSource, type Bus } from './channel';
+import { connectUpdates } from './updates';
 import { connectCaptionOutputs } from './captionOutputs';
 
 /** The live Tauri core bus; uses Channel for 10 Hz signals instead of plain window events. */
@@ -27,12 +28,14 @@ export const tauri: Bus = {
       syncTheme();
       syncBackground();
     }
+    const stopUpdates = win.label === 'main' ? connectUpdates() : undefined;
     const disconnect = connectCaptionOutputs();
     const channel = new Channel<Event>(on);
     void invoke('subscribe', { channel });
     return () => {
       stopTheme?.();
       stopBackground?.();
+      stopUpdates?.();
       disconnect();
       channel.onmessage = () => {};
     };
@@ -51,6 +54,7 @@ export async function microphoneSettings() {
 export * from './act';
 export * from './calendar';
 export * from './channel';
+export * from './feedback';
 export * from './filing';
 export * from './identity';
 export * from './query';

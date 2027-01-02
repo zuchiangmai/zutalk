@@ -1,18 +1,19 @@
-import { VoiceWave, useFreshLevel } from '../ds/VoiceWave';
+import { VoiceWave, useFreshLevel, type WaveStage } from '../ds/VoiceWave';
 import { Dialog } from '@base-ui/react/dialog';
 import { waveLevel, QUIET_RMS } from '../bus/monitor';
 import { levelSource } from '../bus/channel';
 import { previewFor, usePreviewClock, revealSample } from './previewSample';
 import { ErrorReporting } from './ErrorReporting';
 import { IconUser, IconCheck, IconWaveform, IconSubtitles } from '@tabler/icons-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Setup } from '$proto/Setup';
 import type { State } from '$proto/State';
-import { go, microphoneSettings, openIdentitySheet, resolvedThemeSource, send, useSource } from '../bus';
+import { TELEMETRY_CONSENT_VERSION, go, microphoneSettings, openIdentitySheet, resolvedThemeSource, send, useSource } from '../bus';
 import { LANGS, langName, system, wordsIn, type Key } from '../bus/words';
 import { cloudCaptions, setCloudCaptions } from '../bus/captionSetup';
 import { identitySheetSource } from '../bus/identity';
 import { Button, Pill } from '../ds/primitives';
+import { ModelMark } from '../ds/icons';
 import { GuideLanguages } from './GuideLanguages';
 import { Choice } from '../ds/Choice';
 import { applyAudioInputChoice, buildAudioInputChoices } from './AudioInputMenu';
@@ -60,7 +61,7 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
   const language = draft.language ?? system;
   const t = (key: Key, ...args: (string | number)[]) => wordsIn(language, key, ...args);
   const cloud = cloudCaptions(draft);
-  const { microphones, computerModes } = buildAudioInputChoices(draft, state.devices, t);
+  const { microphones, computerModes } = buildAudioInputChoices(draft, state.devices, state.system_audio, t);
   const devices = [...microphones, ...computerModes];
   const device = devices.find((item) => item.active);
   const own = state.keys.some(([service, source]) => service === 'soniox' && source === 'Own');
@@ -116,7 +117,8 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
         shown,
         language,
         record_only,
-        error_reporting: draft.error_reporting,
+        error_reporting: draft.error_reporting ?? true,
+        telemetry_consent_v: draft.telemetry_consent_v ?? TELEMETRY_CONSENT_VERSION,
       });
       if (accepted) {
         dismiss();
@@ -311,7 +313,10 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                           void saveKey(service);
                         }}
                       >
-                        <label htmlFor={'guide-' + service}>{label}</label>
+                        <label htmlFor={'guide-' + service}>
+                          <ModelMark model={service} inline />
+                          {label}
+                        </label>
                         {configured ? (
                           <strong>
                             <IconCheck size={15} />
@@ -346,14 +351,20 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
               )}
               {index === 4 && (
                 <>
-                  {draft.sound !== 'System' && !checked && (
+                  {(draft.sound !== 'Mic' || !checked) && (
                     <p className="guide-warning">{t('guide.access')}</p>
                   )}
                   {cloud && !own && !state.me && <p className="guide-warning">{t('guide.cloud')}</p>}
                   <ErrorReporting
                     t={t}
                     enabled={draft.error_reporting !== false}
-                    change={(error_reporting) => edit({ ...draft, error_reporting })}
+                    change={(error_reporting) =>
+                      edit({
+                        ...draft,
+                        error_reporting,
+                        telemetry_consent_v: TELEMETRY_CONSENT_VERSION,
+                      })
+                    }
                   />
                 </>
               )}
@@ -365,17 +376,20 @@ export function GettingStarted({ state, fresh, dismiss, save }: Props) {
                   {t('guide.skip')}
                 </Button>
               )}
-              {index > 0 && (
-                <Button variant="ghost" disabled={blocked || unsaved} onClick={() => choose(pages[at - 1])}>
-                  {t('guide.back')}
+              <div className="guide-nav">
+                {index > 0 && (
+                  <Button variant="ghost" className="guide-back" disabled={blocked || unsaved} onClick={() => choose(pages[at - 1])}>
+                    {t('guide.back')}
+                  </Button>
+                )}
+                <Button
+                  className="guide-next"
+                  disabled={blocked || unsaved}
+                  onClick={() => (index === 4 ? void finish() : choose(pages[at + 1]))}
+                >
+                  {t(index === 4 ? 'guide.finish' : 'guide.next')}
                 </Button>
-              )}
-              <Button
-                disabled={blocked || unsaved}
-                onClick={() => (index === 4 ? void finish() : choose(pages[at + 1]))}
-              >
-                {t(index === 4 ? 'guide.finish' : 'guide.next')}
-              </Button>
+              </div>
             </footer>
           </div>
         </Dialog.Popup>
@@ -459,8 +473,11 @@ function MicTest({
   const [showLink, setShowLink] = useState(true);
   const [strength, setStrength] = useState<number | null>(null);
   const running = status === 'checking';
+  const micFailed = Boolean(status && !running);
   const fresh = useFreshLevel(level, running);
   const waiting = running && (strength === null || !fresh);
+  const waveStage: WaveStage = micFailed ? 'failed' : waiting ? 'connecting' : 'recording';
+  const subLevels = useMemo(() => (fresh ? level.sub_rms?.map(waveLevel) : undefined), [fresh, level.sub_rms]);
   useEffect(
     () => () => {
       if (active.current) void send({ do: 'MicCheck', on: false, device: null });
@@ -483,7 +500,15 @@ function MicTest({
   }, [level, fresh, heard, checked]);
   return (
     <>
-      <VoiceWave className="guide-wave" size="feature" artwork={!running} active={fresh} level={strength ?? 0} />
+      <VoiceWave
+        className="guide-wave"
+        size="feature"
+        artwork={!running && !micFailed}
+        stage={waveStage}
+        active={fresh}
+        level={strength ?? 0}
+        subLevels={subLevels}
+      />
       <Dialog.Title aria-live="polite">
         {t(waiting ? 'guide.waiting' : detected ? 'guide.heard' : 'device')}
       </Dialog.Title>

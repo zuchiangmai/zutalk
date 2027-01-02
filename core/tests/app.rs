@@ -1072,6 +1072,7 @@ async fn an_update_is_installed_only_while_nothing_is_recording() {
     let install: Install = Arc::new(move || _ = counted.fetch_add(1, SeqCst));
     let mut app = App::with(Config { install, ..config(dir.path(), NOWHERE) });
     app.until(|_| true).await;
+    assert!(!app.core.reserve_exit_update().await);
     app.core.looked(Err("update")).await;
     app.notice("update").await;
     app.core.looked(Ok("0.9.1".into())).await;
@@ -1080,6 +1081,7 @@ async fn an_update_is_installed_only_while_nothing_is_recording() {
     app.session(|s| s.is_some()).await;
     app.send(Command::Update);
     app.notice("update.recording").await;
+    assert!(!app.core.reserve_exit_update().await);
     assert_eq!(installs.load(SeqCst), 0, "the recording was not interrupted");
     app.until(|s| s.restart_busy).await;
     app.send(Command::Stop);
@@ -1088,6 +1090,14 @@ async fn an_update_is_installed_only_while_nothing_is_recording() {
     app.send(Command::Update);
     app.notice("update.install").await; // this port returns, as one that could not install
     assert_eq!(installs.load(SeqCst), 1);
+    assert!(app.core.reserve_exit_update().await);
+    app.core.looked(Ok("0.9.2".into())).await;
+    assert!(!app.core.reserve_exit_update().await);
+    app.send(Command::Start);
+    app.notice("update.installing").await;
+    let (_, state) = app.outlet.state.now();
+    assert_eq!(state.update_status, zutalk_core::app::proto::UpdateStatus::Installing);
+    assert_eq!(state.update.as_deref(), Some("0.9.1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1667,7 +1677,8 @@ async fn every_command_leaves_its_kind_its_answer_and_nothing_it_carried() {
         id: id.into(),
         change: Change::Title { text: secret_title.into() },
     });
-    let _ = app.query(Query::Search { query: secret_query.into(), limit: 20 }).await;
+    let _ =
+        app.query(Query::Search { query: secret_query.into(), limit: 20, tz_offset_min: 0 }).await;
     app.send(Command::Pause);
     app.notice("recording.none").await;
 
@@ -2099,8 +2110,8 @@ async fn a_search_asked_again_answers_only_the_last() {
     // Issue two searches back-to-back on the Search slot: the latest ("beta") always succeeds
     // with rec19beta, while an in-flight older search is either already done or cancelled.
     let (first, second) = tokio::join!(
-        app.query(Query::Search { query: "alpha".into(), limit: 50 }),
-        app.query(Query::Search { query: "beta".into(), limit: 50 }),
+        app.query(Query::Search { query: "alpha".into(), limit: 50, tz_offset_min: 0 }),
+        app.query(Query::Search { query: "beta".into(), limit: 50, tz_offset_min: 0 }),
     );
     let second = second.expect("latest search succeeds");
     match second.value {
@@ -2375,7 +2386,8 @@ async fn no_job_says_what_it_was_about() {
         id: id.into(),
         change: Change::Title { text: secret_title.into() },
     });
-    let _ = app.query(Query::Search { query: secret_query.into(), limit: 20 }).await;
+    let _ =
+        app.query(Query::Search { query: secret_query.into(), limit: 20, tz_offset_min: 0 }).await;
     app.send(Command::Export {
         id: id.into(),
         exporter: "markdown".into(),

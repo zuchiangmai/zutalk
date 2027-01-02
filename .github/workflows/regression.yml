@@ -18,10 +18,10 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_TEST_OPT_LEVEL: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.24.0'
           cache: npm
@@ -41,7 +41,7 @@ jobs:
         run: bash scripts/build/check.sh
       - name: Check generated contracts
         run: git diff --exit-code -- Cargo.lock core/bindings ui/package-lock.json
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: zuchiangmai/pol
           ref: 0d7b34bbd19d6cd6f729164a2478c6f296720a9b

@@ -55,7 +55,7 @@ export function GuideLanguages({ language, codes, kind, value, onChange }: Props
       >
         <Combobox.Trigger className="field choice-trigger" aria-label={label} aria-describedby={summaryId} title={summary}>
           <span id={summaryId}>{summary}</span>
-          {captions && <small className="num">{value.length}/{MAX_CAPTION_COLUMNS}</small>}
+          {captions ? <small className="num">{value.length}/{MAX_CAPTION_COLUMNS}</small> : value.length > 1 && <small className="num">{value.length}</small>}
           <IconChevronDown size={16} aria-hidden />
         </Combobox.Trigger>
         <Combobox.Portal className="zt" data-theme={theme}>

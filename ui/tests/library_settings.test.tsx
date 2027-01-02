@@ -182,6 +182,8 @@ describe('LibraryPage month rail, filters, debounced search, and undo remove', (
                     key: 'k3',
                     lang: 'en',
                     snippet: 'Matched search phrase in chapter three',
+                    title: 'Recording session #0',
+                    started: Date.UTC(2026, 10, 20, 9, 30),
                   },
                 ],
                 truncated: false,
@@ -226,9 +228,9 @@ describe('LibraryPage month rail, filters, debounced search, and undo remove', (
     });
 
     // Inline remove button -> Command::Remove + Undo notice
-    const delButtons = screen.getAllByRole('button', { name: 'Delete' });
+    fireEvent.click(screen.getAllByRole('button', { name: 'More' })[0]);
     await act(async () => {
-      fireEvent.click(delButtons[0]);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     });
     expect(sent).toContainEqual({ do: 'Remove', id: 'rec-2' });
     expect(noticesSource.getSnapshot().some((n) => n.code === 'remove' && n.undo?.do === 'Restore')).toBe(
@@ -518,7 +520,7 @@ describe('SettingsPage', () => {
             },
           };
         }
-        return { version: 1, value: { view: 'Outbound', data: [] } };
+        return { version: 1, value: { view: 'Outbound', data: { rows: [], total: 0 } } };
       },
       listen(on: (e: Event) => void) {
         on({ kind: 'State', is: state });
@@ -536,8 +538,9 @@ describe('SettingsPage', () => {
     expect(sent).toContainEqual({ do: 'OwnKey', service: 'soniox', key: 'sk-secret-test-key' });
     expect(sonioxInput.value).toBe('');
 
-    // 4-option retention: click 30 days -> Command::Setup with keep: 30
+    // 4-option retention: click 30 days -> confirms shortening -> Command::Setup with keep: 30
     fireEvent.click(screen.getByRole('button', { name: '30 days' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Audio retention?' }));
     expect(sent).toContainEqual({
       do: 'Setup',
       setup: expect.objectContaining({ keep: 30 }),
@@ -581,10 +584,13 @@ describe('SettingsPage', () => {
     expect(sent).toContainEqual({ do: 'Diagnose' });
 
     expect(screen.queryByText('Runtime health overlay')).toBeNull();
-    const reporting = screen.getByRole('switch', { name: 'Share anonymous errors' });
+    const reporting = screen.getByRole('switch', { name: 'Help improve ZuTalk' });
     expect(reporting.getAttribute('aria-checked')).toBe('true');
     fireEvent.click(reporting);
-    expect(sent).toContainEqual({ do: 'Setup', setup: expect.objectContaining({ error_reporting: false }) });
+    expect(sent).toContainEqual({
+      do: 'Setup',
+      setup: expect.objectContaining({ error_reporting: false, telemetry_consent_v: 2 }),
+    });
 
     // Knowledge base entry card shows topic count and navigates to Knowledge page
     await waitFor(() => expect(screen.getByText('2 topics')).toBeTruthy());
@@ -948,7 +954,7 @@ describe('SettingsPage', () => {
       (screen.getByRole('button', { name: 'Checking for updates…' }) as HTMLButtonElement).disabled,
     ).toBe(true);
 
-    // Downloading -> shows incoming version while button stays disabled
+    // Downloading -> shows incoming version and progress
     act(() => {
       emit({
         kind: 'State',
@@ -956,9 +962,8 @@ describe('SettingsPage', () => {
       });
     });
     expect(screen.getByText('Downloading version 0.9.6…')).toBeTruthy();
-    expect(
-      (screen.getByRole('button', { name: 'Checking for updates…' }) as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect(screen.getByRole('progressbar')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Checking for updates…' })).toBeNull();
 
     // UpToDate -> shows confirmation and re-enables Check for updates
     act(() => {

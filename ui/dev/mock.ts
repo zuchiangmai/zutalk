@@ -17,7 +17,6 @@ import type { Query } from '$proto/Query';
 import type { QueryReply } from '$proto/QueryReply';
 import type { RefineStatus } from '$proto/RefineStatus';
 import type { Said } from '$proto/Said';
-import type { SearchHit } from '$proto/SearchHit';
 import type { Session } from '$proto/Session';
 import type { State } from '$proto/State';
 import type { TakeInfo } from '$proto/TakeInfo';
@@ -32,6 +31,8 @@ import type { Water } from '$proto/Water';
 import type { Writing } from '$proto/Writing';
 import type { Bus } from '../src/bus/channel';
 import { KEY } from './key';
+import { mockFind, mockLibraryOrder } from './find';
+import { mockSearch } from './search';
 import { SCRIPT, talk } from './talk';
 
 /** Matches core/src/view/transcript.rs chunk size so pagination behaves identically in dev. */
@@ -104,6 +105,7 @@ export const EMPTY: State = {
   rotation_unsaved: false,
   update: null,
   diagnostics: { is: 'Idle' },
+  feedback: { is: 'Idle' },
   update_status: { is: 'Idle' },
   title_model: 'Missing',
   keys: [
@@ -139,6 +141,7 @@ export const EMPTY: State = {
     },
   },
   devices: [],
+  system_audio: true,
   languages: [
     'en', 'fr', 'es', 'de', 'zh', 'ja', 'ko', 'th', 'vi', 'id', 'ms', 'pt', 'it', 'nl', 'ru', 'uk', 'pl', 'tr', 'ar', 'he', 'hi',
   ],
@@ -237,6 +240,56 @@ function makeTakeInfos(rec: MockRec): TakeInfo[] {
       written_at: info.written_at,
     }));
 }
+
+/**
+ * Stand-in city faults chosen by address prefix, so the filing flow can be walked without a
+ * network: `load` refuses the calendar, `file` ends a filing with that code, and `wait` keeps a
+ * filing waiting to try again with that code until `RetryFile` gets it through.
+ */
+export const MOCK_CITY_FAULTS: readonly { prefix: string; load?: string; file?: string; wait?: string }[] = [
+  { prefix: 'offline.', load: 'city.unreachable' },
+  { prefix: 'missing.', load: 'city.unknown' },
+  { prefix: 'busy.', load: 'city.busy' },
+  { prefix: 'full.', file: 'city.full' },
+  { prefix: 'flaky.', wait: 'city.unreachable' },
+];
+
+/** First wait of a stand-in filing before it tries again, doubling like the core's `AGAIN_MS`. */
+export const MOCK_FILE_AGAIN_MS = 60_000;
+
+/** Delay between two steps of a stand-in filing. */
+export const MOCK_FILE_STEP_MS = 700;
+
+/** Recordings whose playback fails in the mock, by id, with the code the core would give. */
+export const MOCK_LISTEN_FAULTS: readonly { id: string; code: string }[] = [
+  { id: 'r4', code: 'listen.read' },
+];
+
+const MOCK_LISTEN_STRETCH_MS = 10_000;
+const MOCK_LISTEN_RATE_HZ = 16_000;
+
+function mockPcm(fromMs: number, toMs: number): string {
+  const frames = Math.max(0, Math.round(((toMs - fromMs) * MOCK_LISTEN_RATE_HZ) / 1000));
+  let raw = '';
+  for (let i = 0; i < frames; i++) {
+    const seconds = fromMs / 1000 + i / MOCK_LISTEN_RATE_HZ;
+    const swell = 0.25 + 0.55 * Math.abs(Math.sin(seconds * 0.9));
+    const value = Math.round(Math.sin(2 * Math.PI * 220 * seconds) * swell * 6_000) & 0xffff;
+    raw += String.fromCharCode(value & 0xff, value >> 8);
+  }
+  return btoa(raw);
+}
+
+const MOCK_CITY_ADDRESS = /^(?:https:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+$|^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/i;
+
+function mockCityFault(address: string) {
+  const host = address.trim().replace(/^https:\/\//, '');
+  return MOCK_CITY_FAULTS.find(fault => host.startsWith(fault.prefix));
+}
+
+const PCM_PEAK = 32768;
+const SPEECH_RMS = 6500;
+const SPEECH_CREST = 4;
 
 export function mockBus(recording = false, preview = false): Bus {
   const now = Date.now();
@@ -556,6 +609,8 @@ export function mockBus(recording = false, preview = false): Bus {
   const importQueue: string[] = [];
   const refineQueue: string[] = [];
   const fileQueue: Array<{ id: string; event: string; audio: boolean }> = [];
+  const fileRuns = new Map<string, { run: number; at: number; tries: number; job: { id: string; event: string; audio: boolean } }>();
+  let fileRunSeq = 0;
   const progress: Progress = {
     imports: [],
     refines: [],
@@ -713,11 +768,36 @@ export function mockBus(recording = false, preview = false): Bus {
     syncLegacyProgress();
   };
 
-  const stepFile = (job: { id: string; event: string; audio: boolean }, n = 0): void => {
+  const stepFile = (job: { id: string; event: string; audio: boolean }, n = 0, run = 0, hurried = false): void => {
+    if (run === 0) {
+      fileRunSeq += 1;
+      run = fileRunSeq;
+      fileRuns.set(job.id, { run, at: 0, tries: 0, job });
+    }
+    const going = fileRuns.get(job.id);
+    if (!going || going.run !== run) return;
+    going.at = n;
     if (cancelledIds.has(job.id) || !recs.some((x) => x.row.id === job.id)) {
+      fileRuns.delete(job.id);
       setLaneWriting(progress.files, job.id, null);
       pumpFiles();
       emitProgress();
+      return;
+    }
+    const waitsFor = n === 0 && !hurried ? mockCityFault(city?.address ?? '')?.wait : undefined;
+    if (waitsFor) {
+      going.tries += 1;
+      const waitMs = MOCK_FILE_AGAIN_MS * 2 ** (going.tries - 1);
+      const pending = recs.find((r) => r.row.id === job.id);
+      if (pending && pending.filed?.state !== '') {
+        const title = city?.events.find((e) => e.path === job.event)?.title ?? '';
+        pending.filed = { city: city?.address ?? '', did: city?.did ?? '', event: job.event, title, audio: job.audio, key: 'f', state: '' };
+        emitInvalidate('Recording', job.id);
+        emitInvalidate('Outbound');
+      }
+      setLaneWriting(progress.files, job.id, { id: job.id, step: waitsFor, done: 0, of: 0, retry_at_ms: Date.now() + waitMs });
+      emitProgress();
+      setTimeout(() => stepFile(job, 0, run), waitMs);
       return;
     }
     const title = city?.events.find((e) => e.path === job.event)?.title ?? '';
@@ -738,6 +818,20 @@ export function mockBus(recording = false, preview = false): Bus {
     if (n >= 4) pumpFiles();
     emitProgress();
     const rec = recs.find((r) => r.row.id === job.id);
+    const refused = n === 1 ? mockCityFault(filed.city)?.file : undefined;
+    if (refused) {
+      fileRuns.delete(job.id);
+      setLaneWriting(progress.files, job.id, null);
+      pumpFiles();
+      emitProgress();
+      if (rec) {
+        rec.filed = { ...filed, state: refused };
+        emitInvalidate('Recording', job.id);
+        emitInvalidate('Outbound');
+      }
+      on({ kind: 'About', is: { code: refused, id: job.id } });
+      return;
+    }
     if (rec) {
       rec.filed = { ...filed, state: n < 4 ? '' : 'city.filed' };
       rec.row.filed = n === 4;
@@ -745,8 +839,22 @@ export function mockBus(recording = false, preview = false): Bus {
       emitInvalidate('Outbound');
       if (n === 4) emitInvalidate('Library');
     }
-    if (n === 4) on({ kind: 'Notice', is: 'city.filed' });
-    if (n < 4) setTimeout(() => stepFile(job, n + 1), 700);
+    if (n === 4) {
+      fileRuns.delete(job.id);
+      on({ kind: 'About', is: { code: 'city.filed', id: job.id } });
+    }
+    if (n < 4) setTimeout(() => stepFile(job, n + 1, run), MOCK_FILE_STEP_MS);
+  };
+
+  const withdrawFile = (id: string, reached: boolean): void => {
+    const code = reached ? 'city.cancelled.sent' : 'city.cancelled';
+    const rec = recs.find((r) => r.row.id === id);
+    if (rec?.filed) {
+      rec.filed = { ...rec.filed, audio: false, state: code };
+      emitInvalidate('Recording', id);
+      emitInvalidate('Outbound');
+    }
+    on({ kind: 'About', is: { code, id } });
   };
 
   let titleDownload = 0;
@@ -1238,7 +1346,14 @@ export function mockBus(recording = false, preview = false): Bus {
         title,
         start: Date.now() + offsetMs,
       });
+      const refused = MOCK_CITY_ADDRESS.test(c.address.trim())
+        ? mockCityFault(c.address)?.load
+        : 'city.address';
       setTimeout(() => {
+        if (refused) {
+          on({ kind: 'Notice', is: refused });
+          return;
+        }
         city = {
           address: c.address,
           did: 'did:zu:cityexample',
@@ -1279,6 +1394,31 @@ export function mockBus(recording = false, preview = false): Bus {
         return;
       }
       stepFile(job);
+    },
+    CancelFile: (c) => {
+      const queued = fileQueue.findIndex((j) => j.id === c.id);
+      const going = fileRuns.get(c.id);
+      if (queued >= 0) {
+        fileQueue.splice(queued, 1);
+        syncLegacyProgress();
+        emitProgress();
+        withdrawFile(c.id, false);
+        return;
+      }
+      if (!going) throw 'city.file.none';
+      fileRuns.delete(c.id);
+      setLaneWriting(progress.files, c.id, null);
+      pumpFiles();
+      emitProgress();
+      withdrawFile(c.id, going.at >= 1);
+    },
+    RetryFile: (c) => {
+      const going = fileRuns.get(c.id);
+      if (!going) throw 'city.file.none';
+      if (!progress.files.some((w) => w.id === c.id && w.retry_at_ms !== undefined)) return;
+      fileRunSeq += 1;
+      going.run = fileRunSeq;
+      stepFile(going.job, 0, going.run, true);
     },
     VenueSpaces: ({ address }) => {
       const clean = address.trim();
@@ -1412,6 +1552,24 @@ export function mockBus(recording = false, preview = false): Bus {
       };
       on({ kind: 'Notice', is: 'diagnose.done' });
     },
+    SendFeedback: ({ note }) => {
+      s.feedback = { is: 'Sending' };
+      emit();
+      if (note.includes('__fail__')) {
+        s.feedback = { is: 'Failed', code: 'feedback.network' };
+      } else {
+        s.feedback = { is: 'Sent', receipt: '7K3P9W2M' };
+      }
+    },
+    ClearFeedback: () => {
+      s.feedback = { is: 'Idle' };
+    },
+    CopyFeedbackReceipt: () => {
+      on({ kind: 'Notice', is: 'copied' });
+    },
+    ResetTelemetryId: () => {
+      on({ kind: 'Notice', is: 'telemetry.reset' });
+    },
   };
 
   if (recording) handlers.Start({ do: 'Start' });
@@ -1447,7 +1605,7 @@ export function mockBus(recording = false, preview = false): Bus {
           .map((r) => r.row)
           .filter((r) => (q.view === 'LibraryMonth' ? monthBucket(r.started, q.tz_offset_min) === q.month : true))
           .filter((r) => matchesFilter(r, q.filter))
-          .sort((a, b) => b.started - a.started);
+          .sort(mockLibraryOrder(q.filter.sort));
         const slice = matched.slice(q.offset, q.offset + q.limit);
         return {
           version,
@@ -1463,71 +1621,45 @@ export function mockBus(recording = false, preview = false): Bus {
       }
 
       if (q.view === 'Search') {
-        const needle = q.query.trim().toLowerCase();
-        const hits: SearchHit[] = [];
-        if (needle) {
-          for (const rec of recs) {
-            if (rec.row.title.toLowerCase().includes(needle)) {
-              hits.push({
-                recording_id: rec.row.id,
-                kind: 'Title',
-                key: 'title',
-                lang: rec.row.spoken[0] ?? 'en',
-                snippet: rec.row.title,
-              });
-            }
-            for (const tag of rec.row.tags) {
-              if (tag.label.toLowerCase().includes(needle)) {
-                hits.push({
-                  recording_id: rec.row.id,
-                  kind: 'Tag',
-                  key: String(tag.at_ms),
-                  lang: '',
-                  snippet: tag.label,
-                });
-              }
-            }
-            const activeLines = rec.takes.get(rec.currentTake)?.lines ?? [];
-            for (const [k, l] of activeLines) {
-              if (l.text.toLowerCase().includes(needle)) {
-                hits.push({
-                  recording_id: rec.row.id,
-                  kind: 'Line',
-                  key: k,
-                  lang: l.language,
-                  snippet: l.text,
-                });
-              }
-              for (const [tl, tx] of Object.entries(l.translations)) {
-                if (tx && tx.toLowerCase().includes(needle)) {
-                  hits.push({
-                    recording_id: rec.row.id,
-                    kind: 'Translation',
-                    key: k,
-                    lang: tl,
-                    snippet: tx,
-                  });
-                }
-              }
-            }
-            for (const note of rec.notes) {
-              if (note.text.toLowerCase().includes(needle)) {
-                hits.push({
-                  recording_id: rec.row.id,
-                  kind: 'Note',
-                  key: note.key,
-                  lang: rec.row.spoken[0] ?? 'en',
-                  snippet: note.text,
-                });
-              }
-            }
-          }
-        }
-        const limited = hits.slice(0, q.limit);
+        const searchable = recs.map((rec) => ({
+          id: rec.row.id,
+          title: rec.row.title,
+          started: rec.row.started,
+          docs: [
+            { kind: 'Title' as const, key: rec.row.id, lang: '', text: rec.row.title },
+            ...rec.row.tags.map((tag) => ({
+              kind: 'Tag' as const,
+              key: String(tag.at_ms),
+              lang: '',
+              text: tag.label,
+            })),
+            ...(rec.takes.get(rec.currentTake)?.lines ?? []).flatMap(([k, l]) => [
+              { kind: 'Line' as const, key: k, lang: l.language, text: l.text },
+              ...Object.entries(l.translations).map(([tl, tx]) => ({
+                kind: 'Translation' as const,
+                key: k,
+                lang: tl,
+                text: tx ?? '',
+              })),
+            ]),
+            ...rec.notes.map((note) => ({
+              kind: 'Note' as const,
+              key: note.key,
+              lang: rec.row.spoken[0] ?? 'en',
+              text: note.text,
+            })),
+          ],
+        }));
         return {
           version,
-          value: { view: 'Search', data: { hits: limited, truncated: hits.length > q.limit } },
+          value: { view: 'Search', data: mockSearch(searchable, q.query, q.limit, q.tz_offset_min) },
         };
+      }
+
+      if (q.view === 'Find') {
+        const rec = recs.find((r) => r.row.id === q.id);
+        const lines = rec && rec.currentTake === q.take ? (rec.takes.get(q.take)?.lines ?? []) : [];
+        return { version, value: { view: 'Find', data: mockFind(lines, q.query, q.limit, q.offset) } };
       }
 
       if (q.view === 'Recording') {
@@ -1588,6 +1720,20 @@ export function mockBus(recording = false, preview = false): Bus {
         } } };
       }
 
+      if (q.view === 'Listen') {
+        const rec = recs.find(r => r.row.id === q.id);
+        if (session?.id === q.id) throw 'listen.under_way';
+        if (!rec?.row.audio) throw 'listen.no_audio';
+        const fault = MOCK_LISTEN_FAULTS.find(f => f.id === q.id);
+        if (fault) throw fault.code;
+        const length_ms = rec.row.length_ms;
+        const from_ms = Math.min(length_ms, q.stretch * MOCK_LISTEN_STRETCH_MS);
+        const pcm = mockPcm(from_ms, Math.min(length_ms, from_ms + MOCK_LISTEN_STRETCH_MS));
+        return { version, value: { view: 'Listen', data: {
+          id: q.id, stretch: q.stretch, from_ms, length_ms, rate_hz: MOCK_LISTEN_RATE_HZ, pcm,
+        } } };
+      }
+
       if (q.view === 'Transcript') {
         const rec = recs.find((r) => r.row.id === q.id);
         const take = q.take ?? rec?.currentTake ?? 0;
@@ -1635,8 +1781,11 @@ export function mockBus(recording = false, preview = false): Bus {
 
       const outbound: OutboundRow[] = recs
         .filter((r) => r.filed !== null)
-        .map((r) => ({ id: r.row.id, title: r.row.title, started: r.row.started, filing: structuredClone(r.filed!) }));
-      return { version, value: { view: 'Outbound', data: outbound } };
+        .map((r) => ({ id: r.row.id, title: r.row.title, started: r.row.started, filing: structuredClone(r.filed!) }))
+        .sort((a, b) => b.started - a.started || a.id.localeCompare(b.id));
+      const limit = q.limit > 0 ? q.limit : outbound.length;
+      const rows = outbound.slice(q.offset, q.offset + limit);
+      return { version, value: { view: 'Outbound', data: { rows, total: outbound.length } } };
     },
     listen(f) {
       on = f;
@@ -1661,8 +1810,19 @@ export function mockBus(recording = false, preview = false): Bus {
           if (live ? session?.status.is !== 'AudioOnly' : s.setup.venue.live_captions) {
             emitFrame(talk(elapsed, langs.length ? langs : ['zh', 'en']));
           }
-          const wave = 0.25 + 0.55 * Math.abs(Math.sin(tick * 0.45));
-          emitLevel({ at_ms: elapsed, rms: Math.round(32768 * wave ** 4), peak: Math.round(32768 * wave ** 2) });
+          const subRms: [number, number, number, number, number] = [0, 1, 2, 3, 4].map((slot) => {
+            const subWave = 0.25 + 0.55 * Math.abs(Math.sin((tick + slot * 0.2) * 0.45));
+            return Math.round(SPEECH_RMS * subWave ** 3);
+          }) as [number, number, number, number, number];
+          const rms = Math.round(
+            Math.sqrt(subRms.reduce((sum, value) => sum + value * value, 0) / subRms.length),
+          );
+          emitLevel({
+            at_ms: elapsed,
+            rms,
+            peak: Math.min(PCM_PEAK, rms * SPEECH_CREST),
+            sub_rms: subRms,
+          });
           if (tick % 10 === 0) {
             const nowMs = Date.now();
             emitWater({
