@@ -681,7 +681,12 @@ async fn live_recording_three_parallel_imports_and_two_filings_run_concurrently(
     app.send(Command::Stop);
     app.session(|s| s.is_none()).await;
     wait_sealed(&app, "recording", 1).await;
-    let live = app.recording(&live_session.id).await.expect("sealed recording");
+    let live = app
+        .wait_recording(&live_session.id, |r| {
+            r.is_some_and(|r| r.row.draft && r.row.audio && r.row.length_ms > 0)
+        })
+        .await
+        .expect("sealed recording");
     assert!(live.row.draft && live.row.audio && live.row.length_ms > 0);
     assert_eq!(tr_seq.load(Ordering::SeqCst), 3);
     app.send(Command::Refine { id: live_session.id.clone() });

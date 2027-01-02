@@ -441,7 +441,9 @@ impl Drop for App {
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
             let _ = thread::spawn(move || {
-                let _ = handle.block_on(timeout(Duration::from_millis(APP_DROP_WAIT_MS), wait));
+                let _ = handle.block_on(async move {
+                    timeout(Duration::from_millis(APP_DROP_WAIT_MS), wait).await
+                });
             })
             .join();
         }

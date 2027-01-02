@@ -54,7 +54,6 @@ jobs:
         with:
           shared-key: "desktop-${{ matrix.platform }}-${{ matrix.platform == 'macos' && 'universal' || 'x64' }}-release-${{ env.RUSTUP_TOOLCHAIN }}"
           key: "${{ env.ZUTALK_SERVER }}|${{ env.ZUTALK_ROOMS }}"
-          cache-on-failure: true
       - name: Restore cached legacy migration helper (zutalk-handover-08)
         id: handover-cache
         if: runner.os == 'macOS'
