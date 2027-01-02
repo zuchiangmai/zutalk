@@ -42,6 +42,17 @@ rm -P "$K"
 3. 运行 `python3 scripts/desktop_release.py --run <运行编号> --publish`。本机从钥匙串取出更新密钥，用版本号签两个更新包，写出 `release-notes.txt`、`latest.json` 并发布。正式版必须连同上一版保留的 `appcast.xml` 一起发布。测试版创建预发布，并将预发布标签 `beta` 下的 `latest.json` 更新到新版；该标签需允许覆盖清单。测试版永远不标记 Latest。发布后检查两端下载链接与版本，使用隔离账户从前一个版本验收。
 4. 更新签名只供 Tauri 客户端验证。当前打包仍为 macOS 临时签名，未使用 Apple Developer ID、公证或 Windows Authenticode。不要把更新验签成功当成首次安装已经通过 Gatekeeper。
 
+### 2.2 内部测试包与 Nightly Pre-release（不触发全量推送）
+
+为避免内部验收阶段影响线上正式用户，仓库提供独立工作流 `.github/workflows/prerelease.yml`（不触碰 `Latest` Release，不生成或上传 `latest.json` / `appcast.xml`，也不接触更新签名私钥）：
+
+- **`preview`（分支内部测试包，手动触发默认项）**：在 GitHub Actions 选择 **ZuTalk Nightly & Preview** → **Run workflow**，可选任意分支（含 PR 分支），动态生成 `X.Y.(Z+1)-preview.YYYYMMDD.<run_number>` 版本号（不改动分支代码或 `Cargo.toml`），编出通用 macOS DMG（带 10 秒冷启冒烟验证）与 Windows x64 安装包及 `SHA256SUMS`，全部通过后创建 **Draft Release**（仅仓库成员可见下载，绝不公开）。
+- **`nightly`（`main` 预发布）**：在 `main` 上手动选择 `nightly` 或每日定时（UTC 18:08，仅在 `main` 相比上次 Nightly 有新提交时构建）触发，动态生成 `vX.Y.(Z+1)-nightly.YYYYMMDD.<run_number>`，先传完双端草稿再原子公开为 **GitHub Pre-release**（`--prerelease --latest=false`）。
+- **一键暂停/恢复定时 Nightly**：通过仓库变量控制，无需改工作流文件：
+  - 暂停：`gh variable set PAUSE_NIGHTLY --body true -R zuchiangmai/zutalk`
+  - 恢复：`gh variable delete PAUSE_NIGHTLY -R zuchiangmai/zutalk`
+- **自动回归正式版**：按 SemVer 规则，`0.9.41-preview.*` 与 `0.9.41-nightly.*` 均低于 `0.9.41`；内部验收通过后按 §2.1 正式签名发布 `v0.9.41`（`Latest`），装有内部测试包的机器也会随全量用户自动升级到正式版。
+
 客户端默认使用正式版。选择测试版并重新打开后，同时检查正式版和 `https://github.com/zuchiangmai/ZuTalk/releases/download/beta/latest.json`，选版本更高者。切回正式版不会降级。切换生效前会取消退出安装并隐藏旧渠道的安装按钮。客户端只缓存一个完整更新包；重新启动后需要联网拿到对应渠道的新清单，并用内置公钥重新验证缓存的内容和签名版本。校验失败就重新下载。离线不会直接执行缓存。没有动态加载远程 JavaScript。
 
 ## 3. 发一版
